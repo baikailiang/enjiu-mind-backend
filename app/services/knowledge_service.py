@@ -1,0 +1,282 @@
+"""
+知识库服务层。
+"""
+from datetime import date, datetime, time, timedelta
+from typing import NamedTuple, Optional
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.models.import_task import (
+    IMPORT_STATUS_FAILED,
+    IMPORT_STATUS_SUCCESS,
+    IMPORT_STATUS_UNFINISHED,
+    KnowledgeImportTask,
+)
+from app.models.knowledge import KnowledgeBase
+from app.schemas.knowledge import KnowledgeBaseCreate, KnowledgeBaseUpdate
+
+# 概览趋势图的窗口长度（天）
+TREND_DAYS = 14
+
+
+def get_by_id(db: Session, kb_id: int) -> Optional[KnowledgeBase]:
+    return db.scalar(
+        select(KnowledgeBase).where(
+            KnowledgeBase.id == kb_id,
+            KnowledgeBase.is_deleted == False,
+        )
+    )
+
+
+def get_by_name(
+    db: Session, name: str, *, exclude_id: Optional[int] = None
+) -> Optional[KnowledgeBase]:
+    """按名称查找未删除的知识库，用于重名校验。
+
+    `exclude_id` 给编辑场景用：改别的字段时不该被自己的名字挡住。
+    大小写敏感性跟随 MySQL 的排序规则（默认 *_ci 即不区分大小写）；
+    名称本身已在 schema 层去过首尾空白。
+    """
+    stmt = select(KnowledgeBase).where(
+        KnowledgeBase.name == name,
+        KnowledgeBase.is_deleted == False,
+    )
+    if exclude_id is not None:
+        stmt = stmt.where(KnowledgeBase.id != exclude_id)
+    return db.scalar(stmt)
+
+
+def list_knowledge_bases(
+    db: Session,
+    *,
+    keyword: Optional[str] = None,
+    page: int = 1,
+    page_size: int = 20,
+) -> tuple[list[KnowledgeBase], int]:
+    stmt = select(KnowledgeBase).where(KnowledgeBase.is_deleted == False)
+    if keyword:
+        pattern = f"%{keyword}%"
+        stmt = stmt.where(
+            KnowledgeBase.name.ilike(pattern) | KnowledgeBase.description.ilike(pattern)
+        )
+    total: int = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+    items = db.scalars(
+        stmt.order_by(KnowledgeBase.updated_at.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).all()
+    return list(items), total
+
+
+# knowledge_bases.doc_count 这一列从建表起就没有任何写入方，恒为 0，
+# 文档数量的真实来源是「成功入库的导入任务」。下面两个函数都以导入任务表为准，
+# 放在本模块是因为它们产出的是知识库维度的统计量。
+
+
+def count_docs_by_kb(db: Session, kb_ids: list[int]) -> dict[int, int]:
+    """批量统计若干知识库各自已成功入库的文档数。"""
+    if not kb_ids:
+        return {}
+    rows = db.execute(
+        select(KnowledgeImportTask.kb_id, func.count())
+        .where(
+            KnowledgeImportTask.kb_id.in_(kb_ids),
+            KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
+        )
+        .group_by(KnowledgeImportTask.kb_id)
+    ).all()
+    return {kb_id: count for kb_id, count in rows}
+
+
+class KnowledgeStats(NamedTuple):
+    kb_total: int
+    doc_total: int
+    doc_today: int
+    last_updated_at: Optional[datetime]
+    doc_trend: list[tuple[str, int]]
+
+
+def _daily_counts(db: Session, filters: tuple, window_start: datetime) -> dict[str, int]:
+    """按天分组统计导入量，返回 {YYYY-MM-DD: 条数}（只含有数据的日期）。"""
+    day = func.date(KnowledgeImportTask.created_at)
+    rows = db.execute(
+        select(day, func.count())
+        .select_from(KnowledgeImportTask)
+        .where(*filters, KnowledgeImportTask.created_at >= window_start)
+        .group_by(day)
+    ).all()
+    return {str(d): c for d, c in rows}
+
+
+def _zero_filled_trend(
+    counts: dict[str, int], today: date, trend_days: int
+) -> list[tuple[str, int]]:
+    """把分组结果摊平成连续 trend_days 天，缺失的日期补 0，按日期升序。"""
+    return [
+        (iso, counts.get(iso, 0))
+        for iso in (
+            (today - timedelta(days=offset)).isoformat()
+            for offset in range(trend_days - 1, -1, -1)
+        )
+    ]
+
+
+def get_stats(db: Session, *, trend_days: int = TREND_DAYS) -> KnowledgeStats:
+    """知识库概览统计，覆盖全量数据（不受列表分页影响）。
+
+    文档相关的口径统一为「成功入库」：pending/processing/failed 的导入任务
+    还没有真正进库，不计入总数，否则概览会比知识库里实际能检索到的内容更多。
+    """
+    live_kb_ids = select(KnowledgeBase.id).where(KnowledgeBase.is_deleted == False)
+
+    kb_total: int = db.scalar(
+        select(func.count()).select_from(KnowledgeBase).where(
+            KnowledgeBase.is_deleted == False
+        )
+    ) or 0
+    # 故意不过滤 is_deleted：删除是软删，那一行的 updated_at 会被 onupdate 刷成删除时刻，
+    # 所以「最近更新」把新建、编辑、删除都算进去。若只看未删除的行，删掉最新的那个库
+    # 反而会让这个时间往回跳。
+    last_updated_at: Optional[datetime] = db.scalar(
+        select(func.max(KnowledgeBase.updated_at))
+    )
+
+    # 已删除知识库下的文档不该出现在概览里
+    doc_filters = (
+        KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
+        KnowledgeImportTask.kb_id.in_(live_kb_ids),
+    )
+    doc_count = select(func.count()).select_from(KnowledgeImportTask)
+
+    doc_total: int = db.scalar(doc_count.where(*doc_filters)) or 0
+
+    today = date.today()
+    today_start = datetime.combine(today, time.min)
+    doc_today: int = db.scalar(
+        doc_count.where(*doc_filters, KnowledgeImportTask.created_at >= today_start)
+    ) or 0
+
+    # 趋势窗口：含今天在内的最近 trend_days 天，缺失的日期补 0
+    window_start = datetime.combine(today - timedelta(days=trend_days - 1), time.min)
+    doc_trend = _zero_filled_trend(
+        _daily_counts(db, doc_filters, window_start), today, trend_days
+    )
+
+    return KnowledgeStats(
+        kb_total=kb_total,
+        doc_total=doc_total,
+        doc_today=doc_today,
+        last_updated_at=last_updated_at,
+        doc_trend=doc_trend,
+    )
+
+
+class KnowledgeDocStats(NamedTuple):
+    doc_total: int
+    doc_today: int
+    importing: int
+    failed: int
+    total_size: int
+    last_imported_at: Optional[datetime]
+    last_task_at: Optional[datetime]
+    doc_trend: list[tuple[str, int]]
+
+
+def get_doc_stats(
+    db: Session, kb_id: int, *, trend_days: int = TREND_DAYS
+) -> KnowledgeDocStats:
+    """单个知识库的文档统计汇总。
+
+    口径与全局概览一致：`doc_total` / `doc_today` / 趋势只算成功入库的文档，
+    进行中和失败的另外单列，这样「已入库多少」和「还有多少没进来」不会混在一个数里。
+    """
+    in_kb = KnowledgeImportTask.kb_id == kb_id
+    success = (in_kb, KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS)
+    count = select(func.count()).select_from(KnowledgeImportTask)
+
+    doc_total: int = db.scalar(count.where(*success)) or 0
+
+    today = date.today()
+    today_start = datetime.combine(today, time.min)
+    doc_today: int = db.scalar(
+        count.where(*success, KnowledgeImportTask.created_at >= today_start)
+    ) or 0
+
+    importing: int = db.scalar(
+        count.where(in_kb, KnowledgeImportTask.status.in_(IMPORT_STATUS_UNFINISHED))
+    ) or 0
+    failed: int = db.scalar(
+        count.where(in_kb, KnowledgeImportTask.status == IMPORT_STATUS_FAILED)
+    ) or 0
+
+    total_size: int = db.scalar(
+        select(func.coalesce(func.sum(KnowledgeImportTask.file_size), 0)).where(*success)
+    ) or 0
+    # 早期数据可能没写 finished_at，退回 created_at 兜底
+    last_imported_at: Optional[datetime] = db.scalar(
+        select(
+            func.max(
+                func.coalesce(
+                    KnowledgeImportTask.finished_at, KnowledgeImportTask.created_at
+                )
+            )
+        ).where(*success)
+    )
+
+    window_start = datetime.combine(today - timedelta(days=trend_days - 1), time.min)
+    doc_trend = _zero_filled_trend(
+        _daily_counts(db, success, window_start), today, trend_days
+    )
+
+    # 任意状态的最新一次任务变动。提交导入、开始解析、成功、失败都会刷 updated_at，
+    # 详情页的「最近更新」要能反映这些动作——只看知识库行的 updated_at 是不动的。
+    last_task_at: Optional[datetime] = db.scalar(
+        select(
+            func.max(
+                func.coalesce(
+                    KnowledgeImportTask.updated_at, KnowledgeImportTask.created_at
+                )
+            )
+        ).where(in_kb)
+    )
+
+    return KnowledgeDocStats(
+        doc_total=doc_total,
+        doc_today=doc_today,
+        importing=importing,
+        failed=failed,
+        total_size=total_size,
+        last_imported_at=last_imported_at,
+        last_task_at=last_task_at,
+        doc_trend=doc_trend,
+    )
+
+
+def create(db: Session, kb_in: KnowledgeBaseCreate) -> KnowledgeBase:
+    kb = KnowledgeBase(
+        name=kb_in.name,
+        description=kb_in.description,
+        scene=kb_in.scene or "general",
+        icon=kb_in.icon,
+    )
+    db.add(kb)
+    db.commit()
+    db.refresh(kb)
+    return kb
+
+
+def update(db: Session, db_kb: KnowledgeBase, kb_in: KnowledgeBaseUpdate) -> KnowledgeBase:
+    """更新名称/描述/图标。updated_at 由 onupdate 自动刷新。"""
+    db_kb.name = kb_in.name
+    db_kb.description = kb_in.description
+    db_kb.icon = kb_in.icon
+    db.commit()
+    db.refresh(db_kb)
+    return db_kb
+
+
+def delete(db: Session, db_kb: KnowledgeBase) -> None:
+    db_kb.is_deleted = True
+    db_kb.deleted_at = func.now()
+    db.commit()

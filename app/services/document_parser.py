@@ -1,0 +1,377 @@
+"""
+文档解析：把上传的文档转成 Markdown + 图片，交给知识库索引。
+
+只在 worker 进程里被 import（见 `import_task_service._parse_document`），
+因为 docling 首次 import 要好几秒，不该拖慢 API 启动。
+
+音频不走 docling，在 `parse_document` 里分流给 `audio_transcriber` 做 ASR 转写；
+视频同理分流给 `video_processor`（转写 + 可选抽帧）。
+"""
+
+import codecs
+import logging
+from pathlib import Path
+
+from app.services import model_env
+
+log = logging.getLogger(__name__)
+
+# 必须在 import docling 之前：模型经 huggingface_hub 下载，
+# 而镜像地址与缓存目录是在 huggingface_hub 被 import 时读成模块级常量的
+model_env.configure()
+
+import re
+import warnings
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from docling.datamodel.base_models import InputFormat
+from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.document_converter import (
+    DocumentConverter,
+    ImageFormatOption,
+    PdfFormatOption,
+)
+
+from app.core.config import settings
+from app.services.document_formats import (
+    DOCLING_FORMAT_NAMES,
+    is_audio,
+    is_plain_text,
+    is_video,
+)
+from app.services.transcript import TranscriptSegment, VisualShot
+
+warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
+
+
+@dataclass
+class ParseResult:
+    markdown: str
+    markdown_path: Path
+    image_paths: list[Path]
+    # 音频转写出的句子片段（带绝对起止毫秒），只有音频分支会填。
+    # 上层拿它做向量化，见 `import_task_service._index_audio_segments`
+    audio_segments: list[TranscriptSegment] = field(default_factory=list)
+    # 视频转写出的句子片段，只有视频分支会填。
+    # 与音频分开是因为两者写进向量库的 media_type 不同，上层要能分辨
+    video_segments: list[TranscriptSegment] = field(default_factory=list)
+    # 视频的画面描述（开了画面理解才有），同样带绝对起止毫秒。
+    # 上层拿它和 video_segments 一起做向量化，见 `_index_video_segments`
+    visual_shots: list[VisualShot] = field(default_factory=list)
+
+
+def _enabled_formats() -> list[InputFormat]:
+    """把 document_formats 声明的格式名解析成 InputFormat 成员。
+
+    枚举成员在 docling 各小版本之间有增减，取不到就跳过并记一条日志，
+    不让整个 worker 起不来。
+    """
+    formats: list[InputFormat] = []
+    missing: list[str] = []
+    for name in DOCLING_FORMAT_NAMES:
+        fmt = getattr(InputFormat, name, None)
+        if fmt is None:
+            missing.append(name)
+        else:
+            formats.append(fmt)
+    if missing:
+        log.warning(
+            "当前 docling 版本不认识这些输入格式，已跳过：%s", ", ".join(missing)
+        )
+    return formats
+
+
+def _set_option(options: Any, names: tuple[str, ...], value: Any) -> None:
+    """给流水线选项赋值，只认对象上真实存在的字段名。
+
+    docling 换版本时经常改选项名（比如公式识别就有 do_formula_detection /
+    do_formula_enrichment 两种写法），直接赋值会被 pydantic 拒掉从而炸掉整次解析。
+    """
+    for name in names:
+        if hasattr(options, name):
+            try:
+                setattr(options, name, value)
+            except Exception:  # noqa: BLE001 - 选项不可写就跳过，不影响主流程
+                log.warning("流水线选项 %s 赋值失败，已跳过", name, exc_info=True)
+            return
+    log.info("当前 docling 版本没有 %s 选项，跳过", " / ".join(names))
+
+
+def _apply_ocr_model_dir(pipeline_options: Any) -> None:
+    """让 docling 的 OCR 引擎也用 PICTURE_OCR_MODEL_DIR 那份模型。
+
+    docling 默认的 `ocr_options` 是 OcrAutoOptions（kind=auto），它自己挑引擎、
+    模型落点也由引擎自己决定——于是同一套 RapidOCR 模型会被下两份：
+    docling 那条落在包内默认目录，我们的插图 OCR（`picture_ocr`）落在配置的目录。
+
+    配了 PICTURE_OCR_MODEL_DIR 就把 ocr_options 显式指成 RapidOcrOptions，
+    并通过它的 `rapidocr_params` 直接透传 `Global.model_root_dir`——这正是
+    `picture_ocr` 用的那个键，两条路就共用同一个目录、同一份文件了。
+
+    刻意不写死三个模型文件名：docling 在没有 artifacts_path 时走的是
+    「让 RapidOCR 自己解析并缓存」那条分支（见 rapid_ocr_model.py），
+    只要给它 model_root_dir，文件名与版本仍由 rapidocr 自己决定，
+    换版本、换语种都不用改这里。
+
+    没配目录时什么都不做，保持 docling 原本的 auto 选择。
+    """
+    model_dir = settings.PICTURE_OCR_MODEL_DIR.strip()
+    if not model_dir or not hasattr(pipeline_options, "ocr_options"):
+        return
+
+    try:
+        from docling.datamodel.pipeline_options import RapidOcrOptions
+    except ImportError:  # pragma: no cover - 老版本 docling 没有这个类
+        log.info("当前 docling 版本没有 RapidOcrOptions，OCR 模型目录沿用其默认位置")
+        return
+
+    if "rapidocr_params" not in getattr(RapidOcrOptions, "model_fields", {}):
+        # 这个字段是把参数透传给 rapidocr 的唯一入口，没有它就没法指定目录
+        log.warning(
+            "当前 docling 的 RapidOcrOptions 没有 rapidocr_params 字段，"
+            "无法让 docling 的 OCR 复用 PICTURE_OCR_MODEL_DIR"
+        )
+        return
+
+    Path(model_dir).mkdir(parents=True, exist_ok=True)
+    _set_option(
+        pipeline_options,
+        ("ocr_options",),
+        RapidOcrOptions(rapidocr_params={"Global.model_root_dir": model_dir}),
+    )
+    log.info("docling 的 OCR 引擎已指向 RapidOCR，模型目录=%s", model_dir)
+
+
+def _build_converter() -> DocumentConverter:
+    pipeline_options = PdfPipelineOptions()
+    # 扫描件 PDF 和纯图片靠 OCR
+    _set_option(pipeline_options, ("do_ocr",), True)
+    _set_option(pipeline_options, ("do_table_structure",), True)
+    _set_option(
+        pipeline_options, ("do_formula_enrichment", "do_formula_detection"), True
+    )
+    _set_option(pipeline_options, ("generate_picture_images",), True)
+    _set_option(pipeline_options, ("generate_table_images",), True)
+    _set_option(pipeline_options, ("images_scale",), 2.0)
+    # OCR 模型目录与插图 OCR 共用一份，避免同一套模型下两遍
+    _apply_ocr_model_dir(pipeline_options)
+
+    formats = _enabled_formats()
+    format_options: dict[InputFormat, Any] = {}
+    if InputFormat.PDF in formats:
+        format_options[InputFormat.PDF] = PdfFormatOption(
+            pipeline_options=pipeline_options
+        )
+    if getattr(InputFormat, "IMAGE", None) in formats:
+        format_options[InputFormat.IMAGE] = ImageFormatOption(
+            pipeline_options=pipeline_options
+        )
+
+    log.info("docling 转换器已启用格式：%s", [f.name for f in formats])
+    return DocumentConverter(allowed_formats=formats, format_options=format_options)
+
+
+_converter: Optional[DocumentConverter] = None
+
+
+def _get_converter() -> DocumentConverter:
+    """转换器要复用：构造时会加载版面/表格模型，每篇文档重建一次非常慢。"""
+    global _converter
+    if _converter is None:
+        _converter = _build_converter()
+    return _converter
+
+
+# 纯文本按这个顺序试解码。国内的 .txt 相当一部分是 GBK 系编码，
+# 直接按 UTF-8 读会抛 UnicodeDecodeError 把整个任务打成失败。
+# gb18030 是 GBK / GB2312 的超集，两档基本覆盖实际会遇到的文件
+_TEXT_ENCODINGS = ("utf-8-sig", "gb18030")
+
+
+def _read_plain_text(source_path: Path) -> str:
+    """把纯文本文件读成字符串，自己做一层编码兜底。"""
+    raw = source_path.read_bytes()
+    # 记事本「另存为 -> Unicode」出来的就是带 BOM 的 UTF-16。gb18030 几乎不会解码
+    # 失败，会把它当乱码中文吃下去，所以 BOM 必须排在编码猜测之前判
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16")
+    for encoding in _TEXT_ENCODINGS:
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    # 两档都不行时用替换字符兜底：宁可少数字符变成 U+FFFD，也不让整篇导入失败
+    log.warning("纯文本编码识别失败，改用 UTF-8 容错解码：%s", source_path.name)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _picture_texts(image_paths: list[Path], config: dict) -> dict[str, str]:
+    """把每张配图认出 / 理解出的文字，整理成 {图片文件名: 追加进正文的 Markdown}。
+
+    两步都是「有就加、没有就跳过」，任一步失败都不影响正文本身：
+    - OCR 取字：本地跑、免费、恒开（PICTURE_OCR_ENABLED 可关）；
+    - 深度理解：走多模态厂商 API，只有向导勾选了才做。
+
+    产出的文字用引用块包起来并标明来源，人读 Markdown 时能分清哪些是原文、
+    哪些是机器补的；分块时这些行和正文一样会被切进块里参与检索。
+    """
+    if not image_paths:
+        return {}
+
+    from app.services import picture_ocr, picture_understanding
+
+    blocks: dict[str, list[str]] = {}
+
+    def add(image_path: Path, label: str, text: str) -> None:
+        body = " ".join(text.split()) if label == "图中文字" else text.strip()
+        if not body:
+            return
+        blocks.setdefault(image_path.name, []).append(f"> **{label}**：{body}")
+
+    for image_path, text in picture_ocr.ocr_images(image_paths):
+        add(image_path, "图中文字", text)
+
+    modes, vendor = picture_understanding.options_from_config(config)
+    if modes:
+        outcome = picture_understanding.understand_pictures(
+            image_paths, modes=modes, vendor=vendor
+        )
+        for item in outcome.items:
+            add(item.image_path, item.label, item.text)
+        for note in outcome.notes:
+            log.info("配图理解提示：%s", note)
+
+    return {name: "\n>\n".join(lines) for name, lines in blocks.items()}
+
+
+def _markdown_result(
+    output_dir: Path,
+    markdown: str,
+    image_paths: list[Path],
+    audio_segments: Optional[list[TranscriptSegment]] = None,
+    video_segments: Optional[list[TranscriptSegment]] = None,
+    visual_shots: Optional[list[VisualShot]] = None,
+) -> ParseResult:
+    """音视频分支的共用收尾：落盘 content.md 并装成 ParseResult。
+
+    文件名与 docling 分支保持一致，下游按 markdown_path 取内容时不用分类型判断。
+    """
+    md_file_path = output_dir / "content.md"
+    md_file_path.write_text(markdown, encoding="utf-8")
+    return ParseResult(
+        markdown=markdown,
+        markdown_path=md_file_path,
+        image_paths=image_paths,
+        audio_segments=audio_segments or [],
+        video_segments=video_segments or [],
+        visual_shots=visual_shots or [],
+    )
+
+
+def parse_document(
+    source_path: Path,
+    output_dir: Path,
+    config: Optional[dict] = None,
+) -> ParseResult:
+    """把 PDF / Word / PPT / Excel / 图片 / HTML / Markdown / 纯文本 / 音频 / 视频
+    转成 Markdown。
+
+    config 是导入向导传下来的解析配置：视频分支用它区分极速（纯文案）/ 深度
+    （文案 + 画面）模式以及画面理解用哪家多模态厂商，音视频分支还用它取
+    ASR 精度与说话人识别（向导「媒体处理」那几项）。
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # 纯文本 docling 不认（InputFormat 里没有 TXT），内容本身就是正文，直接落盘
+    if is_plain_text(source_path.name):
+        return _markdown_result(output_dir, _read_plain_text(source_path), [])
+
+    # 音频交给 ASR，docling 不认这些格式。转写产物只有正文没有图片；
+    # 句子片段一并带出去，上层用它做向量化（带时间点，供检索后定位播放）
+    if is_audio(source_path.name):
+        from app.services import audio_transcriber
+
+        transcript = audio_transcriber.transcribe(
+            source_path, audio_transcriber.options_from_config(config or {})
+        )
+        return _markdown_result(
+            output_dir,
+            audio_transcriber.to_markdown(source_path, transcript),
+            [],
+            transcript.segments,
+        )
+
+    # 视频：极速模式只转写音轨，深度模式再按采样率抽帧、把帧交给多模态厂商描述成
+    # 文字，帧按图片产物返回。转写片段与画面描述一并带出去，上层用它们做向量化
+    #（都带时间点，供检索后定位播放）
+    if is_video(source_path.name):
+        from app.services import audio_transcriber, video_processor
+
+        result = video_processor.process_video(
+            source_path,
+            output_dir,
+            options=video_processor.options_from_config(config or {}),
+            asr_options=audio_transcriber.options_from_config(config or {}),
+        )
+        return _markdown_result(
+            output_dir,
+            result.markdown,
+            result.frame_paths,
+            video_segments=result.transcript_segments,
+            visual_shots=result.visual_shots,
+        )
+
+    result = _get_converter().convert(str(source_path))
+    doc = result.document
+
+    # 只有真正落盘成功的图片才进列表，后面的占位符替换按这个顺序消费
+    image_names: list[str] = []
+    image_paths: list[Path] = []
+    for index, item in enumerate(doc.pictures):
+        image = getattr(item, "image", None)
+        pil_image = getattr(image, "pil_image", None) if image else None
+        if pil_image is None:
+            continue
+        image_name = f"picture_{index + 1}.png"
+        image_path = output_dir / image_name
+        try:
+            pil_image.save(image_path)
+        except Exception:  # noqa: BLE001 - 单张图存不下不该让整篇解析失败
+            log.warning("图片保存失败：%s", image_path, exc_info=True)
+            continue
+        image_names.append(image_name)
+        image_paths.append(image_path)
+
+    md_content = doc.export_to_markdown()
+
+    # 配图的文字：OCR 认字（恒开）+ 向导勾选的深度理解。
+    # docling 不会把文档内部插图里的字放进正文（PDF 的会被版面后处理吸进 PICTURE，
+    # Word/PPT 那条管道压根没有 OCR），所以这一步是补上「图里的信息」
+    picture_texts = _picture_texts(image_paths, config or {})
+
+    # 逐个把 <!-- image --> 换成真实文件名，并把这张图认出 / 理解出的文字
+    # 紧跟在图片后面。放在原位而不是文末，是为了让它落在正确的章节里——
+    # 分块时会带上所属标题，检索命中后能定位到「文档的哪一节有这张图」。
+    # 不能按占位符序号直接拼 picture_N.png：有些 picture 没有位图（上面被 continue
+    # 掉了），那样会生成指向不存在文件的链接。占位符多于已存图片时直接去掉。
+    remaining = iter(image_names)
+
+    def replace_image_placeholder(_match: re.Match) -> str:
+        name = next(remaining, None)
+        if name is None:
+            return ""
+        block = f"![{Path(name).stem}]({name})"
+        extra = picture_texts.get(name)
+        return f"{block}\n\n{extra}" if extra else block
+
+    final_md = re.sub(r"<!-- image -->", replace_image_placeholder, md_content)
+
+    md_file_path = output_dir / "content.md"
+    md_file_path.write_text(final_md, encoding="utf-8")
+
+    return ParseResult(
+        markdown=final_md,
+        markdown_path=md_file_path,
+        image_paths=image_paths,
+    )

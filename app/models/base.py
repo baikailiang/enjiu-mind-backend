@@ -1,0 +1,7 @@
+"""
+集中导入所有 ORM 模型，方便 Alembic 自动发现 metadata。
+"""
+from app.db.base_class import Base  # noqa: F401
+from app.models.user import User  # noqa: F401
+from app.models.knowledge import KnowledgeBase  # noqa: F401
+from app.models.import_task import KnowledgeImportTask  # noqa: F401

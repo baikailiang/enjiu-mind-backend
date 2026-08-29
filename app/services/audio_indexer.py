@@ -1,0 +1,117 @@
+"""
+音频向量化：把 ASR 转写结果切成带时间点的块，用 bge-m3 转成向量写进 Milvus。
+
+在 worker 里由 `import_task_service` 在解析成功之后调用，链路是：
+
+    FunASR 转写（句子 + 绝对起止毫秒 + 说话人）
+      -> transcript_chunker 按时间轴分块（间隔 / 重叠取自导入向导）
+      -> embedding_client 调 bge-m3 换向量
+      -> milvus_client 写入（每条都带 start_ms）
+
+检索命中一条记录后，前端用 start_ms 就能把播放器 seek 到对应时间点。
+检索本身不在本次范围内。
+"""
+import logging
+from dataclasses import dataclass
+
+from app.core.config import settings
+from app.services import embedding_client, milvus_client, transcript_chunker
+from app.services.transcript import TimelineChunk, TranscriptSegment
+
+log = logging.getLogger(__name__)
+
+# 音频写进去的 media_type / content_kind：正文全部来自语音转写
+MEDIA_TYPE_AUDIO = milvus_client.MEDIA_TYPE_AUDIO
+CONTENT_KIND = milvus_client.CONTENT_KIND_TRANSCRIPT
+
+
+@dataclass
+class IndexResult:
+    """一次向量化入库的结果，只用于日志与上层回写。"""
+
+    chunk_count: int
+    collection: str
+
+
+def is_configured() -> bool:
+    """三样都齐了才做向量化：总开关、向量化服务、向量库。
+
+    任缺一样就跳过（记一条日志），不让「还没搭好向量服务」的环境导入不了音频。
+    """
+    return (
+        settings.AUDIO_INDEX_ENABLED
+        and embedding_client.is_configured()
+        and milvus_client.is_configured()
+    )
+
+
+def _to_row(
+    chunk: TimelineChunk, *, kb_id: int, task_id: str, filename: str
+) -> dict:
+    """把一块转成 Milvus 的一行（vector 由调用方补上）。"""
+    return milvus_client.build_row(
+        kb_id=kb_id,
+        task_id=task_id,
+        filename=filename,
+        media_type=MEDIA_TYPE_AUDIO,
+        content_kind=CONTENT_KIND,
+        chunk_index=chunk.index,
+        start_ms=chunk.start_ms,
+        end_ms=chunk.end_ms,
+        text=chunk.text,
+        speakers=",".join(chunk.speakers),
+    )
+
+
+def index_segments(
+    *,
+    kb_id: int,
+    task_id: str,
+    filename: str,
+    segments: list[TranscriptSegment],
+    config: dict,
+) -> IndexResult:
+    """把一个音频文件的转写结果向量化入库，返回写入的块数。
+
+    任何一步失败都抛 RuntimeError：上层会把它落到任务的失败原因里，
+    毕竟「解析成功但没进向量库」的任务看起来是成功的，最容易埋坑。
+    """
+    interval_sec, overlap_sec = transcript_chunker.options_from_config(config)
+    chunks = transcript_chunker.chunk_by_timeline(
+        segments,
+        interval_sec=interval_sec,
+        overlap_sec=overlap_sec,
+        max_chars=settings.AUDIO_CHUNK_MAX_CHARS,
+    )
+    chunks = [c for c in chunks if c.text.strip()]
+    if not chunks:
+        log.info("转写结果里没有可向量化的正文，跳过：task_id=%s", task_id)
+        return IndexResult(chunk_count=0, collection=settings.MILVUS_COLLECTION)
+
+    vectors = embedding_client.embed_texts([c.text for c in chunks])
+    if len(vectors) != len(chunks):
+        raise RuntimeError(
+            f"向量条数与分块数不一致：分块 {len(chunks)}，向量 {len(vectors)}"
+        )
+
+    collection = milvus_client.ensure_collection()
+    # 重投的任务会重跑到这里，先清掉上一次写的，避免同一文件在库里留两份
+    milvus_client.delete_by_task(task_id)
+
+    rows = []
+    for chunk, vector in zip(chunks, vectors):
+        row = _to_row(chunk, kb_id=kb_id, task_id=task_id, filename=filename)
+        row["vector"] = vector
+        rows.append(row)
+
+    inserted = milvus_client.insert_rows(rows)
+    log.info(
+        "音频向量化完成：%s task_id=%s 块=%d 间隔=%ss 重叠=%ss 集合=%s",
+        filename,
+        task_id,
+        inserted,
+        interval_sec,
+        overlap_sec,
+        collection,
+    )
+    return IndexResult(chunk_count=inserted, collection=collection)

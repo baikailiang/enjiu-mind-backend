@@ -1,0 +1,315 @@
+"""
+应用配置：基于 pydantic-settings，从环境变量（.env）加载。
+"""
+import sys
+from functools import lru_cache
+from typing import List
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """全局配置。所有字段均可通过环境变量覆盖。"""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=True,
+        extra="ignore",
+    )
+
+    # 应用基础
+    APP_NAME: str = "恩久智脑"
+    APP_ENV: str = "dev"
+    APP_DEBUG: bool = True
+    APP_VERSION: str = "0.1.0"
+    APP_HOST: str = "0.0.0.0"
+    APP_PORT: int = 8000
+    APP_API_PREFIX: str = "/api/v1"
+
+    # 安全 / JWT
+    SECRET_KEY: str = "change-me-in-production-please-use-a-long-random-string"
+    JWT_ALGORITHM: str = "HS256"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 默认 1 天
+
+    # MySQL
+    MYSQL_HOST: str = "127.0.0.1"
+    MYSQL_PORT: int = 3306
+    MYSQL_USER: str = "root"
+    MYSQL_PASSWORD: str = "123456"
+    MYSQL_DB: str = "enjiu_mind"
+    MYSQL_CHARSET: str = "utf8mb4"
+
+    # CORS
+    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+
+    # 初始超级管理员（init_db 时使用）
+    FIRST_SUPERUSER_USERNAME: str = "admin"
+    FIRST_SUPERUSER_PASSWORD: str = "admin@123456"
+
+    # 文件上传 / 文档解析输出目录
+    UPLOAD_DIR: str = "uploads"
+    PARSED_DIR: str = "parsed"
+
+    # Redis（缓存 / Celery 消息队列）
+    REDIS_HOST: str = "127.0.0.1"
+    REDIS_PORT: int = 6379
+    REDIS_DB: int = 0
+    REDIS_PASSWORD: str = ""
+
+    # Celery：默认复用 REDIS_* 配置，broker 与 result backend 各占一个独立 db
+    CELERY_BROKER_URL: str = ""
+    CELERY_RESULT_BACKEND: str = ""
+    CELERY_BROKER_DB: int = 1
+    CELERY_BACKEND_DB: int = 2
+    # 单个解析任务的硬/软超时（秒）。软超时先抛异常好让任务把失败原因写库
+    CELERY_TASK_TIME_LIMIT: int = 1800
+    CELERY_TASK_SOFT_TIME_LIMIT: int = 1500
+    # Redis broker 的消息重投时间，必须大于 CELERY_TASK_TIME_LIMIT，
+    # 否则长任务还在跑就会被重复投递给另一个 worker
+    CELERY_VISIBILITY_TIMEOUT: int = 3600
+    # 同一个导入任务最多被投递执行几次（worker 被杀后由 broker 重投，用它兜住崩溃循环）
+    IMPORT_TASK_MAX_ATTEMPTS: int = 3
+
+    # 文档解析模型（docling 经 HuggingFace Hub 下载）
+    # 镜像站地址，留空则走官方 huggingface.co
+    HF_ENDPOINT: str = "https://hf-mirror.com"
+    # 模型缓存根目录，按操作系统二选一。留空则用 HF 默认的 ~/.cache/huggingface
+    DOCLING_MODEL_ROOT_WIN: str = ""
+    DOCLING_MODEL_ROOT_LINUX: str = ""
+
+    # 音频转写（FunASR，达摩院 Paraformer；模型默认从 ModelScope 下载）
+    # ASR 主模型。paraformer-zh 是中文通用模型，自带字级时间戳
+    FUNASR_MODEL: str = "paraformer-zh"
+    # 高级档 ASR 模型，对应前端「ASR 精度 = 高级」。留空则与标准档同模型。
+    # SenseVoiceSmall 是 FunASR 在 CPU 上的高精度多语种模型，对方言和专业词更稳；
+    # 它不产字级时间戳，FunASR 会退化成按 VAD 段给起止时间（粒度约等于
+    # FUNASR_VAD_MAX_SEGMENT_MS），播放定位仍然可用，只是不如标准档精细。
+    # 该档模型加载或推理失败时会自动回落到 FUNASR_MODEL，不会让导入任务失败
+    FUNASR_MODEL_ADVANCED: str = "iic/SenseVoiceSmall"
+    # 说话人识别（声纹聚类）模型，对应前端「说话人识别」开关。留空则该开关不生效
+    FUNASR_SPK_MODEL: str = "cam++"
+    # VAD 模型：长音频先切段再识别，留空则整段送进模型，长音频会爆内存
+    FUNASR_VAD_MODEL: str = "fsmn-vad"
+    # 标点恢复模型，留空则转写结果没有标点
+    FUNASR_PUNC_MODEL: str = "ct-punc"
+    # 模型仓库：ms = ModelScope（达摩院自家，国内直连），
+    # hf = HuggingFace（走上面的 HF_ENDPOINT 镜像）
+    FUNASR_HUB: str = "ms"
+    # 模型缓存根目录，按操作系统二选一。留空则用默认位置 ~/.cache/modelscope
+    # 实际落盘在 <root>/models/<仓库名>/snapshots/master
+    FUNASR_MODEL_ROOT_WIN: str = ""
+    FUNASR_MODEL_ROOT_LINUX: str = ""
+    # 推理设备：cpu / cuda:0
+    FUNASR_DEVICE: str = "cpu"
+    # 推理占用的 CPU 线程数
+    FUNASR_NCPU: int = 4
+    # VAD 切出的单段最长时长（毫秒），越大越吃内存
+    FUNASR_VAD_MAX_SEGMENT_MS: int = 30000
+
+    # 视频导入。极速模式只做语音转写，深度模式额外用 FFmpeg 间隔抽帧
+    # ffmpeg 可执行文件路径。留空则先找 PATH 上的 ffmpeg，
+    # 再回落到 imageio-ffmpeg 自带的静态二进制
+    FFMPEG_BINARY: str = ""
+    # 深度模式的抽帧间隔（秒）
+    VIDEO_FRAME_INTERVAL: int = 2
+    # 单个视频最多抽多少帧，兜住长视频把磁盘写满
+    VIDEO_FRAME_MAX_COUNT: int = 600
+    # 抽出的帧按宽度缩放到多少像素，0 表示保持原分辨率
+    VIDEO_FRAME_WIDTH: int = 960
+    # 探测时长 / 抽帧的子进程超时（秒）
+    FFMPEG_TIMEOUT: int = 1800
+
+    # 音频向量化：转写结果按时间轴分块 -> bge-m3 转向量 -> 写入 Milvus。
+    # 检索命中后前端用记录上的 start_ms 定位播放点
+    # 总开关。关掉则只做转写，不写向量库
+    AUDIO_INDEX_ENABLED: bool = True
+    # 分块的默认时间间隔 / 重叠（秒）。导入向导传了 timeInterval / overlapTime 就用向导的
+    AUDIO_CHUNK_INTERVAL_SEC: int = 30
+    AUDIO_CHUNK_OVERLAP_SEC: int = 5
+    # 单块正文的字数上限，0 表示不限。块越长检索定位越糊
+    AUDIO_CHUNK_MAX_CHARS: int = 1000
+
+    # 向量化模型（bge-m3）：走 OpenAI 兼容的 /embeddings 接口，
+    # Xinference / TEI / vLLM / one-api 等都认这套协议。留空则跳过向量化
+    EMBEDDING_API_BASE: str = ""
+    EMBEDDING_API_KEY: str = ""
+    EMBEDDING_MODEL: str = "bge-m3"
+    # 向量维度，必须与模型一致（bge-m3 是 1024），建集合时写进 schema
+    EMBEDDING_DIM: int = 1024
+    # 单次请求带几条文本；请求超时（秒）
+    EMBEDDING_BATCH_SIZE: int = 16
+    EMBEDDING_TIMEOUT: int = 60
+
+    # 向量库（Milvus）。留空则跳过向量化
+    MILVUS_URI: str = ""
+    # 鉴权：standalone 用 "用户名:密码"，Zilliz Cloud 用 API Key。不鉴权则留空
+    MILVUS_TOKEN: str = ""
+    MILVUS_DB: str = "default"
+    MILVUS_COLLECTION: str = "audio_segments"
+    # 向量距离度量，bge-m3 用余弦
+    MILVUS_METRIC_TYPE: str = "COSINE"
+    MILVUS_TIMEOUT: int = 30
+    # 单次 insert 的条数
+    MILVUS_INSERT_BATCH_SIZE: int = 200
+
+    # 视频向量化：语音转写的文案 +（开了画面理解时）画面描述，都按时间轴分块后
+    # 用 bge-m3 转成向量写进 Milvus，与音频同一个集合，靠 media_type /
+    # content_kind 两个字段区分。检索命中后前端用记录上的 start_ms 定位播放点
+    # 总开关。关掉则视频只产出 Markdown，不写向量库
+    VIDEO_INDEX_ENABLED: bool = True
+
+    # 画面理解：深度模式（文案 + 画面）会把抽出的帧交给厂商的在线多模态模型
+    # 描述成文字，再按文本走 bge-m3。用哪家由向导传下来（advanced.vlmVendor），
+    # 下面这项只是向导没传时的默认值
+    # 默认厂商：qwen / zhipu / doubao / openai
+    VLM_VENDOR: str = "qwen"
+    # 同一个时间窗口内的帧合成一次多图请求，一次最多带几帧。
+    # 帧越多越贵，也越容易超厂商的图片数与 token 上限；超出则在窗口内均匀取样
+    VLM_MAX_FRAMES_PER_CALL: int = 4
+    # 单个视频最多做多少次画面理解调用，兜住长视频把账单打爆。
+    # 超出后剩余窗口不再做画面理解，只保留文案（会在 Markdown 里留一条提示）
+    VLM_MAX_CALLS_PER_VIDEO: int = 200
+    # 单次请求超时（秒）、单次回答的 token 上限
+    VLM_TIMEOUT: int = 120
+    VLM_MAX_TOKENS: int = 512
+    # 单个窗口失败重试几次（网络抖动很常见），用完还失败就跳过这个窗口
+    VLM_MAX_RETRIES: int = 2
+    # 画面描述的提示词。要的是能被检索命中的客观描述，不是文学化解说
+    VLM_PROMPT: str = (
+        "这是同一段视频里按时间顺序抽取的若干帧画面。"
+        "请用中文客观描述画面中的关键信息：出现的文字（板书、字幕、PPT 标题与要点）、"
+        "图表的结构与数据、演示的操作步骤、场景与人物动作。"
+        "只描述看得见的内容，不要推测、不要评价，不要提到帧号或图片张数。"
+        "控制在 200 字以内。"
+    )
+
+    # 各厂商的密钥 / 模型 / 接口地址。地址留空则用 vlm_client.VENDORS 里内置的官方地址
+    VLM_QWEN_API_KEY: str = ""
+    VLM_QWEN_MODEL: str = "qwen-vl-max-latest"
+    VLM_QWEN_API_BASE: str = ""
+    VLM_ZHIPU_API_KEY: str = ""
+    VLM_ZHIPU_MODEL: str = "glm-4v-plus"
+    VLM_ZHIPU_API_BASE: str = ""
+    VLM_DOUBAO_API_KEY: str = ""
+    # 豆包填的是控制台里推理接入点的 ID（形如 ep-2024xxxx），没有通用模型名
+    VLM_DOUBAO_MODEL: str = ""
+    VLM_DOUBAO_API_BASE: str = ""
+    VLM_OPENAI_API_KEY: str = ""
+    VLM_OPENAI_MODEL: str = "gpt-4o"
+    VLM_OPENAI_API_BASE: str = ""
+
+    # 文档 / 图片向量化：解析出的 Markdown 正文按导入向导的切分策略分块，
+    # 用 bge-m3 转成向量写进 Milvus（与音视频同一个集合，media_type 记
+    # document / image）。图片的正文全部来自 OCR，content_kind 记 ocr
+    # 总开关。关掉则文档只解析成 Markdown，不写向量库
+    DOCUMENT_INDEX_ENABLED: bool = True
+    # 向导没传时的默认分块参数：
+    # 语义切分的单块最大字数 / 固定长度切分的分段长度与重叠字数
+    DOCUMENT_CHUNK_MAX_CHARS: int = 512
+    DOCUMENT_CHUNK_SEGMENT_LENGTH: int = 512
+    DOCUMENT_CHUNK_OVERLAP_CHARS: int = 50
+    # 短于这个字数的块直接丢掉（页码、孤立符号之类），0 表示都留着
+    DOCUMENT_CHUNK_MIN_CHARS: int = 15
+
+    # 文档配图的文字提取。docling 只在「整个文件就是一张图」时才 OCR，
+    # 文档内部插的图（PDF 里嵌的图、Word/PPT 里贴的截图）里的字它不会放进正文，
+    # 所以解析后对落盘的配图单独跑一遍 OCR，认出的文字并进正文一起检索。
+    # 引擎是 RapidOCR（ONNXRuntime + PP-OCRv6），模型随包自带、纯离线、不花钱
+    # 总开关。关掉则只把配图原样提取出来，不认字
+    PICTURE_OCR_ENABLED: bool = True
+    # 模型目录。留空用 rapidocr 包自带的 site-packages/rapidocr/models；
+    # 配了则模型下到 / 读自这个目录（平铺存放三个 .onnx，合计约 32MB）。
+    # 模型从 ModelScope 拉，不走 HuggingFace
+    PICTURE_OCR_MODEL_DIR: str = ""
+    # 识别结果的置信度下限，低于这个分数的文字片段丢掉
+    PICTURE_OCR_MIN_SCORE: float = 0.6
+    # 宽或高小于这个像素的图直接跳过：图标、分隔线、项目符号占了配图的大头
+    PICTURE_OCR_MIN_PIXELS: int = 80
+    # 单篇文档最多认多少张图，兜住几百页 PDF 把解析时间拖爆
+    PICTURE_OCR_MAX_IMAGES: int = 200
+
+    # 配图深度理解：在 OCR 取字之外，再调多模态厂商 API 理解图片内容。
+    # 由导入向导勾选才做（解析策略 -> 视觉/OCR -> 配图深度理解，可多选）：
+    # visual_semantic 描述图画了什么、chart_data 把图表还原成表格。
+    # 厂商与密钥复用上面的 VLM_* 配置（和视频画面理解同一套）
+    # 单篇文档最多调用多少次（张数 × 勾选的模式数），兜住 API 账单
+    PICTURE_VLM_MAX_CALLS: int = 50
+
+    # 检索 / RAG（Haystack 流水线，见 app/haystack）
+    # 一次检索返回多少条
+    RAG_TOP_K: int = 5
+    # 作答用的大模型：厂商留空则沿用 VLM_VENDOR，地址与密钥都复用那套厂商配置
+    #（同一个平台的 OpenAI 兼容接口），只有模型名要单独配——文本模型不是视觉模型
+    RAG_LLM_VENDOR: str = ""
+    # 留空则用 pipelines.DEFAULT_LLM_MODELS 里的默认文本模型
+    #（豆包没有通用模型名，必须填控制台里的推理接入点 ID）
+    RAG_LLM_MODEL: str = ""
+    RAG_MAX_TOKENS: int = 1024
+    RAG_TIMEOUT: int = 120
+
+    @property
+    def SQLALCHEMY_DATABASE_URI(self) -> str:
+        return (
+            f"mysql+pymysql://{self.MYSQL_USER}:{self.MYSQL_PASSWORD}"
+            f"@{self.MYSQL_HOST}:{self.MYSQL_PORT}/{self.MYSQL_DB}"
+            f"?charset={self.MYSQL_CHARSET}"
+        )
+
+    def redis_uri(self, db: int) -> str:
+        """拼接指定 db 的 Redis 连接串。"""
+        auth = f":{self.REDIS_PASSWORD}@" if self.REDIS_PASSWORD else ""
+        return f"redis://{auth}{self.REDIS_HOST}:{self.REDIS_PORT}/{db}"
+
+    @property
+    def REDIS_URI(self) -> str:
+        return self.redis_uri(self.REDIS_DB)
+
+    @property
+    def CELERY_BROKER(self) -> str:
+        return self.CELERY_BROKER_URL or self.redis_uri(self.CELERY_BROKER_DB)
+
+    @property
+    def CELERY_BACKEND(self) -> str:
+        return self.CELERY_RESULT_BACKEND or self.redis_uri(self.CELERY_BACKEND_DB)
+
+    @staticmethod
+    def _platform_path(win: str, other: str) -> str:
+        """按操作系统二选一的路径配置：Windows 取 win，其余平台（Linux / macOS）取 other。
+
+        统一 strip，返回空串表示「这台机器没配」，回落到什么默认值由调用方决定。
+        """
+        value = win if sys.platform.startswith("win") else other
+        return value.strip()
+
+    @property
+    def DOCLING_MODEL_ROOT(self) -> str:
+        """docling 模型缓存根目录，空串表示用 HF 默认位置 ~/.cache/huggingface。"""
+        return self._platform_path(
+            self.DOCLING_MODEL_ROOT_WIN, self.DOCLING_MODEL_ROOT_LINUX
+        )
+
+    @property
+    def FUNASR_MODEL_ROOT(self) -> str:
+        """FunASR 模型缓存根目录，落盘在 <root>/models/<仓库名>/snapshots/master。
+
+        空串表示不单独指定，用 ModelScope 默认位置 ~/.cache/modelscope。
+        只在 FUNASR_HUB=ms 时生效：hub=hf 时 FunASR 走 huggingface_hub，
+        落点由 HF_HOME 决定，只能跟 docling 共用一份 HF 缓存。
+        """
+        return self._platform_path(
+            self.FUNASR_MODEL_ROOT_WIN, self.FUNASR_MODEL_ROOT_LINUX
+        )
+
+    @property
+    def CORS_ORIGINS_LIST(self) -> List[str]:
+        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()

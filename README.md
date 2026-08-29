@@ -1,0 +1,213 @@
+# 恩久智脑 (Enjiu Mind) - 后端
+
+> 河南恩久科技信息有限公司 · AI 后端管理平台服务端
+
+基于 **Python + FastAPI** 构建的 AI 后端管理平台后端服务，提供智能体、知识库、模型、技能、工具等核心模块的统一管理 API。
+
+## 技术栈
+
+| 类别       | 技术                                          |
+| ---------- | --------------------------------------------- |
+| 语言       | Python 3.11+                                  |
+| Web 框架   | FastAPI                                       |
+| 数据验证   | Pydantic v2                                   |
+| ORM        | SQLAlchemy 2.x                                |
+| 数据库     | MySQL 8.0+                                    |
+| 迁移工具   | Alembic                                       |
+| 鉴权       | JWT (python-jose) + passlib (bcrypt)          |
+| 异步任务   | Celery + Redis                                |
+| 缓存       | Redis                                         |
+| 配置管理   | pydantic-settings                             |
+| 日志       | loguru / structlog                            |
+| 测试       | pytest + httpx                                 |
+| 依赖管理   | pip + requirements.txt / poetry               |
+
+## 目录结构
+
+```
+enjiu-mind-backend/
+├── app/                          # 应用主包
+│   ├── __init__.py
+│   ├── main.py                   # FastAPI 应用入口
+│   │
+│   ├── api/                      # 路由层
+│   │   ├── __init__.py
+│   │   ├── deps.py               # 公共依赖（鉴权、DB session 等）
+│   │   └── v1/                   # API v1 版本
+│   │       ├── __init__.py
+│   │       ├── router.py         # v1 聚合路由
+│   │       └── endpoints/        # 各业务模块端点
+│   │           ├── __init__.py
+│   │           ├── auth.py       # 登录 / 注册 / Token
+│   │           ├── users.py      # 用户管理
+│   │           ├── agents.py     # 智能体管理
+│   │           ├── knowledge.py  # 知识库管理
+│   │           ├── models.py     # 模型管理
+│   │           ├── skills.py     # 技能管理
+│   │           └── system.py     # 系统设置 / 监控
+│   │
+│   ├── core/                     # 核心配置与基础设施
+│   │   ├── __init__.py
+│   │   ├── config.py             # 配置加载（Settings）
+│   │   ├── security.py           # JWT / 密码哈希
+│   │   ├── logging.py            # 日志配置
+│   │   └── exceptions.py         # 全局异常处理
+│   │
+│   ├── models/                   # SQLAlchemy ORM 模型
+│   │   ├── __init__.py
+│   │   ├── base.py               # 声明基类
+│   │   ├── user.py
+│   │   ├── agent.py
+│   │   ├── knowledge.py
+│   │   ├── model.py
+│   │   └── skill.py
+│   │
+│   ├── schemas/                  # Pydantic 数据契约（DTO）
+│   │   ├── __init__.py
+│   │   ├── common.py             # 通用响应/分页模型
+│   │   ├── user.py
+│   │   ├── agent.py
+│   │   ├── knowledge.py
+│   │   ├── model.py
+│   │   └── skill.py
+│   │
+│   ├── services/                 # 业务服务层
+│   │   ├── __init__.py
+│   │   ├── user_service.py
+│   │   ├── agent_service.py
+│   │   └── ...
+│   │
+│   └── db/                       # 数据库连接与会话
+│       ├── __init__.py
+│       ├── base_class.py         # 声明基类
+│       ├── session.py            # SessionLocal / engine
+│       └── init_db.py            # 初始化数据
+│
+├── alembic/                      # 数据库迁移
+│   ├── env.py
+│   ├── script.py.mako
+│   └── versions/
+│
+├── tests/                        # 测试用例
+│   ├── __init__.py
+│   ├── conftest.py
+│   ├── api/
+│   └── services/
+│
+├── scripts/                      # 运维 / 初始化脚本
+│   ├── init_db.sh
+│   └── start.sh
+│
+├── .env.example                  # 环境变量样例
+├── .gitignore
+├── requirements.txt              # Python 依赖
+├── pyproject.toml                # 项目元数据（可选）
+├── alembic.ini                   # Alembic 配置
+├── Dockerfile
+├── docker-compose.yml
+└── README.md
+```
+
+## 快速开始
+
+### 1. 准备环境
+
+- Python 3.11+
+- MySQL 8.0+
+- Redis 7+ （可选，用于缓存与异步任务）
+
+### 2. 安装依赖
+
+```bash
+# 创建虚拟环境
+python -m venv .venv
+
+# 激活虚拟环境
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+# Windows CMD
+.venv\Scripts\activate.bat
+# macOS / Linux
+source .venv/bin/activate
+
+# 安装依赖
+pip install -r requirements.txt
+```
+
+### 3. 配置环境变量
+
+```bash
+cp .env.example .env
+# 编辑 .env，填入数据库连接、JWT 密钥等
+```
+
+### 4. 初始化数据库
+
+```bash
+# 创建数据库
+mysql -u root -p -e "CREATE DATABASE enjiu_mind CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+
+# 执行迁移
+alembic upgrade head
+
+# 初始化基础数据
+python -m app.db.init_db
+```
+
+### 5. 启动服务
+
+```bash
+# 开发模式（热重载）
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+# 或使用脚本
+bash scripts/start.sh
+```
+
+### 6. 启动 Celery worker
+
+文档解析等耗时任务由 Celery worker 执行，**API 进程和 worker 进程都要起**，否则导入任务会一直停在「导入中」。前置依赖是 Redis（见 `.env` 的 `REDIS_*`）。
+
+```bash
+# Linux / macOS
+celery -A app.core.celery_app.celery_app worker -l info -Q celery --concurrency=2
+
+# Windows：prefork 池在 Windows 上不可用，必须指定 solo 或 threads 池
+celery -A app.core.celery_app.celery_app worker -l info -P solo
+```
+
+要点：
+
+- `solo` 池同时只能跑一个任务，本地开发够用；Linux 上用默认 prefork 池配 `--concurrency` 控制并发。
+- worker 被 kill 或 OOM 时，消息会由 broker 重新投递（`task_acks_late` + `task_reject_on_worker_lost`），任务从 `processing` 被重新领取继续跑；连续失败达到 `IMPORT_TASK_MAX_ATTEMPTS` 次后判为失败，不会无限重试。
+- `CELERY_VISIBILITY_TIMEOUT` 必须大于 `CELERY_TASK_TIME_LIMIT`，否则长任务还在跑就会被重复投递。
+
+访问：
+
+- API 根路径：http://localhost:8000
+- Swagger UI：http://localhost:8000/docs
+- ReDoc：http://localhost:8000/redoc
+
+## API 版本规范
+
+所有接口统一前缀 `/api/v1`，例如：
+
+```
+POST   /api/v1/auth/login
+POST   /api/v1/auth/register
+GET    /api/v1/users/me
+GET    /api/v1/agents
+POST   /api/v1/agents
+...
+```
+
+## 开发规范
+
+- **代码风格**：遵循 PEP 8，使用 `black` + `isort` 格式化，`ruff` 做静态检查
+- **类型注解**：所有公共函数必须包含类型注解
+- **Git 规范**：使用 Conventional Commits（feat / fix / docs / refactor ...）
+- **测试要求**：新增业务逻辑必须配套单元测试
+
+## 许可证
+
+Copyright © 2026 河南恩久科技信息有限公司. All Rights Reserved.

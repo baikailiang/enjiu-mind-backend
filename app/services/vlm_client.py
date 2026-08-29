@@ -1,0 +1,220 @@
+"""
+画面理解：把视频抽出的帧交给厂商的在线多模态模型，换成能被检索命中的中文描述。
+
+模型一律不在本地跑，走各家厂商的在线 API。当前支持的四家（通义千问 VL、智谱
+GLM-4V、火山豆包 vision、OpenAI）接口都兼容 OpenAI 的 chat/completions 多模态
+消息格式——content 里混排 text 与 image_url，图片用 base64 的 data URL 传，
+所以这里只有一套请求逻辑，厂商之间的差异收敛成「地址 + 模型 + 密钥」三项配置。
+
+厂商与开关都由导入向导决定（前端「解析策略 -> 媒体处理 -> 画面理解 / 多模态厂商」），
+取法见 `resolve_vendor`。只在 worker 里被用到（经 `video_processor`）。
+"""
+import base64
+import logging
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Optional
+
+import httpx
+
+from app.core.config import settings
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Vendor:
+    """一家厂商的固定信息：官方地址与配置项前缀。"""
+
+    key: str
+    label: str
+    # 官方接口地址（OpenAI 兼容风格，末尾不带 /）。配置里填了 API_BASE 就用配置的
+    api_base: str
+
+
+# 取值与前端 advanced.vlmVendor 一致
+VENDORS: dict[str, Vendor] = {
+    "qwen": Vendor(
+        "qwen", "阿里通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    ),
+    "zhipu": Vendor("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4"),
+    "doubao": Vendor(
+        "doubao", "火山豆包", "https://ark.cn-beijing.volces.com/api/v3"
+    ),
+    "openai": Vendor("openai", "OpenAI", "https://api.openai.com/v1"),
+}
+
+DEFAULT_VENDOR = "qwen"
+
+
+@dataclass(frozen=True)
+class VendorConfig:
+    """一次调用要用到的全部厂商参数。"""
+
+    key: str
+    label: str
+    api_base: str
+    model: str
+    api_key: str
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.api_base.rstrip('/')}/chat/completions"
+
+    @property
+    def is_ready(self) -> bool:
+        """密钥和模型都得有：豆包的「模型」是控制台里的接入点 ID，没有默认值。"""
+        return bool(self.api_key and self.model)
+
+
+def normalize_vendor(value: object) -> str:
+    """把前端传来的厂商值归一化，认不出的一律回落到配置里的默认厂商。"""
+    key = str(value or "").strip().lower()
+    if key in VENDORS:
+        return key
+    fallback = settings.VLM_VENDOR.strip().lower()
+    return fallback if fallback in VENDORS else DEFAULT_VENDOR
+
+
+def resolve_vendor(vendor: object) -> VendorConfig:
+    """厂商标识 -> 完整配置。配置项按 VLM_<厂商>_ 前缀取，缺项留空由 is_ready 判定。"""
+    key = normalize_vendor(vendor)
+    meta = VENDORS[key]
+    prefix = f"VLM_{key.upper()}_"
+    api_base = str(getattr(settings, prefix + "API_BASE", "") or "").strip()
+    return VendorConfig(
+        key=key,
+        label=meta.label,
+        api_base=api_base or meta.api_base,
+        model=str(getattr(settings, prefix + "MODEL", "") or "").strip(),
+        api_key=str(getattr(settings, prefix + "API_KEY", "") or "").strip(),
+    )
+
+
+def is_configured(vendor: object) -> bool:
+    """这家厂商配齐了没有。没配齐时上层跳过画面理解，只做文案。"""
+    return resolve_vendor(vendor).is_ready
+
+
+def _data_url(frame_path: Path) -> str:
+    """把帧读成 data URL。四家都认这种内联图片，省得先把帧传到对象存储。"""
+    encoded = base64.b64encode(frame_path.read_bytes()).decode("ascii")
+    suffix = frame_path.suffix.lower()
+    mime = "image/png" if suffix == ".png" else "image/jpeg"
+    return f"data:{mime};base64,{encoded}"
+
+
+def _build_payload(config: VendorConfig, frame_paths: list[Path], prompt: str) -> dict:
+    """拼 chat/completions 的请求体：一段提示词 + 若干张图。"""
+    content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for frame_path in frame_paths:
+        content.append(
+            {"type": "image_url", "image_url": {"url": _data_url(frame_path)}}
+        )
+    return {
+        "model": config.model,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": settings.VLM_MAX_TOKENS,
+        # 不传 temperature：几家厂商对取值范围的要求不一致，用各自的默认值最稳
+        "stream": False,
+    }
+
+
+def _parse_answer(payload: Any) -> str:
+    """从响应里取出文字。content 可能是字符串，也可能是分段列表。"""
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"多模态服务没有返回 choices：{str(payload)[:200]}")
+
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+
+    if isinstance(content, list):
+        parts = [
+            str(item.get("text", ""))
+            for item in content
+            if isinstance(item, dict) and item.get("type") in (None, "text")
+        ]
+        content = "".join(parts)
+    text = str(content or "").strip()
+    if not text:
+        raise RuntimeError("多模态服务返回了空描述")
+    return text
+
+
+def _request(config: VendorConfig, payload: dict) -> str:
+    """发一次请求。网络错误与非 2xx 都转成带上下文的 RuntimeError。"""
+    try:
+        response = httpx.post(
+            config.endpoint,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {config.api_key}",
+            },
+            json=payload,
+            timeout=settings.VLM_TIMEOUT,
+        )
+        response.raise_for_status()
+        return _parse_answer(response.json())
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(
+            f"{config.label} 返回 {exc.response.status_code}："
+            f"{exc.response.text.strip()[:300]}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"{config.label} 不可达（{config.endpoint}）：{exc}") from exc
+    except ValueError as exc:  # json 解析失败
+        raise RuntimeError(f"{config.label} 返回的不是 JSON：{exc}") from exc
+
+
+def describe_frames(
+    frame_paths: list[Path],
+    *,
+    vendor: object = None,
+    prompt: Optional[str] = None,
+) -> str:
+    """把若干帧描述成一段中文文字。
+
+    调的是公网接口，抖一下很常见，所以带几次重试（VLM_MAX_RETRIES）；
+    重试用完仍失败就把异常抛给调用方，由它决定是跳过这个窗口还是让任务失败。
+    """
+    if not frame_paths:
+        raise RuntimeError("没有帧可以描述")
+
+    config = resolve_vendor(vendor)
+    if not config.is_ready:
+        raise RuntimeError(
+            f"{config.label} 的画面理解没配齐："
+            f"请设置 VLM_{config.key.upper()}_API_KEY 与 VLM_{config.key.upper()}_MODEL"
+        )
+
+    payload = _build_payload(config, frame_paths, prompt or settings.VLM_PROMPT)
+    attempts = max(0, settings.VLM_MAX_RETRIES) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            text = _request(config, payload)
+            log.debug(
+                "画面理解成功：厂商=%s 模型=%s 帧数=%d 描述长度=%d",
+                config.key,
+                config.model,
+                len(frame_paths),
+                len(text),
+            )
+            return text
+        except RuntimeError:
+            if attempt >= attempts:
+                raise
+            # 退避一下再试：厂商侧限流时立刻重试只会继续被拒
+            wait = attempt * 2
+            log.warning(
+                "画面理解第 %d/%d 次失败，%ds 后重试（厂商=%s 帧数=%d）",
+                attempt,
+                attempts,
+                wait,
+                config.key,
+                len(frame_paths),
+                exc_info=True,
+            )
+            time.sleep(wait)
+    raise RuntimeError("画面理解重试用尽")  # pragma: no cover - 循环内必然 return 或 raise
