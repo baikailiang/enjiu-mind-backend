@@ -33,7 +33,10 @@ class Vendor:
     api_base: str
 
 
-# 取值与前端 advanced.vlmVendor 一致
+# 键即厂商标识，会写进 ai_models.vendor，也是前端 logo 的文件名
+# （enjiu-mind-frontend/public/vendors/<键>.svg）。
+# 注意：视频深度解析那条链路的「多模态厂商」下拉（前端 add-data-wizard/schema.ts）
+# 只列了前四家——那条路要在后端配 VLM_<厂商>_API_KEY，和模型中心不是同一套配置。
 VENDORS: dict[str, Vendor] = {
     "qwen": Vendor(
         "qwen", "阿里通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -43,6 +46,17 @@ VENDORS: dict[str, Vendor] = {
         "doubao", "火山豆包", "https://ark.cn-beijing.volces.com/api/v3"
     ),
     "openai": Vendor("openai", "OpenAI", "https://api.openai.com/v1"),
+    "deepseek": Vendor("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
+    # 国内站；国际站是 https://api.moonshot.ai/v1，两边的密钥不通用
+    "moonshot": Vendor("moonshot", "月之暗面 Kimi", "https://api.moonshot.cn/v1"),
+    "hunyuan": Vendor(
+        "hunyuan", "腾讯混元", "https://api.hunyuan.cloud.tencent.com/v1"
+    ),
+    "siliconflow": Vendor(
+        "siliconflow", "硅基流动", "https://api.siliconflow.cn/v1"
+    ),
+    # 国内站；国际站是 https://api.minimax.io/v1
+    "minimax": Vendor("minimax", "MiniMax", "https://api.minimaxi.com/v1"),
 }
 
 DEFAULT_VENDOR = "qwen"

@@ -42,7 +42,10 @@ class Settings(BaseSettings):
     MYSQL_CHARSET: str = "utf8mb4"
 
     # CORS
-    CORS_ORIGINS: str = "http://localhost:3000,http://127.0.0.1:3000"
+    CORS_ORIGINS: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "http://localhost:4000,http://127.0.0.1:4000"
+    )
 
     # 初始超级管理员（init_db 时使用）
     FIRST_SUPERUSER_USERNAME: str = "admin"

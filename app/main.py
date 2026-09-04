@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app import __version__
 from app.api.v1.router import api_router
 from app.core.config import settings
+from app.core.errors import install_error_handling
 
 
 @asynccontextmanager
@@ -27,6 +28,12 @@ app = FastAPI(
     redoc_url="/redoc" if settings.APP_DEBUG else None,
     openapi_url="/openapi.json" if settings.APP_DEBUG else None,
 )
+
+# 异常处理要在 CORS 之前装：add_middleware 往前插，先加的在内层，
+# 兜底中间件必须落在 CORSMiddleware 内侧，它返回的 500 才带 CORS 头。
+# 否则数据库报错会以「No 'Access-Control-Allow-Origin' header」的面目出现，
+# 真正的原因被盖掉。详见 app/core/errors.py 顶部的说明。
+install_error_handling(app)
 
 # CORS
 app.add_middleware(

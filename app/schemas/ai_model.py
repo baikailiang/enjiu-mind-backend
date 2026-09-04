@@ -1,0 +1,136 @@
+"""
+AI 模型登记相关的 Pydantic Schema。
+
+密钥只进不出：请求体里可以带 `api_key`，响应里一律只给脱敏后的 `api_key_masked`，
+避免密钥经接口回流到浏览器、日志或前端状态里。
+"""
+from datetime import datetime
+from typing import Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+ModelType = Literal["embedding", "llm", "vlm"]
+DeployType = Literal["local", "cloud"]
+
+
+def mask_api_key(api_key: str) -> str:
+    """脱敏密钥：只保留末尾 4 位，看得出「配过没配过、是不是这一把」就够了。"""
+    key = (api_key or "").strip()
+    if not key:
+        return ""
+    if len(key) <= 4:
+        return "*" * len(key)
+    return f"{'*' * 8}{key[-4:]}"
+
+
+class AiModelBase(BaseModel):
+    # 字段名以 model_ 开头（model_type / model_name），与 pydantic 的保护命名空间
+    # 撞车会刷一堆 UserWarning；这里显式放开，字段名沿用业务叫法不改
+    model_config = ConfigDict(protected_namespaces=())
+
+    name: str = Field(min_length=1, max_length=64, description="显示名称")
+    model_type: ModelType = Field(description="用途：embedding/llm/vlm")
+    deploy_type: DeployType = Field(description="部署方式：local/cloud")
+    vendor: str = Field(default="", max_length=32, description="云厂商标识，本地部署留空")
+    model_name: str = Field(min_length=1, max_length=128, description="调用时传的模型名")
+    api_base: str = Field(min_length=1, max_length=255, description="接口地址")
+    dimension: Optional[int] = Field(
+        default=None, ge=1, le=16384, description="向量维度，仅向量模型有意义"
+    )
+    enabled: bool = Field(default=True, description="是否启用")
+    is_default: bool = Field(default=False, description="是否设为该用途下的默认模型")
+    remark: str = Field(default="", max_length=255, description="备注")
+
+    @field_validator("name", "model_name", "api_base", "vendor", "remark")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("api_base")
+    @classmethod
+    def _drop_trailing_slash(cls, value: str) -> str:
+        # 末尾斜杠不影响调用（拼路径的地方都会 rstrip），但会让「同一个地址」在
+        # 重复登记的判定里变成两个不同的值，所以进库前先规整掉
+        return value.rstrip("/") or value
+
+
+class AiModelCreate(AiModelBase):
+    """新建。云厂商模型必须带密钥，本地部署的可以留空。"""
+
+    api_key: str = Field(default="", max_length=512, description="接口密钥")
+
+
+class AiModelUpdate(BaseModel):
+    """更新。只传要改的字段；`api_key` 不传表示不改动原有密钥。"""
+
+    model_config = ConfigDict(protected_namespaces=())
+
+    name: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    model_name: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    api_base: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    api_key: Optional[str] = Field(default=None, max_length=512)
+    dimension: Optional[int] = Field(default=None, ge=1, le=16384)
+    enabled: Optional[bool] = None
+    is_default: Optional[bool] = None
+    remark: Optional[str] = Field(default=None, max_length=255)
+
+    @field_validator("name", "model_name", "api_base", "remark")
+    @classmethod
+    def _strip(cls, value: Optional[str]) -> Optional[str]:
+        return value.strip() if value is not None else None
+
+    @field_validator("api_base")
+    @classmethod
+    def _drop_trailing_slash(cls, value: Optional[str]) -> Optional[str]:
+        # 与 AiModelBase 同一个理由：末尾斜杠会让重复判定漏掉
+        return (value.rstrip("/") or value) if value is not None else None
+
+
+class AiModel(BaseModel):
+    """模型响应体。注意没有 `api_key`，只有脱敏后的 `api_key_masked`。"""
+
+    id: int
+    name: str
+    model_type: ModelType
+    deploy_type: DeployType
+    vendor: str
+    model_name: str
+    api_base: str
+    api_key_masked: str
+    has_api_key: bool
+    dimension: Optional[int]
+    is_default: bool
+    enabled: bool
+    remark: str
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True, protected_namespaces=())
+
+    @classmethod
+    def from_orm_model(cls, record) -> "AiModel":
+        """从 ORM 记录转响应体，顺手把密钥脱敏。"""
+        return cls(
+            id=record.id,
+            name=record.name,
+            model_type=record.model_type,
+            deploy_type=record.deploy_type,
+            vendor=record.vendor,
+            model_name=record.model_name,
+            api_base=record.api_base,
+            api_key_masked=mask_api_key(record.api_key),
+            has_api_key=bool((record.api_key or "").strip()),
+            dimension=record.dimension,
+            is_default=record.is_default,
+            enabled=record.enabled,
+            remark=record.remark,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+        )
+
+
+class AiModelListResponse(BaseModel):
+    """按用途分组返回，前端三个 Tab 各取一组。"""
+
+    items: list[AiModel]
+    total: int

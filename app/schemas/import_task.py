@@ -40,9 +40,22 @@ class ImportTaskListResponse(BaseModel):
     page_size: int
 
 
+class SkippedFile(BaseModel):
+    """一批上传里被跳过的文件：格式不支持或落盘失败。
+
+    多文件导入时不因为一个文件不合格就让整批失败，被跳过的逐个列在这里，
+    前端可以据此提示用户「哪几个没进来、为什么」。
+    """
+
+    filename: str
+    reason: str
+
+
 class ImportTaskCreateResponse(BaseModel):
     """提交导入后的响应：任务已创建，解析在后台进行。"""
 
     message: str
     batch_id: str
     tasks: list[ImportTask]
+    # 没能登记成任务的文件（格式不支持 / 落盘失败），全部合格时为空数组
+    skipped: list[SkippedFile] = []

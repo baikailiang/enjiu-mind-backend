@@ -2,6 +2,7 @@
 知识库管理接口。
 """
 import logging
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +28,7 @@ from app.schemas.import_task import (
     ImportTask,
     ImportTaskCreateResponse,
     ImportTaskListResponse,
+    SkippedFile,
 )
 from app.schemas.knowledge import (
     DocTrendPoint,
@@ -41,6 +43,10 @@ from app.services import document_formats, import_task_service, knowledge_servic
 from app.tasks.import_tasks import run_import_task
 
 log = logging.getLogger(__name__)
+
+# 上传文件落盘的分块大小。一次导入可能同时上传多个大视频，
+# 整份读进内存会把 API 进程撑爆，所以按块拷贝
+UPLOAD_CHUNK_SIZE = 1024 * 1024
 
 router = APIRouter(prefix="/knowledge", tags=["知识库"])
 
@@ -258,42 +264,74 @@ def import_knowledge_documents(
 
     batch_id = uuid.uuid4().hex
     tasks = []
+    skipped: list[SkippedFile] = []
+    # 已落盘的文件：任务行还没 commit 就出错时要把它们删掉，别留一堆孤儿文件
+    written_paths: list[Path] = []
 
-    for file in files:
-        filename = file.filename or ""
-        reason = document_formats.rejection_reason(filename)
-        if reason:
+    try:
+        for file in files:
+            filename = file.filename or ""
+            reason = document_formats.rejection_reason(filename)
+            if reason:
+                # 一批里有一个格式不支持，不该让其余文件也进不来——
+                # 记下原因跳过，最后在响应里逐个告诉前端
+                log.info("跳过不支持的文件：%s（%s）", filename, reason)
+                skipped.append(SkippedFile(filename=filename, reason=reason))
+                continue
+
+            task_id = uuid.uuid4().hex
+            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            safe_name = Path(filename).name
+            upload_path = upload_base / f"{timestamp}_{task_id}_{safe_name}"
+
+            try:
+                # 分块拷贝而不是 file.file.read()：一次传几个大视频时，
+                # 整份读进内存会把 API 进程直接撑爆
+                with open(upload_path, "wb") as target:
+                    shutil.copyfileobj(file.file, target, UPLOAD_CHUNK_SIZE)
+                written_paths.append(upload_path)
+                file_size = upload_path.stat().st_size
+            except OSError as exc:
+                log.exception("上传文件落盘失败：%s", filename)
+                upload_path.unlink(missing_ok=True)
+                skipped.append(
+                    SkippedFile(
+                        filename=filename, reason=f"文件保存失败：{type(exc).__name__}"
+                    )
+                )
+                continue
+
+            tasks.append(
+                import_task_service.create_task(
+                    db,
+                    kb_id=kb_id,
+                    batch_id=batch_id,
+                    task_id=task_id,
+                    filename=filename,
+                    file_size=file_size,
+                    source_path=upload_path,
+                    output_dir=parsed_base / task_id,
+                    config=config,
+                )
+            )
+
+        # 一个都没登记成功：要么全是不支持的格式，要么全都存不下来
+        if not tasks:
+            detail = "；".join(f"{s.filename}：{s.reason}" for s in skipped)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=reason,
+                detail=detail or "没有可导入的文件",
             )
 
-        task_id = uuid.uuid4().hex
-        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-        safe_name = Path(filename).name
-        upload_path = upload_base / f"{timestamp}_{task_id}_{safe_name}"
-
-        content = file.file.read()
-        with open(upload_path, "wb") as f:
-            f.write(content)
-
-        tasks.append(
-            import_task_service.create_task(
-                db,
-                kb_id=kb_id,
-                batch_id=batch_id,
-                task_id=task_id,
-                filename=filename,
-                file_size=len(content),
-                source_path=upload_path,
-                output_dir=parsed_base / task_id,
-                config=config,
-            )
-        )
-
-    # 任务全部登记成功后再提交，避免中途报错留下半批记录。
-    # 必须先 commit 再投递，否则 worker 可能先跑起来却查不到任务行
-    db.commit()
+        # 任务全部登记成功后再提交，避免中途报错留下半批记录。
+        # 必须先 commit 再投递，否则 worker 可能先跑起来却查不到任务行
+        db.commit()
+    except Exception:
+        # commit 之前出任何问题，把这一批已经写进磁盘的文件清掉
+        db.rollback()
+        for path in written_paths:
+            path.unlink(missing_ok=True)
+        raise
 
     dispatched, failed = [], []
     for task in tasks:
@@ -315,13 +353,19 @@ def import_knowledge_documents(
         )
 
     message = "导入任务已提交，正在后台解析"
+    parts: list[str] = []
     if failed:
-        message = f"{len(dispatched)} 个任务已提交，{len(failed)} 个投递失败"
+        parts.append(f"{len(failed)} 个投递失败")
+    if skipped:
+        parts.append(f"{len(skipped)} 个文件已跳过")
+    if parts:
+        message = f"{len(dispatched)} 个任务已提交，" + "，".join(parts)
 
     return ImportTaskCreateResponse(
         message=message,
         batch_id=batch_id,
         tasks=[ImportTask.model_validate(t) for t in tasks],
+        skipped=skipped,
     )
 
 
