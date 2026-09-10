@@ -2,6 +2,7 @@
 应用配置：基于 pydantic-settings，从环境变量（.env）加载。
 """
 import sys
+from pathlib import Path
 from functools import lru_cache
 from typing import List
 
@@ -13,7 +14,7 @@ class Settings(BaseSettings):
     """全局配置。所有字段均可通过环境变量覆盖。"""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=Path(__file__).resolve().parents[2] / ".env",
         env_file_encoding="utf-8",
         case_sensitive=True,
         extra="ignore",
@@ -37,7 +38,7 @@ class Settings(BaseSettings):
     MYSQL_HOST: str = "127.0.0.1"
     MYSQL_PORT: int = 3306
     MYSQL_USER: str = "root"
-    MYSQL_PASSWORD: str = "123456"
+    MYSQL_PASSWORD: str = ""
     MYSQL_DB: str = "enjiu_mind"
     MYSQL_CHARSET: str = "utf8mb4"
 
@@ -77,7 +78,7 @@ class Settings(BaseSettings):
 
     # 文档解析模型（docling 经 HuggingFace Hub 下载）
     # 镜像站地址，留空则走官方 huggingface.co
-    HF_ENDPOINT: str = "https://hf-mirror.com"
+    HF_ENDPOINT: str = ""
     # 模型缓存根目录，按操作系统二选一。留空则用 HF 默认的 ~/.cache/huggingface
     DOCLING_MODEL_ROOT_WIN: str = ""
     DOCLING_MODEL_ROOT_LINUX: str = ""
@@ -219,13 +220,13 @@ class Settings(BaseSettings):
     # 文档配图的文字提取。docling 只在「整个文件就是一张图」时才 OCR，
     # 文档内部插的图（PDF 里嵌的图、Word/PPT 里贴的截图）里的字它不会放进正文，
     # 所以解析后对落盘的配图单独跑一遍 OCR，认出的文字并进正文一起检索。
-    # 引擎是 RapidOCR（ONNXRuntime + PP-OCRv6），模型随包自带、纯离线、不花钱
+    # 引擎是 RapidOCR（ONNXRuntime + PP-OCRv6），模型纯离线、不花钱
     # 总开关。关掉则只把配图原样提取出来，不认字
     PICTURE_OCR_ENABLED: bool = True
-    # 模型目录。留空用 rapidocr 包自带的 site-packages/rapidocr/models；
-    # 配了则模型下到 / 读自这个目录（平铺存放三个 .onnx，合计约 32MB）。
-    # 模型从 ModelScope 拉，不走 HuggingFace
-    PICTURE_OCR_MODEL_DIR: str = ""
+    # 按当前平台读取 *_WIN / *_LINUX；都为空但 DOCLING_MODEL_ROOT 已配置时，
+    # 自动使用 <root>/rapidocr，不回落到 rapidocr 包内的默认目录。
+    PICTURE_OCR_MODEL_DIR_WIN: str = ""
+    PICTURE_OCR_MODEL_DIR_LINUX: str = ""
     # 识别结果的置信度下限，低于这个分数的文字片段丢掉
     PICTURE_OCR_MIN_SCORE: float = 0.6
     # 宽或高小于这个像素的图直接跳过：图标、分隔线、项目符号占了配图的大头
@@ -246,8 +247,8 @@ class Settings(BaseSettings):
     # 作答用的大模型：厂商留空则沿用 VLM_VENDOR，地址与密钥都复用那套厂商配置
     #（同一个平台的 OpenAI 兼容接口），只有模型名要单独配——文本模型不是视觉模型
     RAG_LLM_VENDOR: str = ""
-    # 留空则用 pipelines.DEFAULT_LLM_MODELS 里的默认文本模型
-    #（豆包没有通用模型名，必须填控制台里的推理接入点 ID）
+    # 留空则用 pipelines.DEFAULT_LLM_MODELS 里的默认文本模型（那张表只覆盖
+    # 通义千问 / 智谱 / 火山引擎 / OpenAI 四家，其余厂商必须在这里显式填模型名）
     RAG_LLM_MODEL: str = ""
     RAG_MAX_TOKENS: int = 1024
     RAG_TIMEOUT: int = 120
@@ -292,6 +293,17 @@ class Settings(BaseSettings):
         return self._platform_path(
             self.DOCLING_MODEL_ROOT_WIN, self.DOCLING_MODEL_ROOT_LINUX
         )
+
+    @property
+    def PICTURE_OCR_MODEL_ROOT(self) -> str:
+        """RapidOCR 模型目录，绝不回落到 rapidocr 包内默认目录。"""
+        platform_dir = self._platform_path(
+            self.PICTURE_OCR_MODEL_DIR_WIN, self.PICTURE_OCR_MODEL_DIR_LINUX
+        )
+        if platform_dir:
+            return platform_dir
+        docling_root = self.DOCLING_MODEL_ROOT
+        return str(Path(docling_root) / "rapidocr") if docling_root else ""
 
     @property
     def FUNASR_MODEL_ROOT(self) -> str:

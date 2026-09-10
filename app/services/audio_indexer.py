@@ -13,6 +13,7 @@
 """
 import logging
 from dataclasses import dataclass
+from typing import Callable, Optional
 
 from app.core.config import settings
 from app.services import embedding_client, milvus_client, transcript_chunker
@@ -70,6 +71,7 @@ def index_segments(
     filename: str,
     segments: list[TranscriptSegment],
     config: dict,
+    progress: Optional[Callable[[str, int, str], None]] = None,
 ) -> IndexResult:
     """把一个音频文件的转写结果向量化入库，返回写入的块数。
 
@@ -84,10 +86,14 @@ def index_segments(
         max_chars=settings.AUDIO_CHUNK_MAX_CHARS,
     )
     chunks = [c for c in chunks if c.text.strip()]
+    if progress:
+        progress("chunking", 50, "内容切分完成")
     if not chunks:
         log.info("转写结果里没有可向量化的正文，跳过：task_id=%s", task_id)
         return IndexResult(chunk_count=0, collection=settings.MILVUS_COLLECTION)
 
+    if progress:
+        progress("embedding", 65, "正在生成向量")
     vectors = embedding_client.embed_texts([c.text for c in chunks])
     if len(vectors) != len(chunks):
         raise RuntimeError(
@@ -104,6 +110,8 @@ def index_segments(
         row["vector"] = vector
         rows.append(row)
 
+    if progress:
+        progress("indexing", 85, "正在写入索引")
     inserted = milvus_client.insert_rows(rows)
     log.info(
         "音频向量化完成：%s task_id=%s 块=%d 间隔=%ss 重叠=%ss 集合=%s",

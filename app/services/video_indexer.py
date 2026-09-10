@@ -19,6 +19,7 @@
 """
 import logging
 from dataclasses import dataclass
+from typing import Callable, Optional
 
 from app.core.config import settings
 from app.services import embedding_client, milvus_client, transcript_chunker
@@ -107,6 +108,7 @@ def index_video(
     segments: list[TranscriptSegment],
     shots: list[VisualShot],
     config: dict,
+    progress: Optional[Callable[[str, int, str], None]] = None,
 ) -> VideoIndexResult:
     """把一个视频的文案与画面描述向量化入库，返回各自写入的块数。
 
@@ -122,6 +124,8 @@ def index_video(
     )
     chunks = [c for c in chunks if c.text.strip()]
     valid_shots = [s for s in shots if s.text.strip()]
+    if progress:
+        progress("chunking", 50, "内容切分完成")
 
     rows = _transcript_rows(
         chunks, kb_id=kb_id, task_id=task_id, filename=filename
@@ -131,6 +135,8 @@ def index_video(
         return VideoIndexResult(0, 0, settings.MILVUS_COLLECTION)
 
     # 文案与画面一起送去向量化：同一个模型、同一批请求，少几个来回
+    if progress:
+        progress("embedding", 65, "正在生成向量")
     vectors = embedding_client.embed_texts([row["text"] for row in rows])
     if len(vectors) != len(rows):
         raise RuntimeError(
@@ -142,6 +148,8 @@ def index_video(
     collection = milvus_client.ensure_collection()
     # 重投的任务会重跑到这里，先清掉上一次写的，避免同一文件在库里留两份
     milvus_client.delete_by_task(task_id)
+    if progress:
+        progress("indexing", 85, "正在写入索引")
     milvus_client.insert_rows(rows)
 
     result = VideoIndexResult(

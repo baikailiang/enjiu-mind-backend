@@ -7,6 +7,19 @@ from typing import Literal, Optional
 from pydantic import BaseModel, ConfigDict
 
 ImportTaskStatus = Literal["pending", "processing", "success", "failed"]
+ImportTaskStage = Literal[
+    "queued",
+    "parsing",
+    "ocr",
+    "transcribing",
+    "extracting_frames",
+    "understanding_images",
+    "chunking",
+    "embedding",
+    "indexing",
+    "success",
+    "failed",
+]
 
 
 class ImportTask(BaseModel):
@@ -19,10 +32,14 @@ class ImportTask(BaseModel):
     filename: str
     file_size: int
     status: ImportTaskStatus
+    current_stage: ImportTaskStage
+    progress: int
+    stage_message: Optional[str]
     error_message: Optional[str]
     attempt_count: int
     markdown_path: Optional[str]
     image_paths: list[str]
+    url_source_id: Optional[int]
     started_at: Optional[datetime]
     finished_at: Optional[datetime]
     created_at: datetime

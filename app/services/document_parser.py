@@ -23,7 +23,7 @@ model_env.configure()
 import re
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
@@ -37,6 +37,7 @@ from app.core.config import settings
 from app.services.document_formats import (
     DOCLING_FORMAT_NAMES,
     is_audio,
+    is_image,
     is_plain_text,
     is_video,
 )
@@ -99,47 +100,37 @@ def _set_option(options: Any, names: tuple[str, ...], value: Any) -> None:
 
 
 def _apply_ocr_model_dir(pipeline_options: Any) -> None:
-    """让 docling 的 OCR 引擎也用 PICTURE_OCR_MODEL_DIR 那份模型。
-
-    docling 默认的 `ocr_options` 是 OcrAutoOptions（kind=auto），它自己挑引擎、
-    模型落点也由引擎自己决定——于是同一套 RapidOCR 模型会被下两份：
-    docling 那条落在包内默认目录，我们的插图 OCR（`picture_ocr`）落在配置的目录。
-
-    配了 PICTURE_OCR_MODEL_DIR 就把 ocr_options 显式指成 RapidOcrOptions，
-    并通过它的 `rapidocr_params` 直接透传 `Global.model_root_dir`——这正是
-    `picture_ocr` 用的那个键，两条路就共用同一个目录、同一份文件了。
-
-    刻意不写死三个模型文件名：docling 在没有 artifacts_path 时走的是
-    「让 RapidOCR 自己解析并缓存」那条分支（见 rapid_ocr_model.py），
-    只要给它 model_root_dir，文件名与版本仍由 rapidocr 自己决定，
-    换版本、换语种都不用改这里。
-
-    没配目录时什么都不做，保持 docling 原本的 auto 选择。
-    """
-    model_dir = settings.PICTURE_OCR_MODEL_DIR.strip()
-    if not model_dir or not hasattr(pipeline_options, "ocr_options"):
-        return
+    """强制 docling 的 OCR 使用统一 RapidOCR 模型目录。"""
+    model_dir = settings.PICTURE_OCR_MODEL_ROOT
+    if not model_dir:
+        raise RuntimeError(
+            "未配置 RapidOCR 模型目录，无法构建 docling OCR 流水线"
+        )
+    if not hasattr(pipeline_options, "ocr_options"):
+        raise RuntimeError("当前 docling 流水线不支持 ocr_options，无法锁定 OCR 模型目录")
 
     try:
         from docling.datamodel.pipeline_options import RapidOcrOptions
-    except ImportError:  # pragma: no cover - 老版本 docling 没有这个类
-        log.info("当前 docling 版本没有 RapidOcrOptions，OCR 模型目录沿用其默认位置")
-        return
+    except ImportError as exc:  # pragma: no cover - 老版本 docling 没有这个类
+        raise RuntimeError(
+            "当前 docling 版本不支持 RapidOcrOptions，无法锁定 OCR 模型目录"
+        ) from exc
 
     if "rapidocr_params" not in getattr(RapidOcrOptions, "model_fields", {}):
-        # 这个字段是把参数透传给 rapidocr 的唯一入口，没有它就没法指定目录
-        log.warning(
-            "当前 docling 的 RapidOcrOptions 没有 rapidocr_params 字段，"
-            "无法让 docling 的 OCR 复用 PICTURE_OCR_MODEL_DIR"
+        raise RuntimeError(
+            "当前 docling 的 RapidOcrOptions 不支持 rapidocr_params，"
+            "无法锁定 OCR 模型目录"
         )
-        return
 
     Path(model_dir).mkdir(parents=True, exist_ok=True)
-    _set_option(
-        pipeline_options,
-        ("ocr_options",),
-        RapidOcrOptions(rapidocr_params={"Global.model_root_dir": model_dir}),
-    )
+    try:
+        pipeline_options.ocr_options = RapidOcrOptions(
+            rapidocr_params={"Global.model_root_dir": model_dir}
+        )
+    except Exception as exc:  # noqa: BLE001 - OCR 目录是强制配置，不能静默回退
+        raise RuntimeError(
+            "无法将 docling OCR 配置为指定 RapidOCR 模型目录"
+        ) from exc
     log.info("docling 的 OCR 引擎已指向 RapidOCR，模型目录=%s", model_dir)
 
 
@@ -273,6 +264,7 @@ def parse_document(
     source_path: Path,
     output_dir: Path,
     config: Optional[dict] = None,
+    progress: Optional[Callable[[str, int, str], None]] = None,
 ) -> ParseResult:
     """把 PDF / Word / PPT / Excel / 图片 / HTML / Markdown / 纯文本 / 音频 / 视频
     转成 Markdown。
@@ -282,6 +274,8 @@ def parse_document(
     ASR 精度与说话人识别（向导「媒体处理」那几项）。
     """
     output_dir.mkdir(parents=True, exist_ok=True)
+    if progress:
+        progress("parsing", 10, "正在解析文件")
 
     # 纯文本 docling 不认（InputFormat 里没有 TXT），内容本身就是正文，直接落盘
     if is_plain_text(source_path.name):
@@ -295,6 +289,8 @@ def parse_document(
         transcript = audio_transcriber.transcribe(
             source_path, audio_transcriber.options_from_config(config or {})
         )
+        if progress:
+            progress("transcribing", 30, "语音转写完成")
         return _markdown_result(
             output_dir,
             audio_transcriber.to_markdown(source_path, transcript),
@@ -313,6 +309,7 @@ def parse_document(
             output_dir,
             options=video_processor.options_from_config(config or {}),
             asr_options=audio_transcriber.options_from_config(config or {}),
+            progress=progress,
         )
         return _markdown_result(
             output_dir,
@@ -324,6 +321,8 @@ def parse_document(
 
     result = _get_converter().convert(str(source_path))
     doc = result.document
+    if progress and is_image(source_path.name):
+        progress("ocr", 30, "图片文字识别完成")
 
     # 只有真正落盘成功的图片才进列表，后面的占位符替换按这个顺序消费
     image_names: list[str] = []
@@ -349,6 +348,8 @@ def parse_document(
     # docling 不会把文档内部插图里的字放进正文（PDF 的会被版面后处理吸进 PICTURE，
     # Word/PPT 那条管道压根没有 OCR），所以这一步是补上「图里的信息」
     picture_texts = _picture_texts(image_paths, config or {})
+    if progress and image_paths and not is_image(source_path.name):
+        progress("ocr", 30, "图片文字识别完成")
 
     # 逐个把 <!-- image --> 换成真实文件名，并把这张图认出 / 理解出的文字
     # 紧跟在图片后面。放在原位而不是文末，是为了让它落在正确的章节里——

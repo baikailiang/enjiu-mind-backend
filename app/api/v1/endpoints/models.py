@@ -5,7 +5,7 @@ AI 模型管理接口。
 - `GET /models` 列表（可按用途筛）；
 - `POST /models` 新建；
 - `PUT /models/{id}` 更新（密钥不传即不改）；
-- `POST /models/{id}/default` 设为该用途下的默认模型；
+- `POST /models/{id}/default` 设为该用途下激活的模型；
 - `DELETE /models/{id}` 删除。
 
 密钥只进不出：所有响应走 `AiModel.from_orm_model`，只给脱敏后的值。
@@ -156,7 +156,7 @@ def update_model(
     return AiModel.from_orm_model(record)
 
 
-@router.post("/{model_id}/default", response_model=AiModel, summary="设为默认模型")
+@router.post("/{model_id}/default", response_model=AiModel, summary="设为激活的模型")
 def set_default_model(
     model_id: int,
     db: Annotated[Session, Depends(get_db)],

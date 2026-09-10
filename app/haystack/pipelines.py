@@ -32,12 +32,26 @@ from app.services import vlm_client
 log = logging.getLogger(__name__)
 
 # 各厂商的默认文本模型（RAG 作答用，与画面理解的视觉模型不是一个）。
-# 都是 OpenAI 兼容的 chat/completions 接口，所以地址与密钥直接复用 vlm_client 的厂商配置
+# 都是 OpenAI 兼容的 chat/completions 接口，所以地址与密钥直接复用 vlm_client 的厂商配置。
+#
+# 取值一律选各家的「性价比 / 均衡」那一档，不选旗舰：RAG 是每次提问都要走一遍的
+# 高频路径，默认值该偏成本。要用旗舰的把模型名配到 RAG_LLM_MODEL，那个优先。
+#
+# 这张表和模型中心的厂商目录（`services/model_catalog.VENDOR_MODELS`）是两套东西：
+# 目录管的是「界面上让用户挑哪些」，这里管的是「没配 RAG_LLM_MODEL 时用哪个」。
+# 但模型名得是真实可用的，所以目录里的清单换代时这里要跟着看一眼——之前就是漏了
+# 这一步，目录已经换到新一代、这里还留着 qwen-plus / glm-4-plus 那批老名字。
+#
+# 只列这几家：其余厂商（deepseek / moonshot / minimax / baidu 等）保持「没有默认值」
+# 的现状，走 resolve_llm 里那句报错提示用户显式配 RAG_LLM_MODEL。给它们凭空塞一个
+# 默认值会把「没配」这件事悄悄咽掉，不在这次要修的问题里。
 DEFAULT_LLM_MODELS = {
-    "qwen": "qwen-plus",
-    "zhipu": "glm-4-plus",
-    # 豆包没有通用模型名，必须在控制台建推理接入点后把 ID 配到 RAG_LLM_MODEL
-    "doubao": "",
+    "qwen": "qwen3.7-plus",
+    "zhipu": "glm-4.7",
+    # 豆包过去只能填控制台里的推理接入点 ID，现在 seed 系列有通用模型名了
+    "doubao": "doubao-seed-2-1-turbo",
+    # OpenAI 已从模型中心的深度思考 / 视觉理解目录里摘掉，但那只是界面上不再让用户
+    # 新选；存量部署可能仍把 RAG 指向 OpenAI，所以这里的默认值保留
     "openai": "gpt-4o-mini",
 }
 

@@ -18,6 +18,7 @@
 """
 import logging
 from dataclasses import dataclass
+from typing import Callable, Optional
 
 from app.core.config import settings
 from app.services import embedding_client, milvus_client, text_chunker
@@ -73,6 +74,7 @@ def index_markdown(
     filename: str,
     markdown: str,
     config: dict,
+    progress: Optional[Callable[[str, int, str], None]] = None,
 ) -> DocumentIndexResult:
     """把一份文档（或图片 OCR 结果）的正文向量化入库，返回写入的块数。
 
@@ -81,6 +83,8 @@ def index_markdown(
     """
     options = text_chunker.options_from_config(config)
     chunks = text_chunker.chunk_markdown(markdown, options)
+    if progress:
+        progress("chunking", 50, "内容切分完成")
     if not chunks:
         log.info("文档没有可向量化的正文，跳过：task_id=%s", task_id)
         return DocumentIndexResult(0, settings.MILVUS_COLLECTION, options.strategy)
@@ -104,6 +108,8 @@ def index_markdown(
         for chunk in chunks
     ]
 
+    if progress:
+        progress("embedding", 65, "正在生成向量")
     vectors = embedding_client.embed_texts([row["text"] for row in rows])
     if len(vectors) != len(rows):
         raise RuntimeError(
@@ -115,6 +121,8 @@ def index_markdown(
     collection = milvus_client.ensure_collection()
     # 重投的任务会重跑到这里，先清掉上一次写的，避免同一文件在库里留两份
     milvus_client.delete_by_task(task_id)
+    if progress:
+        progress("indexing", 85, "正在写入索引")
     inserted = milvus_client.insert_rows(rows)
 
     log.info(

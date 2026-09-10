@@ -6,3 +6,4 @@ from app.models.user import User  # noqa: F401
 from app.models.knowledge import KnowledgeBase  # noqa: F401
 from app.models.import_task import KnowledgeImportTask  # noqa: F401
 from app.models.ai_model import AiModel  # noqa: F401
+from app.models.url_source import UrlPage, UrlSource  # noqa: F401

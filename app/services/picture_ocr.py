@@ -48,19 +48,21 @@ def _get_engine() -> Any:
         ) from exc
 
     params: dict[str, Any] = {"Global.text_score": settings.PICTURE_OCR_MIN_SCORE}
-    # 模型目录做成可配置：留空则用 rapidocr 包自带的
-    # site-packages/rapidocr/models；配了就下到 / 读自这个目录。
+    # 独立配图 OCR 与 docling OCR 共用同一份明确目录，不使用 rapidocr 包内默认目录。
     # 这是个平铺目录（model_root_dir / <模型文件名>.onnx，没有子层级），
     # 检测 / 方向分类 / 识别三个模型共用它，文件已存在且校验通过就不会重新下载。
     # 模型从 ModelScope 拉（不是 HuggingFace），国内网络可直连
-    model_dir = settings.PICTURE_OCR_MODEL_DIR.strip()
-    if model_dir:
-        Path(model_dir).mkdir(parents=True, exist_ok=True)
-        params["Global.model_root_dir"] = model_dir
+    model_dir = settings.PICTURE_OCR_MODEL_ROOT
+    if not model_dir:
+        raise RuntimeError(
+            "未配置 RapidOCR 模型目录，拒绝使用 rapidocr 包内默认目录"
+        )
+    Path(model_dir).mkdir(parents=True, exist_ok=True)
+    params["Global.model_root_dir"] = model_dir
 
     log.info(
         "加载 RapidOCR 引擎：模型目录=%s 置信度下限=%s",
-        model_dir or "<包自带>",
+        model_dir,
         settings.PICTURE_OCR_MIN_SCORE,
     )
     _engine = RapidOCR(params=params)

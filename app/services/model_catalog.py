@@ -26,6 +26,23 @@ MODALITY_MULTIMODAL = "multimodal"
 
 
 @dataclass(frozen=True)
+class ApiBaseVar:
+    """接口地址里要用户自己填的那一段（如百炼的工作空间 ID）。
+
+    地址模板里以 `{name}` 出现，前端给一个输入框，填完再拼成最终地址提交。
+    """
+
+    # 模板里的占位符名，须与 VENDOR_TYPE_API_BASE 里 {} 中的字符串一致
+    name: str
+    # 表单上的标签
+    label: str
+    # 填写说明，当输入框的 placeholder 用
+    hint: str
+    # 去哪儿能查到这个值
+    doc_url: str = ""
+
+
+@dataclass(frozen=True)
 class ModelChoice:
     """一个推荐模型：值是调接口时要传的模型名，标签给人看。"""
 
@@ -49,47 +66,59 @@ class ModelChoice:
 VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
     "qwen": {
         MODEL_TYPE_LLM: [
-            ModelChoice("qwen-plus", "qwen-plus（均衡）"),
-            ModelChoice("qwen-max", "qwen-max（效果最好）"),
-            ModelChoice("qwen-turbo", "qwen-turbo（最快）"),
+            ModelChoice("qwen3.8-max", "qwen3.8-max（效果最好）"),
+            ModelChoice("qwen3.8-flash", "qwen3.8-flash（最快）"),
+            ModelChoice("qwen3.7-plus", "qwen3.7-plus（均衡）"),
         ],
         MODEL_TYPE_VLM: [
-            ModelChoice("qwen-vl-max-latest", "qwen-vl-max-latest（推荐）"),
-            ModelChoice("qwen-vl-plus", "qwen-vl-plus"),
+            ModelChoice("qwen3.8-max", "qwen3.8-max（效果最好）"),
+            ModelChoice("qwen3.8-flash", "qwen3.8-flash（最快）"),
+            ModelChoice("qwen3-vl-plus", "qwen3-vl-plus（视觉专用）"),
         ],
         MODEL_TYPE_EMBEDDING: [
-            ModelChoice("text-embedding-v3", "text-embedding-v3", 1024),
-            ModelChoice("text-embedding-v2", "text-embedding-v2", 1536),
+            ModelChoice("qwen3.7-text-embedding", "qwen3.7-text-embedding（效果最好）", 1024),
+            ModelChoice(
+                "qwen3.7-text-embedding-flash",
+                "qwen3.7-text-embedding-flash（快、便宜）",
+                1024,
+            ),
         ],
     },
     "zhipu": {
         MODEL_TYPE_LLM: [
-            ModelChoice("glm-4-plus", "glm-4-plus（推荐）"),
-            ModelChoice("glm-4-air", "glm-4-air（性价比）"),
+            ModelChoice("glm-5.3", "glm-5.3（效果最好）"),
+            ModelChoice("glm-5.2", "glm-5.2"),
+            ModelChoice("glm-5", "glm-5"),
+            ModelChoice("glm-4.7", "glm-4.7（性价比）"),
         ],
         MODEL_TYPE_VLM: [
-            ModelChoice("glm-4v-plus", "glm-4v-plus（推荐）"),
-            ModelChoice("glm-4v", "glm-4v"),
+            ModelChoice("glm-4.6v", "glm-4.6v（效果最好）"),
+            ModelChoice("glm-5v-turbo", "glm-5v-turbo"),
+            ModelChoice("glm-4.6v-flash", "glm-4.6v-flash（快、便宜）"),
         ],
         MODEL_TYPE_EMBEDDING: [
             ModelChoice("embedding-3", "embedding-3", 2048),
         ],
     },
     "doubao": {
-        # 豆包三类都要填控制台里的推理接入点 ID，没有通用模型名
-        MODEL_TYPE_LLM: [],
-        MODEL_TYPE_VLM: [],
+        # 深度思考与视觉这两类现在给出通用模型名（seed 系列一个模型同时吃文字和
+        # 图片，两类指向同一批）；向量仍要填控制台里的推理接入点 ID
+        MODEL_TYPE_LLM: [
+            ModelChoice("doubao-seed-evolving", "doubao-seed-evolving（旗舰）"),
+            ModelChoice("doubao-seed-2-1-turbo", "doubao-seed-2-1-turbo（最快）"),
+            ModelChoice("doubao-seed-2-1-pro", "doubao-seed-2-1-pro（效果好）"),
+        ],
+        MODEL_TYPE_VLM: [
+            ModelChoice("doubao-seed-evolving", "doubao-seed-evolving（旗舰）"),
+            ModelChoice("doubao-seed-2-1-pro", "doubao-seed-2-1-pro（效果好）"),
+            ModelChoice("doubao-seed-2-1-turbo", "doubao-seed-2-1-turbo（最快）"),
+        ],
         MODEL_TYPE_EMBEDDING: [],
     },
     "openai": {
-        MODEL_TYPE_LLM: [
-            ModelChoice("gpt-4o-mini", "gpt-4o-mini（性价比）"),
-            ModelChoice("gpt-4o", "gpt-4o"),
-        ],
-        MODEL_TYPE_VLM: [
-            ModelChoice("gpt-4o", "gpt-4o（推荐）"),
-            ModelChoice("gpt-4o-mini", "gpt-4o-mini"),
-        ],
+        # 深度思考、视觉理解两类里都不再列 OpenAI，所以这两个键都不写。
+        # 向量那一类没提，键保留——不过前端另有一层把它从向量里也摘了
+        # （见 model-catalog-supplement.ts 的 VENDOR_REMOVALS）
         MODEL_TYPE_EMBEDDING: [
             ModelChoice("text-embedding-3-large", "text-embedding-3-large", 3072),
             ModelChoice("text-embedding-3-small", "text-embedding-3-small", 1536),
@@ -99,6 +128,10 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
         MODEL_TYPE_LLM: [
             ModelChoice("deepseek-v4-flash", "deepseek-v4-flash（快、便宜）"),
             ModelChoice("deepseek-v4-pro", "deepseek-v4-pro（效果最好）"),
+            ModelChoice(
+                "deepseek-v4-flash-vision-exp",
+                "deepseek-v4-flash-vision-exp（实验版，支持图片输入）",
+            ),
         ],
         MODEL_TYPE_VLM: [
             ModelChoice(
@@ -108,38 +141,112 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
         # 官方没有 embedding 接口，不写 MODEL_TYPE_EMBEDDING
     },
     "moonshot": {
-        # k3 一个模型同时吃文字和图片，两类都指向它
-        MODEL_TYPE_LLM: [ModelChoice("kimi-k3", "kimi-k3（旗舰，1M 上下文）")],
-        MODEL_TYPE_VLM: [ModelChoice("kimi-k3", "kimi-k3（同一个模型，支持图片输入）")],
+        MODEL_TYPE_LLM: [
+            ModelChoice("kimi-k3", "kimi-k3（旗舰，1M 上下文）"),
+            ModelChoice("kimi-k2.6", "kimi-k2.6"),
+            ModelChoice("kimi-k2.7-code", "kimi-k2.7-code（代码强化）"),
+        ],
+        # k 系列一个模型同时吃文字和图片，视觉这一类指向同一批
+        MODEL_TYPE_VLM: [
+            ModelChoice("kimi-k3", "kimi-k3（旗舰，1M 上下文）"),
+            ModelChoice("kimi-k2.6", "kimi-k2.6"),
+        ],
     },
     "hunyuan": {
         MODEL_TYPE_LLM: [
-            ModelChoice("hunyuan-turbos-latest", "hunyuan-turbos-latest（推荐）"),
-            ModelChoice("hunyuan-lite", "hunyuan-lite（免费额度大）"),
+            ModelChoice("hy4-preview", "hy4-preview（预览版）"),
+            ModelChoice("hy3", "hy3（稳定版）"),
         ],
-        MODEL_TYPE_VLM: [ModelChoice("hunyuan-vision", "hunyuan-vision")],
+        MODEL_TYPE_VLM: [
+            ModelChoice("hy-vision-2.0-instruct", "hy-vision-2.0-instruct（推荐）"),
+            ModelChoice("hunyuan-t1-vision", "hunyuan-t1-vision（深度推理）"),
+            ModelChoice(
+                "hunyuan-turbos-vision-video",
+                "hunyuan-turbos-vision-video（支持视频）",
+            ),
+        ],
         MODEL_TYPE_EMBEDDING: [
             ModelChoice("hunyuan-embedding", "hunyuan-embedding", 1024),
         ],
     },
     "siliconflow": {
-        # 聚合平台，对话与视觉的模型 ID 随上架频繁变动，不预置候选
-        MODEL_TYPE_LLM: [],
-        MODEL_TYPE_VLM: [],
+        # 聚合平台，模型 ID 是「组织/模型名」的完整串。深度思考与视觉两类都给出
+        # 候选；ID 随上架变动，对不上时用下拉里的「手动填写」自己从模型广场复制
+        MODEL_TYPE_LLM: [
+            ModelChoice(
+                "deepseek-ai/DeepSeek-V4-Flash", "deepseek-ai/DeepSeek-V4-Flash（快）"
+            ),
+            ModelChoice(
+                "deepseek-ai/DeepSeek-V4-Pro", "deepseek-ai/DeepSeek-V4-Pro（效果好）"
+            ),
+        ],
+        MODEL_TYPE_VLM: [
+            ModelChoice("Qwen/Qwen3.6-35B-A3B", "Qwen/Qwen3.6-35B-A3B"),
+        ],
         MODEL_TYPE_EMBEDDING: [
             ModelChoice("BAAI/bge-m3", "BAAI/bge-m3（多语言，与本地默认同款）", 1024),
             ModelChoice("Pro/BAAI/bge-m3", "Pro/BAAI/bge-m3（付费版，同维度）", 1024),
         ],
     },
     "minimax": {
-        MODEL_TYPE_LLM: [ModelChoice("MiniMax-M3", "MiniMax-M3（推荐）")],
+        MODEL_TYPE_LLM: [
+            ModelChoice("MiniMax-M3", "MiniMax-M3（推荐）"),
+            ModelChoice("MiniMax-M2.7", "MiniMax-M2.7"),
+            ModelChoice(
+                "MiniMax-M2.7-highspeed", "MiniMax-M2.7-highspeed（低延迟）"
+            ),
+        ],
+    },
+    # 10. 新增百度千帆。只声明了 MODEL_TYPE_LLM，所以只出现在深度思考那一类里
+    "baidu": {
+        MODEL_TYPE_LLM: [
+            ModelChoice("ernie-5.1", "ernie-5.1（效果最好）"),
+            ModelChoice("ernie-5.0", "ernie-5.0"),
+            ModelChoice("ernie-4.5-turbo", "ernie-4.5-turbo（快、便宜）"),
+        ],
     },
 }
 
-# 需要用户自己填模型名的厂商，给一句能照着做的提示（当输入框的 placeholder 用）
+# 需要用户自己填模型名的厂商，给一句能照着做的提示（当输入框的 placeholder 用）。
+# 这两家现在只在视觉 / 向量那几类上还要自己填（深度思考已给出候选），提示语按那些
+# 类的口径写；前端只在「手动填写」那一支才用它当 placeholder，给了候选也不冲突
 VENDOR_MODEL_HINTS: dict[str, str] = {
     "doubao": "填控制台里「推理接入点」的 ID，形如 ep-20260101-abcde",
-    "siliconflow": "从模型广场复制完整 ID，形如 deepseek-ai/DeepSeek-V3",
+    "siliconflow": "从模型广场复制完整 ID，形如 deepseek-ai/DeepSeek-V4-Pro",
+}
+
+# 「厂商 × 用途」维度上覆盖接口地址。
+#
+# vlm_client.VENDORS 里那个 api_base 是厂商级的、三类用途共用；但有的厂商在某一类
+# 上换了域名——千问的向量模型走百炼的工作空间专属地址，和对话/视觉的 dashscope
+# 公共地址不是一回事。这种情况只覆盖那一类，别动厂商级的值。
+#
+# 地址里可以带 `{占位符}`，占位符声明在 VENDOR_API_BASE_VARS 里，由用户填。
+# 注意末尾不带 /embeddings：调用方按 OpenAI 协议自己拼 `{base}/embeddings`，
+# 这里写上去会变成 /embeddings/embeddings。
+VENDOR_TYPE_API_BASE: dict[str, dict[str, str]] = {
+    "qwen": {
+        MODEL_TYPE_EMBEDDING: (
+            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+        ),
+    },
+}
+
+# 上面那些模板里的占位符要怎么填
+VENDOR_API_BASE_VARS: dict[str, dict[str, list[ApiBaseVar]]] = {
+    "qwen": {
+        MODEL_TYPE_EMBEDDING: [
+            ApiBaseVar(
+                name="WorkspaceId",
+                label="百炼业务空间 ID",
+                hint="形如 llm-xxxxxxxxxxxx，在百炼控制台的业务空间详情里",
+                doc_url=(
+                    "https://bailian.console.aliyun.com/cn-beijing?tab=api#/api/"
+                    "?type=app&url=2782167"
+                ),
+            ),
+        ],
+    },
 }
 
 # 本地部署的向量模型：走 OpenAI 兼容的 /embeddings 接口，
@@ -164,6 +271,15 @@ def _choice_payload(choice: ModelChoice, *, with_modality: bool = False) -> dict
     return payload
 
 
+def _api_base_var_payload(var: ApiBaseVar) -> dict:
+    return {
+        "name": var.name,
+        "label": var.label,
+        "hint": var.hint,
+        "doc_url": var.doc_url,
+    }
+
+
 def vendors_for(model_type: str) -> list[dict]:
     """列出某个用途下可选的云厂商，带接口地址与推荐模型。
 
@@ -176,12 +292,17 @@ def vendors_for(model_type: str) -> list[dict]:
         if model_type not in per_type:
             continue
         choices = per_type[model_type]
+        # 这一类上有专属地址就用它，否则用厂商级的公共地址
+        api_base = VENDOR_TYPE_API_BASE.get(key, {}).get(model_type, vendor.api_base)
+        api_base_vars = VENDOR_API_BASE_VARS.get(key, {}).get(model_type, [])
         result.append(
             {
                 "value": key,
                 "label": vendor.label,
                 # 选完厂商前端直接把这个填进「接口地址」输入框
-                "api_base": vendor.api_base,
+                "api_base": api_base,
+                # 地址里带占位符时，前端要为每一项给一个输入框，填完再拼成最终地址
+                "api_base_vars": [_api_base_var_payload(v) for v in api_base_vars],
                 "models": [
                     _choice_payload(c, with_modality=with_modality) for c in choices
                 ],

@@ -19,7 +19,7 @@
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import av
 
@@ -313,6 +313,7 @@ def process_video(
     *,
     options: Optional[VideoOptions] = None,
     asr_options: Optional[audio_transcriber.AsrOptions] = None,
+    progress: Optional[Callable[[str, int, str], None]] = None,
 ) -> VideoResult:
     """按指定选项处理一个视频，返回 Markdown、关键帧、转写片段与画面描述。
 
@@ -335,6 +336,8 @@ def process_video(
     segments: list[TranscriptSegment] = []
     asr_info = None
     if info.has_audio:
+        if progress:
+            progress("transcribing", 20, "正在进行语音转写")
         transcript = audio_transcriber.transcribe(source_path, asr_options)
         segments = transcript.segments
         asr_info = transcript.info
@@ -346,6 +349,8 @@ def process_video(
     frames: list[Path] = []
     if opts.needs_frames:
         if info.has_video:
+            if progress:
+                progress("extracting_frames", 30, "正在提取视频帧")
             frames = extract_frames(source_path, output_dir / FRAME_DIR_NAME, interval)
             if len(frames) >= settings.VIDEO_FRAME_MAX_COUNT:
                 notes.append(
@@ -357,6 +362,8 @@ def process_video(
 
     shots: list[VisualShot] = []
     if opts.visual:
+        if progress and frames:
+            progress("understanding_images", 40, "正在理解视频画面")
         if not frames:
             notes.append("没有抽到画面，已跳过画面理解。")
         elif not vlm_client.is_configured(opts.vlm_vendor):

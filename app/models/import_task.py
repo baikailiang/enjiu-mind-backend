@@ -19,6 +19,19 @@ IMPORT_STATUS_FAILED = "failed"
 # 未结束的状态，前端统一展示为「导入中」
 IMPORT_STATUS_UNFINISHED = (IMPORT_STATUS_PENDING, IMPORT_STATUS_PROCESSING)
 
+# 导入任务处理阶段：与生命周期 status 分开，便于展示真实处理进度
+IMPORT_STAGE_QUEUED = "queued"
+IMPORT_STAGE_PARSING = "parsing"
+IMPORT_STAGE_OCR = "ocr"
+IMPORT_STAGE_TRANSCRIBING = "transcribing"
+IMPORT_STAGE_EXTRACTING_FRAMES = "extracting_frames"
+IMPORT_STAGE_UNDERSTANDING_IMAGES = "understanding_images"
+IMPORT_STAGE_CHUNKING = "chunking"
+IMPORT_STAGE_EMBEDDING = "embedding"
+IMPORT_STAGE_INDEXING = "indexing"
+IMPORT_STAGE_SUCCESS = "success"
+IMPORT_STAGE_FAILED = "failed"
+
 
 class KnowledgeImportTask(Base):
     """一次文档导入对应一条任务记录，异步解析完成后回写状态。"""
@@ -52,12 +65,30 @@ class KnowledgeImportTask(Base):
     config: Mapped[str] = mapped_column(
         Text, nullable=False, comment="解析与索引配置（JSON 字符串）"
     )
+    url_source_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="关联的 URL 来源 ID"
+    )
     status: Mapped[str] = mapped_column(
         String(16),
         nullable=False,
         default=IMPORT_STATUS_PENDING,
         index=True,
         comment="任务状态：pending/processing/success/failed",
+    )
+    current_stage: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=IMPORT_STAGE_QUEUED,
+        comment="当前处理阶段",
+    )
+    progress: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        comment="处理进度百分比",
+    )
+    stage_message: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True, comment="当前阶段说明"
     )
     error_message: Mapped[Optional[str]] = mapped_column(
         Text, nullable=True, comment="失败原因"

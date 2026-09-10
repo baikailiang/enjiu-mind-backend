@@ -16,7 +16,7 @@ import logging
 import shutil
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import func, select, update
@@ -25,6 +25,15 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.db.session import SessionLocal
 from app.models.import_task import (
+    IMPORT_STAGE_CHUNKING,
+    IMPORT_STAGE_EMBEDDING,
+    IMPORT_STAGE_FAILED,
+    IMPORT_STAGE_INDEXING,
+    IMPORT_STAGE_OCR,
+    IMPORT_STAGE_PARSING,
+    IMPORT_STAGE_SUCCESS,
+    IMPORT_STAGE_TRANSCRIBING,
+    IMPORT_STAGE_UNDERSTANDING_IMAGES,
     IMPORT_STATUS_FAILED,
     IMPORT_STATUS_PENDING,
     IMPORT_STATUS_PROCESSING,
@@ -46,6 +55,32 @@ RESULT_SUCCESS = "success"
 RESULT_FAILED = "failed"
 RESULT_TIMEOUT = "timeout"
 
+
+def update_progress(
+    db: Session,
+    task: KnowledgeImportTask,
+    *,
+    stage: str,
+    progress: int,
+    message: Optional[str] = None,
+) -> None:
+    """回写任务当前阶段；阶段字段不改变生命周期 status。"""
+    task.current_stage = stage
+    task.progress = max(0, min(100, progress))
+    task.stage_message = message
+    db.commit()
+
+
+def _progress_callback(
+    db: Session, task: KnowledgeImportTask
+) -> Callable[[str, int, str], None]:
+    """给索引器传递统一的阶段回写回调。"""
+    def report(stage: str, progress: int, message: str) -> None:
+        update_progress(db, task, stage=stage, progress=progress, message=message)
+
+    return report
+
+
 def create_task(
     db: Session,
     *,
@@ -57,6 +92,7 @@ def create_task(
     source_path: Path,
     output_dir: Path,
     config: str,
+    url_source_id: Optional[int] = None,
 ) -> KnowledgeImportTask:
     """登记一条待处理的导入任务（不提交事务，由调用方统一 commit）。"""
     task = KnowledgeImportTask(
@@ -68,6 +104,7 @@ def create_task(
         source_path=str(source_path),
         output_dir=str(output_dir),
         config=config,
+        url_source_id=url_source_id,
         status=IMPORT_STATUS_PENDING,
         image_paths_json="[]",
         attempt_count=0,
@@ -149,6 +186,8 @@ def delete_task(db: Session, task: KnowledgeImportTask) -> None:
 def mark_failed(db: Session, task: KnowledgeImportTask, message: str) -> None:
     """把任务置为失败并记录原因。"""
     task.status = IMPORT_STATUS_FAILED
+    task.current_stage = IMPORT_STAGE_FAILED
+    task.stage_message = "处理失败"
     task.error_message = message[:2000]
     task.finished_at = datetime.now()
     db.commit()
@@ -176,6 +215,9 @@ def claim_task(db: Session, task_id: str, *, worker_id: str) -> str:
             attempt_count=KnowledgeImportTask.attempt_count + 1,
             started_at=func.coalesce(KnowledgeImportTask.started_at, func.now()),
             error_message=None,
+            current_stage=IMPORT_STAGE_PARSING,
+            progress=5,
+            stage_message="准备解析文件",
         )
         .execution_options(synchronize_session=False)
     )
@@ -221,10 +263,13 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             return CLAIM_NOT_FOUND
 
         try:
-            result = _parse_document(task)
-            _index_audio_segments(task, result)
-            _index_video_segments(task, result)
-            _index_document(task, result)
+            update_progress(
+                db, task, stage=IMPORT_STAGE_PARSING, progress=10, message="正在解析文件"
+            )
+            result = _parse_document(task, progress=_progress_callback(db, task))
+            _index_audio_segments(db, task, result)
+            _index_video_segments(db, task, result)
+            _index_document(db, task, result)
         except SoftTimeLimitExceeded:
             log.error("导入任务解析超时：task_id=%s", task_id)
             mark_failed(
@@ -239,6 +284,9 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             return RESULT_FAILED
 
         task.status = IMPORT_STATUS_SUCCESS
+        task.current_stage = IMPORT_STAGE_SUCCESS
+        task.progress = 100
+        task.stage_message = "导入完成"
         task.error_message = None
         task.markdown_path = str(result.markdown_path)
         task.image_paths_json = json.dumps(
@@ -265,7 +313,11 @@ def _parse_config(task: KnowledgeImportTask) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def _parse_document(task: KnowledgeImportTask) -> "ParseResult":
+def _parse_document(
+    task: KnowledgeImportTask,
+    *,
+    progress: Optional[Callable[[str, int, str], None]] = None,
+) -> "ParseResult":
     """执行文档解析，返回解析结果。
 
     docling 体积较大，放在函数内部导入以免拖慢 API 进程启动。
@@ -273,11 +325,16 @@ def _parse_document(task: KnowledgeImportTask) -> "ParseResult":
     from app.services import document_parser
 
     return document_parser.parse_document(
-        Path(task.source_path), Path(task.output_dir), _parse_config(task)
+        Path(task.source_path),
+        Path(task.output_dir),
+        _parse_config(task),
+        progress=progress,
     )
 
 
-def _index_audio_segments(task: KnowledgeImportTask, result: "ParseResult") -> int:
+def _index_audio_segments(
+    db: Session, task: KnowledgeImportTask, result: "ParseResult"
+) -> int:
     """音频转写产物向量化入库，返回写入的分块数。
 
     只有音频分支会带出 audio_segments；没配向量化服务（或总开关关掉）时直接跳过，
@@ -303,11 +360,14 @@ def _index_audio_segments(task: KnowledgeImportTask, result: "ParseResult") -> i
         filename=task.filename,
         segments=result.audio_segments,
         config=_parse_config(task),
+        progress=_progress_callback(db, task),
     )
     return outcome.chunk_count
 
 
-def _index_video_segments(task: KnowledgeImportTask, result: "ParseResult") -> int:
+def _index_video_segments(
+    db: Session, task: KnowledgeImportTask, result: "ParseResult"
+) -> int:
     """视频的转写文案与画面描述向量化入库，返回写入的分块数。
 
     只有视频分支会带出 video_segments / visual_shots；没配向量化服务（或总开关
@@ -334,11 +394,14 @@ def _index_video_segments(task: KnowledgeImportTask, result: "ParseResult") -> i
         segments=result.video_segments,
         shots=result.visual_shots,
         config=_parse_config(task),
+        progress=_progress_callback(db, task),
     )
     return outcome.total
 
 
-def _index_document(task: KnowledgeImportTask, result: "ParseResult") -> int:
+def _index_document(
+    db: Session, task: KnowledgeImportTask, result: "ParseResult"
+) -> int:
     """文档 / 图片 OCR 的正文向量化入库，返回写入的分块数。
 
     只处理非音视频的文件——音视频有自己的时间轴分块链路（上面两个函数）。
@@ -368,5 +431,6 @@ def _index_document(task: KnowledgeImportTask, result: "ParseResult") -> int:
         filename=task.filename,
         markdown=result.markdown,
         config=_parse_config(task),
+        progress=_progress_callback(db, task),
     )
     return outcome.chunk_count

@@ -85,6 +85,12 @@ class AiModel(Base):
     dimension: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True, comment="向量维度，仅向量模型有意义"
     )
+    modality: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="",
+        comment="向量模型吃什么内容：text/multimodal；另两类为空",
+    )
     is_default: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, comment="是否为该用途下的默认模型"
     )

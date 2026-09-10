@@ -28,17 +28,25 @@ def configure() -> None:
       <root>/docling  -> DOCLING_CACHE_DIR，docling 预下载 OCR 模型时用
     ModelScope 侧（root 取自 settings.FUNASR_MODEL_ROOT）：
       <root>          -> MODELSCOPE_CACHE，FunASR 的模型落在 <root>/models
+    RapidOCR 侧（root 取自 settings.PICTURE_OCR_MODEL_ROOT）：
+      <root>          -> 独立图片 OCR 与 docling OCR 共用的模型目录
     留空则各自沿用默认位置（~/.cache/huggingface、~/.cache/docling、~/.cache/modelscope）。
+    RapidOCR 不允许留空：没有显式目录且没有 DOCLING_MODEL_ROOT 时会报错，防止模型落到包内默认目录。
 
-    统一用 setdefault：进程环境里已显式设过的值优先，方便 systemd / 容器覆盖。
+    Settings 已经按环境变量优先级解析完成，因此这里直接写入最终值，避免
+    worker 启动时遗留的同名变量让 `.env` 配置静默失效。外部环境变量仍然优先，
+    因为它们在 Settings 解析阶段已经覆盖了 `.env`。
     """
     global _configured
     if _configured:
         return
-    _configured = True
 
     if settings.HF_ENDPOINT:
-        os.environ.setdefault("HF_ENDPOINT", settings.HF_ENDPOINT)
+        os.environ["HF_ENDPOINT"] = settings.HF_ENDPOINT
+    else:
+        # 空值表示使用 huggingface.co 官方地址；清掉 worker 继承的旧镜像值，
+        # 避免本次配置为空却仍然命中一个已经失效的 endpoint。
+        os.environ.pop("HF_ENDPOINT", None)
 
     root = settings.DOCLING_MODEL_ROOT
     if root:
@@ -48,14 +56,19 @@ def configure() -> None:
         # 而不是等模型下载到一半才失败
         hf_home.mkdir(parents=True, exist_ok=True)
         docling_cache.mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("HF_HOME", str(hf_home))
-        os.environ.setdefault("DOCLING_CACHE_DIR", str(docling_cache))
+        os.environ["HF_HOME"] = str(hf_home)
+        os.environ["DOCLING_CACHE_DIR"] = str(docling_cache)
+    else:
+        # 空值表示使用库默认目录；清掉 worker 继承的旧路径，避免配置已清空
+        # 但本进程仍沿用上一套缓存位置。
+        os.environ.pop("HF_HOME", None)
+        os.environ.pop("DOCLING_CACHE_DIR", None)
 
     funasr_root = settings.FUNASR_MODEL_ROOT
     if funasr_root:
         # 提前建目录，理由同上：早报错好过下到一半才失败
         Path(funasr_root).mkdir(parents=True, exist_ok=True)
-        os.environ.setdefault("MODELSCOPE_CACHE", funasr_root)
+        os.environ["MODELSCOPE_CACHE"] = funasr_root
         if settings.FUNASR_HUB != "ms":
             # hub=hf 时 FunASR 走 huggingface_hub，落点由 HF_HOME 决定，
             # 而一个进程只能有一个 HF_HOME（docling 也在用它），所以这个根目录配了也不生效。
@@ -67,11 +80,24 @@ def configure() -> None:
                 settings.FUNASR_HUB,
                 os.environ.get("HF_HOME", "~/.cache/huggingface"),
             )
+    else:
+        os.environ.pop("MODELSCOPE_CACHE", None)
+
+    ocr_root = settings.PICTURE_OCR_MODEL_ROOT
+    if not ocr_root:
+        raise RuntimeError(
+            "未配置 RapidOCR 模型目录。请设置 PICTURE_OCR_MODEL_DIR_WIN / "
+            "PICTURE_OCR_MODEL_DIR_LINUX，或配置 DOCLING_MODEL_ROOT "
+        )
+    Path(ocr_root).mkdir(parents=True, exist_ok=True)
 
     log.info(
-        "模型下载配置：HF_ENDPOINT=%s HF_HOME=%s DOCLING_CACHE_DIR=%s MODELSCOPE_CACHE=%s",
+        "模型下载配置：HF_ENDPOINT=%s HF_HOME=%s DOCLING_CACHE_DIR=%s "
+        "MODELSCOPE_CACHE=%s PICTURE_OCR_MODEL_ROOT=%s",
         os.environ.get("HF_ENDPOINT", "<官方站>"),
         os.environ.get("HF_HOME", "<默认 ~/.cache/huggingface>"),
         os.environ.get("DOCLING_CACHE_DIR", "<默认 ~/.cache/docling>"),
         os.environ.get("MODELSCOPE_CACHE", "<默认 ~/.cache/modelscope>"),
+        ocr_root,
     )
+    _configured = True

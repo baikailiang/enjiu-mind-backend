@@ -57,6 +57,10 @@ VENDORS: dict[str, Vendor] = {
     ),
     # 国内站；国际站是 https://api.minimax.io/v1
     "minimax": Vendor("minimax", "MiniMax", "https://api.minimaxi.com/v1"),
+    # 千帆 v2 版推理接口兼容 OpenAI 规范，鉴权用千帆的 API Key。
+    # 目前只在模型中心的深度思考那一类里出现（见 VENDOR_MODELS），
+    # 视频画面理解那条链路没有 VLM_BAIDU_* 配置，resolve_vendor 会判定未就绪
+    "baidu": Vendor("baidu", "百度千帆", "https://qianfan.baidubce.com/v2"),
 }
 
 DEFAULT_VENDOR = "qwen"
