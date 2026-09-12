@@ -20,7 +20,8 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("kb_id", sa.Integer(), nullable=False),
         sa.Column("root_url", sa.String(length=2048), nullable=False),
-        sa.Column("config", sa.Text(), nullable=False, server_default="{}"),
+        sa.Column("batch_id", sa.String(length=32), nullable=True),
+        sa.Column("config", sa.Text(), nullable=False),
         sa.Column("sync_frequency", sa.String(length=16), nullable=False, server_default="manual"),
         sa.Column("enabled", sa.Boolean(), nullable=False, server_default=sa.true()),
         sa.Column("last_sync_at", sa.DateTime(), nullable=True),
@@ -37,6 +38,7 @@ def upgrade() -> None:
         sa.Column("id", sa.Integer(), primary_key=True, autoincrement=True),
         sa.Column("source_id", sa.Integer(), nullable=False),
         sa.Column("canonical_url", sa.String(length=2048), nullable=False),
+        sa.Column("canonical_url_hash", sa.String(length=64), nullable=False),
         sa.Column("depth", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("title", sa.String(length=512), nullable=True),
         sa.Column("content_hash", sa.String(length=64), nullable=True),
@@ -47,7 +49,7 @@ def upgrade() -> None:
         sa.Column("last_error", sa.Text(), nullable=True),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("source_id", "canonical_url", name="uq_url_page_source_url"),
+        sa.UniqueConstraint("source_id", "canonical_url_hash", name="uq_url_page_source_url"),
     )
     op.create_index("ix_knowledge_url_pages_source_id", "knowledge_url_pages", ["source_id"])
     op.create_index("ix_knowledge_url_pages_task_id", "knowledge_url_pages", ["task_id"])

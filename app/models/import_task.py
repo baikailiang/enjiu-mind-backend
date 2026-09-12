@@ -68,6 +68,18 @@ class KnowledgeImportTask(Base):
     url_source_id: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True, index=True, comment="关联的 URL 来源 ID"
     )
+    source_url: Mapped[Optional[str]] = mapped_column(
+        String(2048), nullable=True, comment="页面原始 URL"
+    )
+    canonical_url: Mapped[Optional[str]] = mapped_column(
+        String(2048), nullable=True, comment="页面规范化 URL"
+    )
+    parent_task_id: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True, index=True, comment="父任务标识"
+    )
+    task_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="document", comment="任务类型"
+    )
     status: Mapped[str] = mapped_column(
         String(16),
         nullable=False,
@@ -105,6 +117,11 @@ class KnowledgeImportTask(Base):
     image_paths_json: Mapped[str] = mapped_column(
         "image_paths", Text, nullable=False, comment="解析产出的图片路径列表（JSON 数组）"
     )
+    result_json: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+        comment="任务结果详情（JSON）：分块/向量数量、各阶段使用的模型",
+    )
     started_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime, nullable=True, comment="开始处理时间"
     )
@@ -130,6 +147,15 @@ class KnowledgeImportTask(Base):
         except (TypeError, ValueError):
             return []
         return [str(p) for p in data] if isinstance(data, list) else []
+
+    @property
+    def result(self) -> Optional[dict]:
+        """结果详情的反序列化；脏数据当「没有详情」处理，不让响应挂掉。"""
+        try:
+            data = json.loads(self.result_json) if self.result_json else None
+        except (TypeError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
 
     def __repr__(self) -> str:
         return (

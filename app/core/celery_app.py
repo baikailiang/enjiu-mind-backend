@@ -14,6 +14,13 @@ celery_app = Celery(
     include=["app.tasks.import_tasks"],
 )
 
+celery_app.conf.beat_schedule = {
+    "sync-due-url-sources": {
+        "task": "import_tasks.sync_due_url_sources",
+        "schedule": 60.0,
+    },
+}
+
 celery_app.conf.update(
     # 序列化：只收 json，避免 pickle 带来的反序列化风险
     task_serializer="json",

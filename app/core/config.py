@@ -56,7 +56,13 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "uploads"
     PARSED_DIR: str = "parsed"
 
-    # Redis（缓存 / Celery 消息队列）
+    # 同一个 URL 来源的抓取超时和最大响应体大小
+    URL_CRAWL_TIMEOUT: float = 30.0
+    URL_MAX_HTML_BYTES: int = 10 * 1024 * 1024
+    URL_MAX_ATTACHMENT_BYTES: int = 100 * 1024 * 1024
+    # 是否允许访问私网地址；生产环境必须保持 False
+    URL_ALLOW_PRIVATE_HOSTS: bool = False
+
     REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379
     REDIS_DB: int = 0

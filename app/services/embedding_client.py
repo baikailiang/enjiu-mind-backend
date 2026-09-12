@@ -1,41 +1,79 @@
 """
-文本向量化：把分块文本送给 bge-m3 换成向量。
+文本向量化：把分块文本送给向量模型换成向量。
 
-模型不在本进程里跑，走 OpenAI 兼容的 `POST {base}/embeddings` 接口，
-Xinference / TEI / vLLM / one-api / 硅基流动这些都认这套协议，
-换服务只改 EMBEDDING_API_BASE 和 EMBEDDING_MODEL，代码不用动。
+走 OpenAI 兼容的 `POST {base}/embeddings` 接口，Xinference / TEI / vLLM /
+one-api / 硅基流动这些都认这套协议。
 
-只在 worker 里被用到（经 `audio_indexer`），API 进程不碰。
+用哪套服务由调用方决定：知识库（或模型中心的默认）解析出的模型配置通过
+`EmbeddingConfig` 传进来；不传时沿用 settings 里的 EMBEDDING_* 环境配置。
+只在 worker 里被用到（经各索引器），API 进程不碰。
 """
 import logging
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Optional
 
 import httpx
 
 from app.core.config import settings
 
+if TYPE_CHECKING:
+    from app.models.ai_model import AiModel
+
 log = logging.getLogger(__name__)
 
 
-def is_configured() -> bool:
-    """没配 EMBEDDING_API_BASE 就当没接向量化服务，上层跳过整个索引步骤。"""
-    return bool(settings.EMBEDDING_API_BASE.strip())
+@dataclass(frozen=True)
+class EmbeddingConfig:
+    """一次向量化调用要用的服务信息。
+
+    api_base 为空串表示「没接向量化服务」，is_configured 据此判定。
+    """
+
+    api_base: str
+    api_key: str
+    model: str
+    dimension: int
 
 
-def _endpoint() -> str:
-    """拼 embeddings 接口地址，容忍 base 末尾带不带斜杠。"""
-    return f"{settings.EMBEDDING_API_BASE.strip().rstrip('/')}/embeddings"
+def config_from_model(record: "AiModel") -> EmbeddingConfig:
+    """把模型中心登记的一条向量模型记录转成调用配置。
+
+    记录上没填维度时按 settings.EMBEDDING_DIM 处理，与既有集合保持一致。
+    """
+    return EmbeddingConfig(
+        api_base=record.api_base.strip(),
+        api_key=record.api_key.strip(),
+        model=record.model_name,
+        dimension=record.dimension or settings.EMBEDDING_DIM,
+    )
 
 
-def _headers() -> dict[str, str]:
+def _active_config(config: Optional[EmbeddingConfig]) -> EmbeddingConfig:
+    if config is not None:
+        return config
+    return EmbeddingConfig(
+        api_base=settings.EMBEDDING_API_BASE.strip(),
+        api_key=settings.EMBEDDING_API_KEY.strip(),
+        model=settings.EMBEDDING_MODEL,
+        dimension=settings.EMBEDDING_DIM,
+    )
+
+
+def is_configured(config: Optional[EmbeddingConfig] = None) -> bool:
+    """接口地址为空就当没接向量化服务，上层跳过整个索引步骤。"""
+    return bool(_active_config(config).api_base)
+
+
+def _headers(config: EmbeddingConfig) -> dict[str, str]:
     headers = {"Content-Type": "application/json"}
-    api_key = settings.EMBEDDING_API_KEY.strip()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if config.api_key:
+        headers["Authorization"] = f"Bearer {config.api_key}"
     return headers
 
 
-def _parse_vectors(payload: Any, expected: int) -> list[list[float]]:
+def _parse_vectors(
+    payload: Any, expected: int, config: EmbeddingConfig
+) -> list[list[float]]:
     """从响应里按 index 顺序取出向量。
 
     OpenAI 协议不保证 data 的顺序，必须按每项自带的 index 重排；
@@ -58,26 +96,26 @@ def _parse_vectors(payload: Any, expected: int) -> list[list[float]]:
             raise RuntimeError(f"向量化服务返回了越界的 index：{index}")
         vectors[index] = [float(v) for v in embedding]
 
-    dim = settings.EMBEDDING_DIM
     for index, vector in enumerate(vectors):
         if not vector:
             raise RuntimeError(f"向量化服务漏了第 {index} 条")
-        if len(vector) != dim:
+        if len(vector) != config.dimension:
             raise RuntimeError(
-                f"向量维度不符：EMBEDDING_DIM={dim}，服务返回 {len(vector)}；"
-                f"请确认 EMBEDDING_MODEL={settings.EMBEDDING_MODEL} 与维度配置一致"
+                f"向量维度不符：模型 {config.model} 返回 {len(vector)} 维，"
+                f"配置的维度是 {config.dimension}；请检查模型登记的维度与向量库集合是否一致"
             )
     return vectors
 
 
-def _embed_batch(texts: list[str]) -> list[list[float]]:
+def _embed_batch(texts: list[str], config: EmbeddingConfig) -> list[list[float]]:
     """一个批次的请求。网络错误和非 2xx 都转成带上下文的 RuntimeError。"""
+    endpoint = f"{config.api_base.rstrip('/')}/embeddings"
     try:
         response = httpx.post(
-            _endpoint(),
-            headers=_headers(),
+            endpoint,
+            headers=_headers(config),
             json={
-                "model": settings.EMBEDDING_MODEL,
+                "model": config.model,
                 "input": texts,
                 # 默认可能返回 base64，显式要浮点数组
                 "encoding_format": "float",
@@ -92,34 +130,39 @@ def _embed_batch(texts: list[str]) -> list[list[float]]:
             f"{exc.response.text.strip()[:300]}"
         ) from exc
     except httpx.HTTPError as exc:
-        raise RuntimeError(f"向量化服务不可达（{_endpoint()}）：{exc}") from exc
+        raise RuntimeError(f"向量化服务不可达（{endpoint}）：{exc}") from exc
     except ValueError as exc:  # json 解析失败
         raise RuntimeError(f"向量化服务返回的不是 JSON：{exc}") from exc
 
-    return _parse_vectors(payload, len(texts))
+    return _parse_vectors(payload, len(texts), config)
 
 
-def embed_texts(texts: list[str]) -> list[list[float]]:
+def embed_texts(
+    texts: list[str], config: Optional[EmbeddingConfig] = None
+) -> list[list[float]]:
     """把一批文本换成向量，顺序与入参一致。
 
-    分批发送：一次塞太多既容易超时，也可能超过服务端的单请求上限。
+    config 是知识库（或模型中心默认）解析出的模型配置；不传时沿用 settings
+    的 EMBEDDING_* 环境配置。分批发送：一次塞太多既容易超时，也可能超过
+    服务端的单请求上限。
     """
     if not texts:
         return []
-    if not is_configured():
-        raise RuntimeError("未配置 EMBEDDING_API_BASE，无法做向量化")
+    active = _active_config(config)
+    if not active.api_base:
+        raise RuntimeError("未配置向量服务地址，无法做向量化")
 
     batch_size = max(1, settings.EMBEDDING_BATCH_SIZE)
     vectors: list[list[float]] = []
     for start in range(0, len(texts), batch_size):
         batch = texts[start : start + batch_size]
-        vectors.extend(_embed_batch(batch))
+        vectors.extend(_embed_batch(batch, active))
         log.debug("向量化进度：%d/%d", len(vectors), len(texts))
 
     log.info(
         "向量化完成：%d 条 模型=%s 维度=%d",
         len(vectors),
-        settings.EMBEDDING_MODEL,
-        settings.EMBEDDING_DIM,
+        active.model,
+        active.dimension,
     )
     return vectors

@@ -13,7 +13,9 @@
 """
 import json
 import logging
+import re
 import shutil
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
@@ -40,6 +42,10 @@ from app.models.import_task import (
     IMPORT_STATUS_SUCCESS,
     KnowledgeImportTask,
 )
+from app.models.url_source import UrlPage, UrlSource
+
+from app.services import ai_model_service, embedding_client, milvus_client
+from app.services.embedding_client import EmbeddingConfig
 
 if TYPE_CHECKING:  # 只为类型标注，运行时不 import docling
     from app.services.document_parser import ParseResult
@@ -93,6 +99,10 @@ def create_task(
     output_dir: Path,
     config: str,
     url_source_id: Optional[int] = None,
+    source_url: Optional[str] = None,
+    canonical_url: Optional[str] = None,
+    parent_task_id: Optional[str] = None,
+    task_type: str = "document",
 ) -> KnowledgeImportTask:
     """登记一条待处理的导入任务（不提交事务，由调用方统一 commit）。"""
     task = KnowledgeImportTask(
@@ -105,6 +115,10 @@ def create_task(
         output_dir=str(output_dir),
         config=config,
         url_source_id=url_source_id,
+        source_url=source_url,
+        canonical_url=canonical_url,
+        parent_task_id=parent_task_id,
+        task_type=task_type,
         status=IMPORT_STATUS_PENDING,
         image_paths_json="[]",
         attempt_count=0,
@@ -113,15 +127,115 @@ def create_task(
     return task
 
 
+def get_url_parent_task(
+    db: Session,
+    *,
+    source_id: int,
+    batch_id: str,
+) -> Optional[KnowledgeImportTask]:
+    """按来源和批次查找 URL 父任务。"""
+    return db.scalar(
+        select(KnowledgeImportTask).where(
+            KnowledgeImportTask.url_source_id == source_id,
+            KnowledgeImportTask.batch_id == batch_id,
+            KnowledgeImportTask.task_type == "url_source",
+        )
+    )
+
+
+def create_url_parent_task(
+    db: Session,
+    source: UrlSource,
+    *,
+    batch_id: str,
+) -> KnowledgeImportTask:
+    """在同一事务中登记 URL 批次和父任务，不提交事务。"""
+    if source.active_batch_id and source.active_batch_id != batch_id:
+        raise ValueError("该 URL 来源已有同步任务正在运行")
+    existing = get_url_parent_task(db, source_id=source.id, batch_id=batch_id)
+    if existing is not None:
+        return existing
+
+    parent_task_id = uuid.uuid4().hex
+    parent_dir = (
+        Path(settings.PARSED_DIR) / f"url_{source.id}" / f"parent_{parent_task_id}"
+    )
+    parent = create_task(
+        db,
+        kb_id=source.kb_id,
+        batch_id=batch_id,
+        task_id=parent_task_id,
+        filename=f"URL: {source.root_url}"[:255],
+        file_size=0,
+        source_path=parent_dir / "source.url",
+        output_dir=parent_dir,
+        config=source.config,
+        url_source_id=source.id,
+        source_url=source.root_url,
+        canonical_url=source.root_url,
+        task_type="url_source",
+    )
+    source.batch_id = batch_id
+    source.active_batch_id = batch_id
+    source.last_batch_id = batch_id
+    source.sync_status = "queued"
+    source.last_error = None
+    parent.stage_message = "等待抓取任务启动"
+    return parent
+
+
+def fail_url_batch(
+    db: Session,
+    *,
+    source_id: int,
+    batch_id: str,
+    message: str,
+) -> None:
+    """将 URL 批次置为失败；只允许当前 active 批次修改来源。"""
+    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id))
+    if source is None:
+        return
+    parent = get_url_parent_task(db, source_id=source_id, batch_id=batch_id)
+    if parent is not None and parent.status not in {
+        IMPORT_STATUS_SUCCESS,
+        IMPORT_STATUS_FAILED,
+    }:
+        parent.status = IMPORT_STATUS_FAILED
+        parent.current_stage = IMPORT_STAGE_FAILED
+        parent.progress = 100
+        parent.stage_message = "URL 任务投递失败"
+        parent.error_message = message[:2000]
+        parent.finished_at = datetime.now()
+    if source.active_batch_id == batch_id:
+        source.active_batch_id = None
+        source.sync_status = "failed"
+        source.last_sync_status = "failed"
+        source.last_error = message[:2000]
+    db.commit()
+
+
 def list_by_kb(
     db: Session,
     kb_id: int,
     *,
     page: int = 1,
     page_size: int = 10,
+    batch_id: Optional[str] = None,
+    url_source_id: Optional[int] = None,
+    status: Optional[str] = None,
+    include_parent: bool = True,
 ) -> tuple[list[KnowledgeImportTask], int]:
-    """按知识库分页查询导入任务，最新提交的排在前面。"""
-    stmt = select(KnowledgeImportTask).where(KnowledgeImportTask.kb_id == kb_id)
+    """按知识库分页查询任务，并支持批次/来源/状态过滤。"""
+    filters = [KnowledgeImportTask.kb_id == kb_id]
+    if batch_id:
+        filters.append(KnowledgeImportTask.batch_id == batch_id)
+    if url_source_id is not None:
+        filters.append(KnowledgeImportTask.url_source_id == url_source_id)
+    if status:
+        filters.append(KnowledgeImportTask.status == status)
+    if not include_parent:
+        filters.append(KnowledgeImportTask.task_type != "url_source")
+    stmt = select(KnowledgeImportTask).where(*filters)
     total: int = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     items = db.scalars(
         stmt.order_by(KnowledgeImportTask.id.desc())
@@ -129,6 +243,53 @@ def list_by_kb(
         .limit(page_size)
     ).all()
     return list(items), total
+
+
+def get_batch_summary(
+    db: Session, kb_id: int, batch_id: str
+) -> dict:
+    """实时聚合一个导入批次，供前端轮询恢复进度。"""
+    tasks = list(
+        db.scalars(
+            select(KnowledgeImportTask)
+            .where(
+                KnowledgeImportTask.kb_id == kb_id,
+                KnowledgeImportTask.batch_id == batch_id,
+            )
+            .order_by(KnowledgeImportTask.id.asc())
+        ).all()
+    )
+    parent = next((task for task in tasks if task.task_type == "url_source"), None)
+    children = [task for task in tasks if task.task_type != "url_source"]
+    counts = {state: sum(task.status == state for task in children) for state in ("pending", "processing", "success", "failed")}
+    total = len(children)
+    progress = 0
+    if children:
+        progress = round(sum(task.progress for task in children) / len(children))
+    elif parent:
+        progress = parent.progress
+    if total and counts["pending"] + counts["processing"] == 0:
+        status = "failed" if counts["failed"] else "success"
+    elif parent and parent.status == IMPORT_STATUS_FAILED:
+        status = "failed"
+    else:
+        status = "processing" if parent or children else "pending"
+    errors = [task.error_message for task in tasks if task.error_message]
+    return {
+        "batch_id": batch_id,
+        "kb_id": kb_id,
+        "status": status,
+        "progress": progress,
+        "total_tasks": total,
+        "pending_tasks": counts["pending"],
+        "processing_tasks": counts["processing"],
+        "success_tasks": counts["success"],
+        "failed_tasks": counts["failed"],
+        "parent_task": parent,
+        "error_message": "；".join(errors)[:2000] or None,
+        "created_at": min((task.created_at for task in tasks), default=None),
+        "updated_at": max((task.updated_at for task in tasks), default=None),
+    }
 
 
 def get_by_task_id(db: Session, task_id: str) -> Optional[KnowledgeImportTask]:
@@ -179,6 +340,11 @@ def delete_task(db: Session, task: KnowledgeImportTask) -> None:
     因为那时 worker 正在读这些文件。
     """
     _remove_task_files(task)
+    if settings.MILVUS_URI.strip():
+        try:
+            milvus_client.delete_by_task(task.task_id)
+        except Exception:  # noqa: BLE001 - database row deletion must still complete
+            log.warning("删除任务向量失败：task_id=%s", task.task_id, exc_info=True)
     db.delete(task)
     db.commit()
 
@@ -191,6 +357,95 @@ def mark_failed(db: Session, task: KnowledgeImportTask, message: str) -> None:
     task.error_message = message[:2000]
     task.finished_at = datetime.now()
     db.commit()
+
+
+def _refresh_url_page_after_task(
+    db: Session, task: KnowledgeImportTask, *, success: bool
+) -> None:
+    """同步 URL 页面任务状态，并在新版本成功后清理旧版本。"""
+    if task.task_type not in {"url_page", "url_attachment"} or not task.url_source_id:
+        return
+    page = db.scalar(
+        select(UrlPage).where(
+            UrlPage.source_id == task.url_source_id,
+            UrlPage.task_id == task.task_id,
+        )
+    )
+    if page is None:
+        return
+    if not success:
+        old_task_id = page.previous_task_id
+        if old_task_id:
+            page.task_id = old_task_id
+        page.status = "failed"
+        page.previous_task_id = None
+        page.last_error = task.error_message
+        db.commit()
+        return
+    old_task_id = page.previous_task_id
+    page.status = "success"
+    page.last_error = None
+    page.previous_task_id = None
+    db.commit()
+    if old_task_id and old_task_id != task.task_id:
+        old_task = get_by_task_id(db, old_task_id)
+        if old_task is not None and old_task.task_id != page.task_id:
+            try:
+                _remove_task_files(old_task)
+                if settings.MILVUS_URI.strip():
+                    milvus_client.delete_by_task(old_task.task_id)
+                db.delete(old_task)
+                db.commit()
+            except Exception:  # noqa: BLE001 - new version must remain authoritative
+                db.rollback()
+                log.warning(
+                    "旧 URL 任务清理失败，将保留记录供后续清理：task_id=%s",
+                    old_task_id,
+                    exc_info=True,
+                )
+
+
+def _refresh_url_parent(db: Session, task: KnowledgeImportTask) -> None:
+    """子任务结束后，若同批次已无在途任务则收敛 URL 父任务。"""
+    if task.task_type not in {"url_page", "url_attachment"} or not task.parent_task_id:
+        return
+    parent = get_by_task_id(db, task.parent_task_id)
+    if parent is None:
+        return
+    children = list(
+        db.scalars(
+            select(KnowledgeImportTask).where(
+                KnowledgeImportTask.parent_task_id == parent.task_id,
+            )
+        ).all()
+    )
+    if any(child.status in {IMPORT_STATUS_PENDING, IMPORT_STATUS_PROCESSING} for child in children):
+        return
+    failed = [child for child in children if child.status == IMPORT_STATUS_FAILED]
+    parent.status = IMPORT_STATUS_FAILED if failed else IMPORT_STATUS_SUCCESS
+    parent.current_stage = IMPORT_STAGE_FAILED if failed else IMPORT_STAGE_SUCCESS
+    parent.progress = 100
+    parent.stage_message = "部分页面导入失败" if failed else "URL 导入完成"
+    parent.error_message = "；".join(
+        child.error_message or child.filename for child in failed
+    )[:2000] or None
+    parent.finished_at = datetime.now()
+    source = db.scalar(select(UrlSource).where(UrlSource.id == parent.url_source_id))
+    if source is not None:
+        source.active_batch_id = None
+        source.sync_status = "idle"
+        source.last_sync_status = "failed" if failed else "success"
+        source.last_sync_failed = len(failed)
+        if failed:
+            source.last_error = parent.error_message
+    db.commit()
+
+
+def _mark_task_failed(db: Session, task: KnowledgeImportTask, message: str) -> None:
+    """失败状态落库后同步 URL 页面状态。"""
+    mark_failed(db, task, message)
+    _refresh_url_page_after_task(db, task, success=False)
+    _refresh_url_parent(db, task)
 
 
 def claim_task(db: Session, task_id: str, *, worker_id: str) -> str:
@@ -238,7 +493,7 @@ def claim_task(db: Session, task_id: str, *, worker_id: str) -> str:
     log.error(
         "导入任务重试 %s 次仍未完成，判定失败：task_id=%s", max_attempts, task_id
     )
-    mark_failed(
+    _mark_task_failed(
         db,
         task,
         f"已尝试 {max_attempts} 次仍未完成，可能是解析过程导致 worker 异常退出",
@@ -266,13 +521,34 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             update_progress(
                 db, task, stage=IMPORT_STAGE_PARSING, progress=10, message="正在解析文件"
             )
+            # 本库实际使用的向量模型：知识库显式配置优先，其次模型中心的默认
+            # 文本向量模型，都没有时 embedding_config 为 None，走 settings 兜底
+            embedding_model = ai_model_service.resolve_kb_embedding_model(db, task.kb_id)
+            embedding_config = (
+                embedding_client.config_from_model(embedding_model)
+                if embedding_model is not None
+                else None
+            )
             result = _parse_document(task, progress=_progress_callback(db, task))
-            _index_audio_segments(db, task, result)
-            _index_video_segments(db, task, result)
-            _index_document(db, task, result)
+            audio_outcome = _index_audio_segments(db, task, result, embedding_config)
+            video_outcome = _index_video_segments(db, task, result, embedding_config)
+            doc_outcome = _index_document(db, task, result, embedding_config)
+            # 结果详情（分块/向量数量、使用的模型）只在成功路径落库；失败任务
+            # 的详情就是失败原因本身，由 error_message 承担
+            task.result_json = _build_result_json(
+                result,
+                doc_outcome=doc_outcome,
+                audio_outcome=audio_outcome,
+                video_outcome=video_outcome,
+                embedding_model_name=(
+                    embedding_model.model_name
+                    if embedding_model is not None
+                    else settings.EMBEDDING_MODEL
+                ),
+            )
         except SoftTimeLimitExceeded:
             log.error("导入任务解析超时：task_id=%s", task_id)
-            mark_failed(
+            _mark_task_failed(
                 db,
                 task,
                 f"解析超时（超过 {settings.CELERY_TASK_SOFT_TIME_LIMIT} 秒）",
@@ -280,7 +556,7 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             return RESULT_TIMEOUT
         except Exception as exc:  # noqa: BLE001 - 任何解析异常都落到任务状态上
             log.exception("导入任务解析失败：task_id=%s", task_id)
-            mark_failed(db, task, f"{type(exc).__name__}: {exc}")
+            _mark_task_failed(db, task, f"{type(exc).__name__}: {exc}")
             return RESULT_FAILED
 
         task.status = IMPORT_STATUS_SUCCESS
@@ -294,6 +570,8 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         )
         task.finished_at = datetime.now()
         db.commit()
+        _refresh_url_page_after_task(db, task, success=True)
+        _refresh_url_parent(db, task)
         return RESULT_SUCCESS
     finally:
         db.close()
@@ -311,6 +589,101 @@ def _parse_config(task: KnowledgeImportTask) -> dict:
         log.warning("任务 config 不是合法 JSON，按空配置处理：task_id=%s", task.task_id)
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _build_result_json(
+    parse_result,
+    *,
+    doc_outcome: Optional[object],
+    audio_outcome: Optional[object],
+    video_outcome: Optional[object],
+    embedding_model_name: str,
+) -> str:
+    """汇总任务结果详情：分块/向量数量与各阶段使用的模型，成功后落库供结果详情展示。
+
+    三条索引链路（文档/音频/视频）对单个任务互斥，谁返回了 outcome 就用谁的计数；
+    都为 None 说明未启用向量化，数量留空而不是凑一个 0。
+    """
+    models: list[dict[str, str]] = list(parse_result.models_used)
+    chunk_count: Optional[int] = None
+    vector_count: Optional[int] = None
+    indexed = False
+    if doc_outcome is not None:
+        chunk_count = doc_outcome.chunk_count
+        vector_count = doc_outcome.chunk_count
+        indexed = True
+    if audio_outcome is not None:
+        chunk_count = audio_outcome.chunk_count
+        vector_count = audio_outcome.chunk_count
+        indexed = True
+    if video_outcome is not None:
+        chunk_count = video_outcome.transcript_chunks
+        vector_count = video_outcome.total
+        indexed = True
+    if indexed:
+        models.append({"purpose": "文本向量化", "model": embedding_model_name})
+    return json.dumps(
+        {"chunk_count": chunk_count, "vector_count": vector_count, "models": models},
+        ensure_ascii=False,
+    )
+
+
+# document_parser 把配图文字写成「> **标签**：内容」引用块，紧跟在图片链接后面。
+# 抽取按同一格式读回，两处格式必须一起改
+_PICTURE_TEXT_RE = re.compile(r"^>\s*\*\*(.+?)\*\*：\s*(.*)$")
+_IMAGE_LINK_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+
+
+def extract_picture_texts(markdown: str) -> list[dict[str, Optional[str]]]:
+    """从解析后的 Markdown 里抽取配图 OCR / 深度理解内容，供结果详情单独展示。
+
+    返回 [{image: 图片文件名|null, label: 标签, text: 内容}]；图片名取自最近
+    一次出现的图片链接，识别不到时为 None。
+    """
+    items: list[dict[str, Optional[str]]] = []
+    current_image: Optional[str] = None
+    for line in markdown.splitlines():
+        image_match = _IMAGE_LINK_RE.search(line)
+        if image_match:
+            current_image = image_match.group(1)
+            continue
+        text_match = _PICTURE_TEXT_RE.match(line.strip())
+        if text_match:
+            items.append(
+                {
+                    "image": current_image,
+                    "label": text_match.group(1),
+                    "text": text_match.group(2).strip(),
+                }
+            )
+    return items
+
+
+def task_markdown_file(task: KnowledgeImportTask) -> Optional[Path]:
+    """把任务记录的 Markdown 路径解析成受控目录内真实存在的文件，防越界读取。"""
+    path = _resolve_within(task.markdown_path, Path(settings.PARSED_DIR))
+    return path if path and path.is_file() else None
+
+
+def task_image_file(task: KnowledgeImportTask, index: int) -> Optional[Path]:
+    """按序号取任务的图片产物，同样限制在受控目录内。"""
+    paths = task.image_paths
+    if index < 0 or index >= len(paths):
+        return None
+    path = _resolve_within(paths[index], Path(settings.PARSED_DIR))
+    return path if path and path.is_file() else None
+
+
+def task_source_file(task: KnowledgeImportTask) -> Optional[Path]:
+    """任务的原始文件：上传件在 UPLOAD_DIR，URL 页面/附件落盘在 PARSED_DIR。
+
+    两处都按受控目录校验，越界路径一律不返回。
+    """
+    for root in (Path(settings.UPLOAD_DIR), Path(settings.PARSED_DIR)):
+        path = _resolve_within(task.source_path, root)
+        if path and path.is_file():
+            return path
+    return None
 
 
 def _parse_document(
@@ -333,61 +706,67 @@ def _parse_document(
 
 
 def _index_audio_segments(
-    db: Session, task: KnowledgeImportTask, result: "ParseResult"
-) -> int:
-    """音频转写产物向量化入库，返回写入的分块数。
+    db: Session,
+    task: KnowledgeImportTask,
+    result: "ParseResult",
+    embedding_config: Optional[EmbeddingConfig] = None,
+) -> Optional[object]:
+    """音频转写产物向量化入库，返回索引 outcome（未启用向量化时为 None）。
 
     只有音频分支会带出 audio_segments；没配向量化服务（或总开关关掉）时直接跳过，
     好让还没搭 Milvus / bge-m3 的环境照样能导入音频。配了但写失败会抛异常，
-    由调用方落到任务失败原因里——「解析成功但没进向量库」的任务最容易埋坑。
+    由调用方落到任务的失败原因里——「解析成功但没进向量库」的任务最容易埋坑。
     """
     if not result.audio_segments:
-        return 0
+        return None
 
     from app.services import audio_indexer
 
-    if not audio_indexer.is_configured():
+    if not audio_indexer.is_configured(embedding_config):
         log.info(
             "未配置向量化（AUDIO_INDEX_ENABLED / EMBEDDING_API_BASE / MILVUS_URI），"
             "跳过音频向量化：task_id=%s",
             task.task_id,
         )
-        return 0
+        return None
 
-    outcome = audio_indexer.index_segments(
+    return audio_indexer.index_segments(
         kb_id=task.kb_id,
         task_id=task.task_id,
         filename=task.filename,
         segments=result.audio_segments,
         config=_parse_config(task),
         progress=_progress_callback(db, task),
+        embedding_config=embedding_config,
     )
-    return outcome.chunk_count
 
 
 def _index_video_segments(
-    db: Session, task: KnowledgeImportTask, result: "ParseResult"
-) -> int:
-    """视频的转写文案与画面描述向量化入库，返回写入的分块数。
+    db: Session,
+    task: KnowledgeImportTask,
+    result: "ParseResult",
+    embedding_config: Optional[EmbeddingConfig] = None,
+) -> Optional[object]:
+    """视频的转写文案与画面描述向量化入库，返回索引 outcome（未启用时为 None）。
 
     只有视频分支会带出 video_segments / visual_shots；没配向量化服务（或总开关
     关掉）时直接跳过，好让还没搭 Milvus / bge-m3 的环境照样能导入视频。
     配了但写失败会抛异常，理由同音频：解析成功却没进向量库最容易埋坑。
     """
     if not result.video_segments and not result.visual_shots:
-        return 0
+        return None
 
     from app.services import video_indexer
 
-    if not video_indexer.is_configured():
+    if not video_indexer.is_configured(embedding_config):
         log.info(
             "未配置向量化（VIDEO_INDEX_ENABLED / EMBEDDING_API_BASE / MILVUS_URI），"
             "跳过视频向量化：task_id=%s",
             task.task_id,
         )
-        return 0
+        return None
 
-    outcome = video_indexer.index_video(
+    return video_indexer.index_video(
         kb_id=task.kb_id,
         task_id=task.task_id,
         filename=task.filename,
@@ -395,14 +774,17 @@ def _index_video_segments(
         shots=result.visual_shots,
         config=_parse_config(task),
         progress=_progress_callback(db, task),
+        embedding_config=embedding_config,
     )
-    return outcome.total
 
 
 def _index_document(
-    db: Session, task: KnowledgeImportTask, result: "ParseResult"
-) -> int:
-    """文档 / 图片 OCR 的正文向量化入库，返回写入的分块数。
+    db: Session,
+    task: KnowledgeImportTask,
+    result: "ParseResult",
+    embedding_config: Optional[EmbeddingConfig] = None,
+) -> Optional[object]:
+    """文档 / 图片 OCR 的正文向量化入库，返回索引 outcome（未启用时为 None）。
 
     只处理非音视频的文件——音视频有自己的时间轴分块链路（上面两个函数）。
     没配向量化服务（或总开关关掉）时直接跳过；配了但写失败会抛异常，
@@ -411,26 +793,26 @@ def _index_document(
     from app.services.document_formats import is_audio, is_video
 
     if is_audio(task.filename) or is_video(task.filename):
-        return 0
+        return None
     if not result.markdown or not result.markdown.strip():
-        return 0
+        return None
 
     from app.services import document_indexer
 
-    if not document_indexer.is_configured():
+    if not document_indexer.is_configured(embedding_config):
         log.info(
             "未配置向量化（DOCUMENT_INDEX_ENABLED / EMBEDDING_API_BASE / MILVUS_URI），"
             "跳过文档向量化：task_id=%s",
             task.task_id,
         )
-        return 0
+        return None
 
-    outcome = document_indexer.index_markdown(
+    return document_indexer.index_markdown(
         kb_id=task.kb_id,
         task_id=task.task_id,
         filename=task.filename,
         markdown=result.markdown,
         config=_parse_config(task),
         progress=_progress_callback(db, task),
+        embedding_config=embedding_config,
     )
-    return outcome.chunk_count

@@ -4,7 +4,7 @@
 from datetime import date, datetime, time, timedelta
 from typing import NamedTuple, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.import_task import (
@@ -15,6 +15,7 @@ from app.models.import_task import (
 )
 from app.models.knowledge import KnowledgeBase
 from app.schemas.knowledge import KnowledgeBaseCreate, KnowledgeBaseUpdate
+from app.services import ai_model_service
 
 # 概览趋势图的窗口长度（天）
 TREND_DAYS = 14
@@ -78,11 +79,16 @@ def count_docs_by_kb(db: Session, kb_ids: list[int]) -> dict[int, int]:
     """批量统计若干知识库各自已成功入库的文档数。"""
     if not kb_ids:
         return {}
+    document_task = or_(
+        KnowledgeImportTask.url_source_id.is_(None),
+        KnowledgeImportTask.file_size > 0,
+    )
     rows = db.execute(
         select(KnowledgeImportTask.kb_id, func.count())
         .where(
             KnowledgeImportTask.kb_id.in_(kb_ids),
             KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
+            document_task,
         )
         .group_by(KnowledgeImportTask.kb_id)
     ).all()
@@ -143,9 +149,14 @@ def get_stats(db: Session, *, trend_days: int = TREND_DAYS) -> KnowledgeStats:
     )
 
     # 已删除知识库下的文档不该出现在概览里
+    document_task = or_(
+        KnowledgeImportTask.url_source_id.is_(None),
+        KnowledgeImportTask.file_size > 0,
+    )
     doc_filters = (
         KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
         KnowledgeImportTask.kb_id.in_(live_kb_ids),
+        document_task,
     )
     doc_count = select(func.count()).select_from(KnowledgeImportTask)
 
@@ -192,7 +203,11 @@ def get_doc_stats(
     进行中和失败的另外单列，这样「已入库多少」和「还有多少没进来」不会混在一个数里。
     """
     in_kb = KnowledgeImportTask.kb_id == kb_id
-    success = (in_kb, KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS)
+    success = (
+        in_kb,
+        KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
+        or_(KnowledgeImportTask.url_source_id.is_(None), KnowledgeImportTask.file_size > 0),
+    )
     count = select(func.count()).select_from(KnowledgeImportTask)
 
     doc_total: int = db.scalar(count.where(*success)) or 0
@@ -253,12 +268,25 @@ def get_doc_stats(
     )
 
 
+def _validate_embedding_model(db: Session, model_id: Optional[int]) -> None:
+    """知识库配置的向量模型必须是模型中心里启用中的文本向量模型。
+
+    校验放在服务层而不是接口层：创建和编辑两条路径共用同一条规则。
+    model_id 为 None 表示「跟随默认」，不需要校验。
+    """
+    if model_id is None:
+        return
+    ai_model_service.get_valid_text_embedding_model(db, model_id)
+
+
 def create(db: Session, kb_in: KnowledgeBaseCreate) -> KnowledgeBase:
+    _validate_embedding_model(db, kb_in.embedding_model_id)
     kb = KnowledgeBase(
         name=kb_in.name,
         description=kb_in.description,
         scene=kb_in.scene or "general",
         icon=kb_in.icon,
+        embedding_model_id=kb_in.embedding_model_id,
     )
     db.add(kb)
     db.commit()
@@ -267,10 +295,17 @@ def create(db: Session, kb_in: KnowledgeBaseCreate) -> KnowledgeBase:
 
 
 def update(db: Session, db_kb: KnowledgeBase, kb_in: KnowledgeBaseUpdate) -> KnowledgeBase:
-    """更新名称/描述/图标。updated_at 由 onupdate 自动刷新。"""
+    """更新名称/描述/图标。updated_at 由 onupdate 自动刷新。
+
+    embedding_model_id 只在请求里带了才动：显式 null 表示清除本库配置、
+    回退到模型中心的默认向量模型，不带表示维持原状。
+    """
+    _validate_embedding_model(db, kb_in.embedding_model_id)
     db_kb.name = kb_in.name
     db_kb.description = kb_in.description
     db_kb.icon = kb_in.icon
+    if "embedding_model_id" in kb_in.model_fields_set:
+        db_kb.embedding_model_id = kb_in.embedding_model_id
     db.commit()
     db.refresh(db_kb)
     return db_kb

@@ -60,6 +60,10 @@ class ParseResult:
     # 视频的画面描述（开了画面理解才有），同样带绝对起止毫秒。
     # 上层拿它和 video_segments 一起做向量化，见 `_index_video_segments`
     visual_shots: list[VisualShot] = field(default_factory=list)
+    # 解析阶段实际用到的模型（版面解析 / ASR / 画面理解），供任务结果详情展示
+    models_used: list[dict[str, str]] = field(default_factory=list)
+    # 配图的 OCR 与深度理解文字：{图片文件名: 追加进正文的引用块 Markdown}
+    picture_texts: dict[str, str] = field(default_factory=dict)
 
 
 def _enabled_formats() -> list[InputFormat]:
@@ -243,6 +247,7 @@ def _markdown_result(
     audio_segments: Optional[list[TranscriptSegment]] = None,
     video_segments: Optional[list[TranscriptSegment]] = None,
     visual_shots: Optional[list[VisualShot]] = None,
+    models_used: Optional[list[dict[str, str]]] = None,
 ) -> ParseResult:
     """音视频分支的共用收尾：落盘 content.md 并装成 ParseResult。
 
@@ -257,6 +262,7 @@ def _markdown_result(
         audio_segments=audio_segments or [],
         video_segments=video_segments or [],
         visual_shots=visual_shots or [],
+        models_used=models_used or [],
     )
 
 
@@ -286,37 +292,60 @@ def parse_document(
     if is_audio(source_path.name):
         from app.services import audio_transcriber
 
-        transcript = audio_transcriber.transcribe(
-            source_path, audio_transcriber.options_from_config(config or {})
-        )
+        asr_options = audio_transcriber.options_from_config(config or {})
+        transcript = audio_transcriber.transcribe(source_path, asr_options)
         if progress:
             progress("transcribing", 30, "语音转写完成")
+        # 记录本次实际选用的模型（与 transcribe 内部同一套解析规则），供结果详情展示
+        models_used = [
+            {"purpose": "语音转写", "model": audio_transcriber.resolve_asr_model(asr_options.tier)}
+        ]
+        spk_model = audio_transcriber.resolve_spk_model(asr_options.speaker_id)
+        if spk_model:
+            models_used.append({"purpose": "说话人识别", "model": spk_model})
         return _markdown_result(
             output_dir,
             audio_transcriber.to_markdown(source_path, transcript),
             [],
             transcript.segments,
+            models_used=models_used,
         )
 
     # 视频：极速模式只转写音轨，深度模式再按采样率抽帧、把帧交给多模态厂商描述成
     # 文字，帧按图片产物返回。转写片段与画面描述一并带出去，上层用它们做向量化
     #（都带时间点，供检索后定位播放）
     if is_video(source_path.name):
-        from app.services import audio_transcriber, video_processor
+        from app.services import audio_transcriber, video_processor, vlm_client
 
+        video_options = video_processor.options_from_config(config or {})
+        asr_options = audio_transcriber.options_from_config(config or {})
         result = video_processor.process_video(
             source_path,
             output_dir,
-            options=video_processor.options_from_config(config or {}),
-            asr_options=audio_transcriber.options_from_config(config or {}),
+            options=video_options,
+            asr_options=asr_options,
             progress=progress,
         )
+        models_used = [
+            {"purpose": "语音转写", "model": audio_transcriber.resolve_asr_model(asr_options.tier)}
+        ]
+        spk_model = audio_transcriber.resolve_spk_model(asr_options.speaker_id)
+        if spk_model:
+            models_used.append({"purpose": "说话人识别", "model": spk_model})
+        if video_options.visual and vlm_client.is_configured(video_options.vlm_vendor):
+            models_used.append(
+                {
+                    "purpose": "画面理解",
+                    "model": vlm_client.resolve_vendor(video_options.vlm_vendor).model,
+                }
+            )
         return _markdown_result(
             output_dir,
             result.markdown,
             result.frame_paths,
             video_segments=result.transcript_segments,
             visual_shots=result.visual_shots,
+            models_used=models_used,
         )
 
     result = _get_converter().convert(str(source_path))
@@ -371,8 +400,23 @@ def parse_document(
     md_file_path = output_dir / "content.md"
     md_file_path.write_text(final_md, encoding="utf-8")
 
+    # 结果详情用的模型清单：版面解析引擎 + 配图 OCR + 可选的配图深度理解。
+    # 只在对应阶段真的执行时才记录，纯文档没有图片就不出现 OCR / VLM 条目
+    models_used: list[dict[str, str]] = [{"purpose": "版面解析", "model": "docling"}]
+    from app.services import picture_ocr, picture_understanding, vlm_client
+
+    if image_paths and picture_ocr.is_enabled():
+        models_used.append({"purpose": "图片文字识别", "model": "RapidOCR"})
+    modes, vendor = picture_understanding.options_from_config(config or {})
+    if modes and vlm_client.is_configured(vendor):
+        models_used.append(
+            {"purpose": "配图理解", "model": vlm_client.resolve_vendor(vendor).model}
+        )
+
     return ParseResult(
         markdown=final_md,
         markdown_path=md_file_path,
         image_paths=image_paths,
+        models_used=models_used,
+        picture_texts=picture_texts,
     )

@@ -22,6 +22,7 @@ from typing import Callable, Optional
 
 from app.core.config import settings
 from app.services import embedding_client, milvus_client, text_chunker
+from app.services.embedding_client import EmbeddingConfig
 
 log = logging.getLogger(__name__)
 
@@ -35,14 +36,16 @@ class DocumentIndexResult:
     strategy: str
 
 
-def is_configured() -> bool:
+def is_configured(embedding_config: Optional[EmbeddingConfig] = None) -> bool:
     """三样都齐了才做向量化：总开关、向量化服务、向量库。
 
-    任缺一样就跳过（记一条日志），不让「还没搭好向量服务」的环境导入不了文档。
+    embedding_config 是知识库（或模型中心默认）解析出的模型配置——有它就不
+    要求 settings 里的 EMBEDDING_API_BASE。任缺一样就跳过（记一条日志），
+    不让「还没搭好向量服务」的环境导入不了文档。
     """
     return (
         settings.DOCUMENT_INDEX_ENABLED
-        and embedding_client.is_configured()
+        and embedding_client.is_configured(embedding_config)
         and milvus_client.is_configured()
     )
 
@@ -75,6 +78,7 @@ def index_markdown(
     markdown: str,
     config: dict,
     progress: Optional[Callable[[str, int, str], None]] = None,
+    embedding_config: Optional[EmbeddingConfig] = None,
 ) -> DocumentIndexResult:
     """把一份文档（或图片 OCR 结果）的正文向量化入库，返回写入的块数。
 
@@ -110,7 +114,7 @@ def index_markdown(
 
     if progress:
         progress("embedding", 65, "正在生成向量")
-    vectors = embedding_client.embed_texts([row["text"] for row in rows])
+    vectors = embedding_client.embed_texts([row["text"] for row in rows], embedding_config)
     if len(vectors) != len(rows):
         raise RuntimeError(
             f"向量条数与分块数不一致：分块 {len(rows)}，向量 {len(vectors)}"

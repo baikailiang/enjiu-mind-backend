@@ -27,16 +27,30 @@ class KnowledgeBaseCreate(BaseModel):
     description: str = Field(..., min_length=1, max_length=500, description="描述")
     scene: Optional[SceneType] = Field(default="general", description="场景标签（已废弃）")
     icon: Optional[str] = Field(default=None, max_length=255, description="图标标识")
+    embedding_model_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="本库使用的向量模型（模型中心里的文本向量模型）；不传表示跟随默认",
+    )
 
     _strip_name = field_validator("name", "description")(_strip_required)
 
 
 class KnowledgeBaseUpdate(BaseModel):
-    """编辑知识库请求：名称、描述必填，图标可选（传 null 表示回退到首字母）。"""
+    """编辑知识库请求：名称、描述必填，图标可选（传 null 表示回退到首字母）。
+
+    embedding_model_id 传 null 表示清除本库配置、回退到模型中心的默认向量模型；
+    不传表示不改动。
+    """
 
     name: str = Field(..., min_length=1, max_length=128, description="知识库名称")
     description: str = Field(..., min_length=1, max_length=500, description="描述")
     icon: Optional[str] = Field(default=None, max_length=255, description="图标标识")
+    embedding_model_id: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="本库使用的向量模型；null 表示回退到默认",
+    )
 
     _strip_name = field_validator("name", "description")(_strip_required)
 
@@ -49,6 +63,7 @@ class KnowledgeBase(BaseModel):
     description: str
     scene: str
     icon: Optional[str]
+    embedding_model_id: Optional[int]
     doc_count: int
     is_deleted: bool
     deleted_at: Optional[datetime]

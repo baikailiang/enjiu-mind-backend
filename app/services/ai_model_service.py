@@ -22,6 +22,7 @@ from app.models.ai_model import (
     MODEL_TYPE_EMBEDDING,
     AiModel,
 )
+from app.models.knowledge import KnowledgeBase
 from app.schemas.ai_model import AiModelCreate, AiModelUpdate
 from app.services import model_catalog
 
@@ -292,3 +293,55 @@ def delete(db: Session, record: AiModel) -> None:
         if fallback is not None:
             fallback.is_default = True
     db.commit()
+
+
+def get_valid_text_embedding_model(db: Session, model_id: int) -> AiModel:
+    """校验一个 id 指向「启用中的文本向量模型」，否则抛 ModelValidationError。
+
+    知识库的向量入库走的是文本向量链路（OCR/转写出的文字切块后向量化），
+    多模态向量那组建出来的集合与文本向量不通用，不能配给知识库。
+    """
+    record = db.get(AiModel, model_id)
+    if (
+        record is None
+        or record.model_type != MODEL_TYPE_EMBEDDING
+        or record.modality != "text"
+    ):
+        raise ModelValidationError("向量模型不存在或不是文本向量模型")
+    if not record.enabled:
+        raise ModelValidationError("该向量模型已停用，请先在模型中心启用")
+    return record
+
+
+def get_default_embedding_model(
+    db: Session, *, modality: str = "text"
+) -> Optional[AiModel]:
+    """模型中心里某模态下标记为默认、且处于启用状态的向量模型。"""
+    return db.scalar(
+        select(AiModel).where(
+            AiModel.model_type == MODEL_TYPE_EMBEDDING,
+            AiModel.modality == modality,
+            AiModel.is_default.is_(True),
+            AiModel.enabled.is_(True),
+        )
+    )
+
+
+def resolve_kb_embedding_model(db: Session, kb_id: int) -> Optional[AiModel]:
+    """解析一个知识库实际使用的向量模型。
+
+    顺序：知识库显式配置的优先（若该模型已被删除/停用则视为未配置，直接回落）；
+    没配置就落到模型中心里默认的文本向量模型；两者都没有返回 None，由调用方
+    按 settings 里的 EMBEDDING_* 环境配置兜底。
+    """
+    kb = db.get(KnowledgeBase, kb_id)
+    if kb is not None and kb.embedding_model_id:
+        record = db.get(AiModel, kb.embedding_model_id)
+        if (
+            record is not None
+            and record.enabled
+            and record.model_type == MODEL_TYPE_EMBEDDING
+            and record.modality == "text"
+        ):
+            return record
+    return get_default_embedding_model(db)
