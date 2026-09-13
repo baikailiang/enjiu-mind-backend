@@ -1,0 +1,156 @@
+"""阶段2：图 DSL 解析 / 校验 / 环检测测试。"""
+import pytest
+
+from app.core.workflow_engine import WorkflowDSLError, node_output_schema, parse_graph, topological_order, upstream_variables
+from tests.workflow.conftest import make_dsl, make_edge, make_node
+
+
+def test_parse_linear_graph():
+    dsl = make_dsl(
+        [
+            make_node("start_1", "start", {"variables": [{"name": "q", "type": "string", "required": True}]}),
+            make_node("end_1", "end"),
+        ],
+        [make_edge("start_1", "end_1")],
+    )
+    graph = parse_graph(dsl)
+    assert graph.start_id == "start_1"
+    assert graph.end_ids == ["end_1"]
+    assert graph.next_nodes("start_1") == ["end_1"]
+    assert graph.to_dict()["nodes"][0]["id"] == "start_1"
+
+
+def test_missing_nodes():
+    with pytest.raises(WorkflowDSLError, match="nodes"):
+        parse_graph({"version": "1.0", "nodes": [], "edges": []})
+
+
+def test_duplicate_node_id():
+    with pytest.raises(WorkflowDSLError, match="重复"):
+        parse_graph(make_dsl([make_node("a", "start"), make_node("a", "end")], []))
+
+
+def test_edge_to_unknown_node():
+    dsl = make_dsl([make_node("s", "start")], [make_edge("s", "ghost")])
+    with pytest.raises(WorkflowDSLError, match="不存在"):
+        parse_graph(dsl)
+
+
+def test_two_start_nodes():
+    dsl = make_dsl([make_node("s1", "start"), make_node("s2", "start")], [])
+    with pytest.raises(WorkflowDSLError, match="开始节点"):
+        parse_graph(dsl)
+
+
+def test_no_start_node():
+    dsl = make_dsl([make_node("e", "end")], [])
+    with pytest.raises(WorkflowDSLError, match="开始节点"):
+        parse_graph(dsl)
+
+
+def test_self_loop_detected():
+    dsl = make_dsl(
+        [make_node("s", "start"), make_node("c", "code", {"code": "x"}), make_node("e", "end")],
+        [make_edge("s", "c"), make_edge("c", "c"), make_edge("c", "e")],
+    )
+    with pytest.raises(WorkflowDSLError, match="循环依赖"):
+        parse_graph(dsl)
+
+
+def test_three_node_cycle_detected():
+    dsl = make_dsl(
+        [make_node("s", "start"), make_node("a", "code", {"code": "x"}), make_node("b", "code", {"code": "x"}), make_node("e", "end")],
+        [make_edge("s", "a"), make_edge("a", "b"), make_edge("b", "a"), make_edge("a", "e")],
+    )
+    with pytest.raises(WorkflowDSLError, match="循环依赖"):
+        parse_graph(dsl)
+
+
+def test_diamond_no_cycle():
+    dsl = make_dsl(
+        [
+            make_node("s", "start"),
+            make_node("a", "code", {"code": "x"}),
+            make_node("b", "code", {"code": "x"}),
+            make_node("e", "end"),
+        ],
+        [make_edge("s", "a"), make_edge("s", "b"), make_edge("a", "e"), make_edge("b", "e")],
+    )
+    graph = parse_graph(dsl)
+    assert topological_order(graph)[0] == "s"
+
+
+def test_start_cannot_be_target_and_end_cannot_be_source():
+    dsl = make_dsl([make_node("s", "start"), make_node("e", "end")], [make_edge("e", "s")])
+    with pytest.raises(WorkflowDSLError, match="开始节点"):
+        parse_graph(dsl)
+    dsl2 = make_dsl([make_node("s", "start"), make_node("e", "end")], [make_edge("s", "e"), make_edge("e", "e")])
+    with pytest.raises(WorkflowDSLError, match="结束节点"):
+        parse_graph(dsl2)
+
+
+def test_handle_only_allowed_on_if_else():
+    dsl = make_dsl(
+        [make_node("s", "start"), make_node("c", "code", {"code": "x"})],
+        [make_edge("s", "c", handle="case-x")],
+    )
+    with pytest.raises(WorkflowDSLError, match="条件分支"):
+        parse_graph(dsl)
+
+
+def test_if_else_handle_must_match_config():
+    cases = [{"id": "c1", "conditions": [{"left": 1, "operator": "eq", "right": 1}]}]
+    ok = make_dsl(
+        [make_node("s", "start"), make_node("b", "if_else", {"cases": cases}), make_node("e", "end")],
+        [make_edge("s", "b"), make_edge("b", "e", handle="case-c1"), make_edge("b", "e", handle="else", edge_id="e2")],
+    )
+    parse_graph(ok)
+
+    bad = make_dsl(
+        [make_node("s", "start"), make_node("b", "if_else", {"cases": cases}), make_node("e", "end")],
+        [make_edge("s", "b"), make_edge("b", "e", handle="case-nope")],
+    )
+    with pytest.raises(WorkflowDSLError, match="分支"):
+        parse_graph(bad)
+
+
+def test_unknown_node_type():
+    with pytest.raises(WorkflowDSLError, match="不支持"):
+        parse_graph(make_dsl([make_node("s", "quantum")], []))
+
+
+def test_node_config_validation():
+    with pytest.raises(WorkflowDSLError, match="模型"):
+        parse_graph(make_dsl([make_node("s", "start"), make_node("l", "llm", {"model": ""})], [make_edge("s", "l")]))
+    with pytest.raises(WorkflowDSLError, match="代码"):
+        parse_graph(make_dsl([make_node("s", "start"), make_node("c", "code", {"code": " "})], [make_edge("s", "c")]))
+    with pytest.raises(WorkflowDSLError, match="URL"):
+        parse_graph(make_dsl([make_node("s", "start"), make_node("h", "http_request", {"url": "ftp://x"})], [make_edge("s", "h")]))
+
+
+def test_node_output_schema():
+    start = make_node("s", "start", {"variables": [{"name": "q", "type": "string"}]})
+    assert node_output_schema(parse_graph(make_dsl([start, make_node("e", "end")], [make_edge("s", "e")])).node("s"))[0]["name"] == "q"
+    llm = parse_graph(make_dsl([make_node("s", "start"), make_node("l", "llm", {"model": "gpt"}), make_node("e", "end")], [make_edge("s", "l"), make_edge("l", "e")]))
+    names = [v["name"] for v in node_output_schema(llm.node("l"))]
+    assert "text" in names and "usage" in names
+    code = parse_graph(make_dsl([make_node("s", "start"), make_node("c", "code", {"code": "x", "outputs": [{"name": "v", "type": "number"}]}), make_node("e", "end")], [make_edge("s", "c"), make_edge("c", "e")]))
+    assert node_output_schema(code.node("c"))[0]["name"] == "v"
+
+
+def test_upstream_variables_visibility():
+    dsl = make_dsl(
+        [
+            make_node("s", "start", {"variables": [{"name": "q", "type": "string"}]}),
+            make_node("a", "code", {"code": "x"}),
+            make_node("b", "code", {"code": "x"}),
+            make_node("t", "template", {"template": "hi"}),
+            make_node("e", "end"),
+        ],
+        [make_edge("s", "a"), make_edge("a", "t"), make_edge("s", "b"), make_edge("b", "e"), make_edge("t", "e")],
+    )
+    graph = parse_graph(dsl)
+    upstream = {item["node_id"] for item in upstream_variables(graph, "e")}
+    assert upstream == {"s", "a", "b", "t"}
+    upstream_t = {item["node_id"] for item in upstream_variables(graph, "t")}
+    assert upstream_t == {"s", "a"}

@@ -65,3 +65,8 @@ onnxruntime==1.29.0
 # 检索 / RAG 编排框架。解析、向量化、入库、检索都包成它的自定义组件（见 app/haystack）；
 # RAG 作答用它自带的 OpenAIGenerator 指向国内厂商的 OpenAI 兼容接口，所以要带 openai 依赖
 haystack-ai==2.31.0
+
+# ── 工作流模块（app/core/workflow_engine）────────────────────────
+# DSL 导入导出（YAML 解析）与模板转换节点（Jinja2）
+pyyaml==6.0.3
+jinja2==3.1.6
