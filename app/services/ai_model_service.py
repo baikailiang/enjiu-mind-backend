@@ -6,9 +6,11 @@ AI 模型登记的服务层：增删改查 + 默认模型的唯一性维护。
 - 大语言模型与视觉模型只允许云厂商（`deploy_type=cloud`），向量模型两种都行；
 - 云厂商模型必须选厂商，本地部署不允许带厂商；
 - 同一个模型只能登记一次（见 `duplicate_of`，显示名称不参与判定）；
-- 每个「激活组」里只能有一个激活的模型（见 `_clear_other_defaults`：向量模型按
-  文本 / 多模态分成两组，各自有一个激活的；另两类整个用途就是一组）；
-- 密钥更新时不传等于不改（前端编辑时拿不到明文，只能拿到脱敏值）。
+- 每个用途里只能有一个激活的模型（见 `_clear_other_defaults`）；
+- 密钥更新时不传等于不改（前端编辑时拿不到明文，只能拿到脱敏值）；
+- 向量模型不支持手动填写模型名：必须来自厂商目录（本地部署则来自本地清单）
+  的候选，目录外的名字新建会被拦（见 `validate_payload`）；维度由服务端按
+  厂商 + 模型名查目录定（见 `_resolve_dimension`），不接受请求传入。
 """
 import logging
 from typing import Optional
@@ -54,10 +56,44 @@ def validate_payload(payload: AiModelCreate) -> None:
     elif payload.vendor:
         raise ModelValidationError("本地部署的模型不需要选择厂商")
 
-    if payload.model_type == MODEL_TYPE_EMBEDDING and not payload.dimension:
-        raise ModelValidationError("向量模型必须填写向量维度")
-
     _reject_unfilled_api_base(payload.api_base)
+
+    # 向量模型不允许手动填写模型名：必须来自厂商目录（本地部署则来自本地清单）
+    # 的候选。目录外的名字服务端查不到维度（见 _resolve_dimension），配置出来
+    # 的模型也没法保证能调通。另两类（llm / vlm）不在此限
+    if payload.model_type == MODEL_TYPE_EMBEDDING:
+        if payload.deploy_type == DEPLOY_TYPE_LOCAL:
+            choices = model_catalog.LOCAL_EMBEDDING_MODELS
+        else:
+            choices = model_catalog.VENDOR_MODELS.get(payload.vendor, {}).get(
+                MODEL_TYPE_EMBEDDING, []
+            )
+        if not any(c.value == payload.model_name for c in choices):
+            raise ModelValidationError(
+                "向量模型不支持手动填写，请从厂商目录的候选模型中选择"
+            )
+
+
+def _resolve_dimension(
+    *,
+    model_type: str,
+    deploy_type: str,
+    vendor: str,
+    model_name: str,
+) -> Optional[int]:
+    """向量维度：从目录里按「厂商 + 模型名」查，查不到返回 None。
+
+    维度决定建向量集合时写进 schema 的那个数字（见 embedding_client），填错的代价
+    要到建集合或跑索引时才显形，而且错在离填错的地方很远的一步。它本来就是模型的
+    物理属性，由服务端查目录定，不接受请求传入。返回 None 表示目录里没有这个
+    模型名——create 已被 validate_payload 拦住（模型名必须在候选里），到不了这；
+    update 里查不到（存量目录外模型名、未换名）保留原值。
+    另两类用途没有维度，一律返回 None。
+    """
+    if model_type != MODEL_TYPE_EMBEDDING:
+        return None
+    dim = model_catalog.dimension_for(model_type, deploy_type, vendor, model_name)
+    return dim or None
 
 
 def _reject_unfilled_api_base(api_base: str) -> None:
@@ -138,14 +174,10 @@ def _clear_other_defaults(
     *,
     model_type: str,
     keep_id: Optional[int],
-    modality: str = "",
 ) -> None:
-    """把同一「激活组」里其他记录的 is_default 清掉。
+    """把同一用途里其他记录的 is_default 清掉。
 
-    激活组 = 用途 + （向量模型才有的）模态。向量模型这一类里，文本向量和多模态向量
-    建出来的集合互不通用，是两条独立的链路，各自要有一个激活的模型——拿文本向量去
-    顶掉多模态那个，等于把图文检索悄悄关掉了。所以按模态分组，不跨组互斥。
-    另两类没有模态，整个用途就是一组，行为和以前一致。
+    同一个用途下只能有一条激活的模型，设为默认就是把同用途的其他记录让位。
     """
     stmt = (
         update(AiModel)
@@ -153,23 +185,17 @@ def _clear_other_defaults(
         .values(is_default=False)
         .execution_options(synchronize_session=False)
     )
-    if model_type == MODEL_TYPE_EMBEDDING:
-        stmt = stmt.where(AiModel.modality == modality)
     if keep_id is not None:
         stmt = stmt.where(AiModel.id != keep_id)
     db.execute(stmt)
 
 
 def create(db: Session, payload: AiModelCreate) -> AiModel:
-    """新建一条模型配置。这一组里还没有激活的模型时，第一条自动激活。"""
+    """新建一条模型配置。这一用途下还没有激活的模型时，第一条自动激活。"""
     validate_payload(payload)
 
-    # 「这一组里还没有模型，第一条自动激活」——组的口径同 _clear_other_defaults：
-    # 向量模型按模态分组，第一个文本向量和第一个多模态向量各自自动激活
-    modality = payload.modality if payload.model_type == MODEL_TYPE_EMBEDDING else ""
+    # 「这一用途下还没有模型，第一条自动激活」
     group = select(AiModel.id).where(AiModel.model_type == payload.model_type)
-    if payload.model_type == MODEL_TYPE_EMBEDDING:
-        group = group.where(AiModel.modality == modality)
     has_any = db.scalar(select(func.count()).select_from(group.subquery()))
     is_default = payload.is_default or not has_any
 
@@ -181,8 +207,12 @@ def create(db: Session, payload: AiModelCreate) -> AiModel:
         model_name=payload.model_name,
         api_base=payload.api_base,
         api_key=payload.api_key.strip(),
-        dimension=payload.dimension,
-        modality=payload.modality if payload.model_type == MODEL_TYPE_EMBEDDING else "",
+        dimension=_resolve_dimension(
+            model_type=payload.model_type,
+            deploy_type=payload.deploy_type,
+            vendor=payload.vendor,
+            model_name=payload.model_name,
+        ),
         is_default=is_default,
         enabled=payload.enabled,
         remark=payload.remark,
@@ -194,7 +224,6 @@ def create(db: Session, payload: AiModelCreate) -> AiModel:
             db,
             model_type=record.model_type,
             keep_id=record.id,
-            modality=record.modality,
         )
     db.commit()
     db.refresh(record)
@@ -213,20 +242,45 @@ def update_model(db: Session, record: AiModel, payload: AiModelUpdate) -> AiMode
     """更新。`api_key` 不传表示保留原密钥，传空串表示清空。"""
     data = payload.model_dump(exclude_unset=True)
 
-    if "dimension" in data and record.model_type == MODEL_TYPE_EMBEDDING:
-        if not data["dimension"]:
-            raise ModelValidationError("向量模型必须填写向量维度")
-
     if data.get("api_base"):
         _reject_unfilled_api_base(data["api_base"])
 
-    for field in ("name", "model_name", "api_base", "dimension", "enabled", "remark"):
+    # 向量模型换模型名时同样只认目录候选（同 create 的口径）。没换名字的存量
+    # 目录外模型（手动填写还在的年代登记的）不拦：它的维度保留原值，其余字段
+    # 照常可改
+    if (
+        record.model_type == MODEL_TYPE_EMBEDDING
+        and data.get("model_name")
+        and data["model_name"] != record.model_name
+    ):
+        if record.deploy_type == DEPLOY_TYPE_LOCAL:
+            choices = model_catalog.LOCAL_EMBEDDING_MODELS
+        else:
+            choices = model_catalog.VENDOR_MODELS.get(record.vendor, {}).get(
+                MODEL_TYPE_EMBEDDING, []
+            )
+        if not any(c.value == data["model_name"] for c in choices):
+            raise ModelValidationError(
+                "向量模型不支持手动填写，请从厂商目录的候选模型中选择"
+            )
+
+    # dimension 走单独的口径（目录值 / 查不到保留原值），不进上面那批直拷字段
+    for field in ("name", "model_name", "api_base", "enabled", "remark"):
         if field in data and data[field] is not None:
             setattr(record, field, data[field])
 
-    # 模态只对向量模型有意义；另两类即使传了也不落库
-    if data.get("modality") is not None and record.model_type == MODEL_TYPE_EMBEDDING:
-        record.modality = data["modality"]
+    # 换了模型名维度就跟着换：目录里查得到的按目录算（同 create）；查不到
+    # （存量的目录外模型名、未换名）保留原值——集合 schema 是按原维度建的，
+    # 静默改成别的值会让记录与向量库集合对不上
+    if record.model_type == MODEL_TYPE_EMBEDDING:
+        resolved = _resolve_dimension(
+            model_type=record.model_type,
+            deploy_type=record.deploy_type,
+            vendor=record.vendor,
+            model_name=record.model_name,
+        )
+        if resolved is not None:
+            record.dimension = resolved
 
     # 密钥：没传就不动；传了（哪怕是空串）就按传的值覆盖
     if "api_key" in data and data["api_key"] is not None:
@@ -241,7 +295,6 @@ def update_model(db: Session, record: AiModel, payload: AiModelUpdate) -> AiMode
             db,
             model_type=record.model_type,
             keep_id=record.id,
-            modality=record.modality,
         )
     elif "is_default" in data and data["is_default"] is False:
         record.is_default = False
@@ -252,18 +305,13 @@ def update_model(db: Session, record: AiModel, payload: AiModelUpdate) -> AiMode
 
 
 def set_default(db: Session, record: AiModel) -> AiModel:
-    """把某条设为它所在那一组里激活的模型。停用状态的不允许激活。
-
-    组的口径见 `_clear_other_defaults`：向量模型按模态分组，激活一个文本向量
-    不会把多模态那个顶掉。
-    """
+    """把某条设为它所在用途里激活的模型。停用状态的不允许激活。"""
     if not record.enabled:
         raise ModelValidationError("已停用的模型不能激活")
     _clear_other_defaults(
         db,
         model_type=record.model_type,
         keep_id=record.id,
-        modality=record.modality,
     )
     record.is_default = True
     db.commit()
@@ -272,14 +320,12 @@ def set_default(db: Session, record: AiModel) -> AiModel:
 
 
 def delete(db: Session, record: AiModel) -> None:
-    """删除。删掉激活的那条后，把同一组里剩余启用的第一条顶上来。
+    """删除。删掉激活的那条后，把同一用途里剩余启用的第一条顶上来。
 
-    顶替只在同一组里找（向量模型按模态分组）：文本向量的空缺不该由多模态那条填上，
-    那会悄悄换掉整条链路用的模型。同组里没有别的了就空着，由用户自己再配一个。
+    同一用途里没有别的了就空着，由用户自己再配一个。
     """
     was_default = record.is_default
     model_type = record.model_type
-    modality = record.modality
     db.delete(record)
     db.flush()
 
@@ -287,40 +333,31 @@ def delete(db: Session, record: AiModel) -> None:
         stmt = select(AiModel).where(
             AiModel.model_type == model_type, AiModel.enabled.is_(True)
         )
-        if model_type == MODEL_TYPE_EMBEDDING:
-            stmt = stmt.where(AiModel.modality == modality)
         fallback = db.scalars(stmt.order_by(AiModel.id.desc()).limit(1)).first()
         if fallback is not None:
             fallback.is_default = True
     db.commit()
 
 
-def get_valid_text_embedding_model(db: Session, model_id: int) -> AiModel:
-    """校验一个 id 指向「启用中的文本向量模型」，否则抛 ModelValidationError。
+def get_valid_embedding_model(db: Session, model_id: int) -> AiModel:
+    """校验一个 id 指向「启用中的向量模型」，否则抛 ModelValidationError。
 
     知识库的向量入库走的是文本向量链路（OCR/转写出的文字切块后向量化），
-    多模态向量那组建出来的集合与文本向量不通用，不能配给知识库。
+    所以这里只认向量模型这一类。
     """
     record = db.get(AiModel, model_id)
-    if (
-        record is None
-        or record.model_type != MODEL_TYPE_EMBEDDING
-        or record.modality != "text"
-    ):
-        raise ModelValidationError("向量模型不存在或不是文本向量模型")
+    if record is None or record.model_type != MODEL_TYPE_EMBEDDING:
+        raise ModelValidationError("向量模型不存在或不是向量模型")
     if not record.enabled:
         raise ModelValidationError("该向量模型已停用，请先在模型中心启用")
     return record
 
 
-def get_default_embedding_model(
-    db: Session, *, modality: str = "text"
-) -> Optional[AiModel]:
-    """模型中心里某模态下标记为默认、且处于启用状态的向量模型。"""
+def get_default_embedding_model(db: Session) -> Optional[AiModel]:
+    """模型中心里标记为默认、且处于启用状态的向量模型。"""
     return db.scalar(
         select(AiModel).where(
             AiModel.model_type == MODEL_TYPE_EMBEDDING,
-            AiModel.modality == modality,
             AiModel.is_default.is_(True),
             AiModel.enabled.is_(True),
         )
@@ -331,7 +368,7 @@ def resolve_kb_embedding_model(db: Session, kb_id: int) -> Optional[AiModel]:
     """解析一个知识库实际使用的向量模型。
 
     顺序：知识库显式配置的优先（若该模型已被删除/停用则视为未配置，直接回落）；
-    没配置就落到模型中心里默认的文本向量模型；两者都没有返回 None，由调用方
+    没配置就落到模型中心里默认的向量模型；两者都没有返回 None，由调用方
     按 settings 里的 EMBEDDING_* 环境配置兜底。
     """
     kb = db.get(KnowledgeBase, kb_id)
@@ -341,7 +378,6 @@ def resolve_kb_embedding_model(db: Session, kb_id: int) -> Optional[AiModel]:
             record is not None
             and record.enabled
             and record.model_type == MODEL_TYPE_EMBEDDING
-            and record.modality == "text"
         ):
             return record
     return get_default_embedding_model(db)

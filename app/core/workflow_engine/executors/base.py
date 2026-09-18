@@ -44,6 +44,9 @@ class NodeExecutionContext:
     emit_log: Callable[..., None] = lambda *args, **kwargs: None
     # 通用事件发射（如 answer 节点的流式回答事件）
     emit_event: Callable[[str, dict], None] = lambda _type, _payload: None
+    # 子图执行器工厂：迭代节点用它实例化子图调度器（None = 默认 GraphEngine，
+    # LangGraph 引擎会注入自己的工厂，使迭代子图也走 LangGraph）
+    engine_factory: Any = None
 
     def resolve(self, value: Any) -> Any:
         return self.pool.resolve_value(value)

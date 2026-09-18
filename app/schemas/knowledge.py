@@ -30,7 +30,8 @@ class KnowledgeBaseCreate(BaseModel):
     embedding_model_id: Optional[int] = Field(
         default=None,
         ge=1,
-        description="本库使用的向量模型（模型中心里的文本向量模型）；不传表示跟随默认",
+        description="本库使用的向量模型（模型中心里启用中的向量模型）；创建时必选，"
+        "缺失会被服务层拦下（见 knowledge_service._validate_embedding_model）",
     )
 
     _strip_name = field_validator("name", "description")(_strip_required)

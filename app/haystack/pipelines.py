@@ -28,6 +28,7 @@ from app.haystack.components import (
     MilvusMediaWriter,
 )
 from app.services import vlm_client
+from app.services.embedding_client import EmbeddingConfig
 
 log = logging.getLogger(__name__)
 
@@ -140,13 +141,18 @@ def build_query_pipeline(
     kb_id: Optional[int] = None,
     media_types: Optional[Sequence[str]] = None,
     content_kinds: Optional[Sequence[str]] = None,
+    embedding_config: Optional[EmbeddingConfig] = None,
 ) -> Pipeline:
-    """搭纯检索流水线：问题 -> bge-m3 -> Milvus 检索。
+    """搭纯检索流水线：问题 -> 查询向量 -> Milvus 检索。
 
-    不需要大模型，配好向量服务与 Milvus 就能用。
+    embedding_config 是知识库（或模型中心默认）解析出的向量模型配置：查询
+    向量必须与库里的向量出自同一个模型，不传时沿用 settings 的 EMBEDDING_*
+    环境配置。不需要大模型，配好向量服务与 Milvus 就能用。
     """
     pipeline = Pipeline()
-    pipeline.add_component("text_embedder", BgeM3TextEmbedder())
+    pipeline.add_component(
+        "text_embedder", BgeM3TextEmbedder(embedding_config=embedding_config)
+    )
     pipeline.add_component(
         "retriever",
         MilvusMediaRetriever(
@@ -193,13 +199,20 @@ def search(
     media_types: Optional[Sequence[str]] = None,
     content_kinds: Optional[Sequence[str]] = None,
     task_ids: Optional[Sequence[str]] = None,
+    embedding_config: Optional[EmbeddingConfig] = None,
 ) -> list[dict]:
     """检索：返回命中列表，音视频项带 start_time（秒）。
 
     这是给上层接口直接调的入口——搜索接口只要把参数转过来、把返回值发出去即可。
+    embedding_config 传知识库解析出的向量模型配置（见 build_query_pipeline），
+    不传沿用 settings 环境配置。
     """
     pipeline = build_query_pipeline(
-        top_k=top_k, kb_id=kb_id, media_types=media_types, content_kinds=content_kinds
+        top_k=top_k,
+        kb_id=kb_id,
+        media_types=media_types,
+        content_kinds=content_kinds,
+        embedding_config=embedding_config,
     )
     result = pipeline.run(
         {

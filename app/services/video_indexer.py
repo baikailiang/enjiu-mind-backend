@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from app.core.config import settings
-from app.services import embedding_client, milvus_client, transcript_chunker
+from app.services import embedding_client, embedding_router, milvus_client, transcript_chunker
 from app.services.embedding_client import EmbeddingConfig
 from app.services.transcript import TimelineChunk, TranscriptSegment, VisualShot
 
@@ -141,7 +141,7 @@ def index_video(
     # 文案与画面一起送去向量化：同一个模型、同一批请求，少几个来回
     if progress:
         progress("embedding", 65, "正在生成向量")
-    vectors = embedding_client.embed_texts([row["text"] for row in rows], embedding_config)
+    vectors = embedding_router.embed_texts([row["text"] for row in rows], embedding_config)
     if len(vectors) != len(rows):
         raise RuntimeError(
             f"向量条数与分块数不一致：分块 {len(rows)}，向量 {len(vectors)}"
@@ -149,9 +149,12 @@ def index_video(
     for row, vector in zip(rows, vectors):
         row["vector"] = vector
 
-    collection = milvus_client.ensure_collection()
+    # 向量已经过登记维度的校验，这里以实际长度为准选集合：不同知识库选了
+    # 不同维度的模型，各自写进按维度分开的集合（见 milvus_client）
+    dim = len(vectors[0])
+    collection = milvus_client.ensure_collection(dim)
     # 重投的任务会重跑到这里，先清掉上一次写的，避免同一文件在库里留两份
-    milvus_client.delete_by_task(task_id)
+    milvus_client.delete_by_task(task_id, dim)
     if progress:
         progress("indexing", 85, "正在写入索引")
     milvus_client.insert_rows(rows)

@@ -1,12 +1,17 @@
 """
-文档 / 图片向量化：把解析出来的 Markdown 正文切块，用 bge-m3 转成向量写进 Milvus。
+文档 / 图片向量化：把解析出来的 Markdown 正文切块，向量化后写进 Milvus。
 
 在 worker 里由 `import_task_service` 在解析成功之后调用，链路是：
 
     document_parser（docling 解析 / OCR / 纯文本直读）-> Markdown 正文
-      -> text_chunker 按向导的切分策略分块（语义 / 固定长度 / 问答对）
-      -> embedding_client 调 bge-m3 换向量
+      -> text_chunker 按向导的切分策略分块（语义 / 固定长度）
+      -> 按模型来源路由向量化（见 `_embed_texts`）：知识库选的智谱模型走
+         zhipu_embedding_client、阿里云百炼走 dashscope_embedding_client，
+         其余（本地部署、别家厂商）走 embedding_client 的通用 OpenAI 兼容接口
       -> milvus_client 写入
+
+其中「语义切分」会用向量找语义边界，所以分块这一步内部还会先做一轮向量化
+（见 `_semantic_embedder`）：导入会因此变慢，向量模型来自第三方厂商时还会按量计费。
 
 与音视频写同一个集合，靠 media_type 区分：
 - `document`：PDF / Word / PPT / Excel / HTML / Markdown / CSV / 纯文本，
@@ -21,7 +26,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from app.core.config import settings
-from app.services import embedding_client, milvus_client, text_chunker
+from app.services import embedding_client, embedding_router, milvus_client, text_chunker
 from app.services.embedding_client import EmbeddingConfig
 
 log = logging.getLogger(__name__)
@@ -70,6 +75,35 @@ def _content_kind(media_type: str) -> str:
     )
 
 
+def _semantic_embedder(
+    options: text_chunker.ChunkOptions,
+    embedding_config: Optional[EmbeddingConfig],
+    progress: Optional[Callable[[str, int, str], None]],
+) -> Optional[text_chunker.Embedder]:
+    """语义切分要用的向量接口；不该用时返回 None，分块那边会按结构打包。
+
+    只有「语义切分 + 开关打开 + 配了向量服务」三样都齐才给。这一轮向量化是为了找
+    语义边界额外做的：导入会变慢；向量模型若来自第三方厂商，这一轮同样按量计费。
+    所以留了 `SEMANTIC_CHUNK_EMBEDDING` 这个开关，出问题能一键关掉、不用发版。
+    """
+    if options.strategy != text_chunker.STRATEGY_SEMANTIC:
+        return None
+    if not settings.SEMANTIC_CHUNK_EMBEDDING:
+        log.debug("语义边界的向量计算已关闭（SEMANTIC_CHUNK_EMBEDDING），按结构打包")
+        return None
+    if not embedding_client.is_configured(embedding_config):
+        return None
+
+    def embed(texts: list[str]) -> list[list[float]]:
+        # 这一轮快慢取决于向量服务的往返，进度条不能一直停在「内容切分」之前
+        if progress:
+            progress("chunking", 45, "正在分析语义边界")
+        # 与入库那轮走同一条路由：语义边界算相似度用的向量也必须和库里同源
+        return embedding_router.embed_texts(texts, embedding_config)
+
+    return embed
+
+
 def index_markdown(
     *,
     kb_id: int,
@@ -79,19 +113,35 @@ def index_markdown(
     config: dict,
     progress: Optional[Callable[[str, int, str], None]] = None,
     embedding_config: Optional[EmbeddingConfig] = None,
+    qa_pairs: Optional[list] = None,
 ) -> DocumentIndexResult:
     """把一份文档（或图片 OCR 结果）的正文向量化入库，返回写入的块数。
+
+    qa_pairs 非空时走问答对那条路：**一组问答一块**，不经过语义 / 定长切分——
+    问答对本来就是完整的检索单元，切开只会让问题留在这一块、答案跑到下一块。
 
     任何一步失败都抛 RuntimeError：上层会把它落到任务的失败原因里，
     毕竟「解析成功但没进向量库」的任务看起来是成功的，最容易埋坑。
     """
-    options = text_chunker.options_from_config(config)
-    chunks = text_chunker.chunk_markdown(markdown, options)
+    if qa_pairs:
+        from app.services import qa_document
+
+        chunks = qa_document.chunk_pairs(qa_pairs)
+        strategy = qa_document.RESULT_STRATEGY_LABEL
+    else:
+        options = text_chunker.options_from_config(config)
+        chunks = text_chunker.chunk_markdown(
+            markdown,
+            options,
+            embedder=_semantic_embedder(options, embedding_config, progress),
+        )
+        strategy = options.strategy
+
     if progress:
         progress("chunking", 50, "内容切分完成")
     if not chunks:
         log.info("文档没有可向量化的正文，跳过：task_id=%s", task_id)
-        return DocumentIndexResult(0, settings.MILVUS_COLLECTION, options.strategy)
+        return DocumentIndexResult(0, settings.MILVUS_COLLECTION, strategy)
 
     media_type = resolve_media_type(filename)
     content_kind = _content_kind(media_type)
@@ -114,7 +164,9 @@ def index_markdown(
 
     if progress:
         progress("embedding", 65, "正在生成向量")
-    vectors = embedding_client.embed_texts([row["text"] for row in rows], embedding_config)
+    vectors = embedding_router.embed_texts(
+        [row["text"] for row in rows], embedding_config
+    )
     if len(vectors) != len(rows):
         raise RuntimeError(
             f"向量条数与分块数不一致：分块 {len(rows)}，向量 {len(vectors)}"
@@ -122,9 +174,12 @@ def index_markdown(
     for row, vector in zip(rows, vectors):
         row["vector"] = vector
 
-    collection = milvus_client.ensure_collection()
+    # 向量已经过登记维度的校验，这里以实际长度为准选集合：不同知识库选了
+    # 不同维度的模型，各自写进按维度分开的集合（见 milvus_client）
+    dim = len(vectors[0])
+    collection = milvus_client.ensure_collection(dim)
     # 重投的任务会重跑到这里，先清掉上一次写的，避免同一文件在库里留两份
-    milvus_client.delete_by_task(task_id)
+    milvus_client.delete_by_task(task_id, dim)
     if progress:
         progress("indexing", 85, "正在写入索引")
     inserted = milvus_client.insert_rows(rows)
@@ -135,8 +190,8 @@ def index_markdown(
         task_id,
         media_type,
         content_kind,
-        options.strategy,
+        strategy,
         inserted,
         collection,
     )
-    return DocumentIndexResult(inserted, collection, options.strategy)
+    return DocumentIndexResult(inserted, collection, strategy)

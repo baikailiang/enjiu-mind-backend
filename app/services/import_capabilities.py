@@ -18,7 +18,7 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "default": "semantic",
         "applies_to": ["document", "image"],
         "description": "文档和图片 OCR 正文的分块策略。",
-        "limitations": "可选 semantic、fixed、qa；音视频固定使用时间轴分块。",
+        "limitations": "可选 semantic、fixed；音视频固定使用时间轴分块。",
     },
     {
         "key": "semanticSensitivity",
@@ -27,6 +27,15 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "default": "medium",
         "applies_to": ["document", "image"],
         "description": "语义分块灵敏度。",
+    },
+    {
+        "key": "contentFormat",
+        "status": "implemented",
+        "value_type": "string",
+        "default": "document",
+        "applies_to": ["document"],
+        "description": "文件内容形态：document 常规文档 / qa 问答对文档（一组问答一块，不做语义或定长切分）。",
+        "limitations": "qa 只接受 txt、xlsx、csv，且文件里要能识别出问答结构。",
     },
     {
         "key": "maxChunkSize",
@@ -42,7 +51,7 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "value_type": "integer",
         "default": settings.DOCUMENT_CHUNK_SEGMENT_LENGTH,
         "applies_to": ["document", "image"],
-        "description": "固定长度分块的字符数。",
+        "description": "固定长度分块的单块字数上限；切点会避开句子与表格/代码块，实际通常略短。",
     },
     {
         "key": "overlapChars",
@@ -50,15 +59,7 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "value_type": "integer",
         "default": settings.DOCUMENT_CHUNK_OVERLAP_CHARS,
         "applies_to": ["document", "image"],
-        "description": "固定长度分块的重叠字符数。",
-    },
-    {
-        "key": "qaMode",
-        "status": "implemented",
-        "value_type": "string",
-        "default": "auto",
-        "applies_to": ["document", "image"],
-        "description": "问答分块识别模式。",
+        "description": "固定长度分块的重叠字符数，最多取分段长度的一半（超出按一半处理）。",
     },
     {
         "key": "advanced.imageParse",
@@ -75,6 +76,15 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "default": "",
         "applies_to": ["document", "image", "video"],
         "description": "视觉理解厂商；未配置可用凭据时只保留 OCR/抽帧结果。",
+        "limitations": "需要服务端配置对应厂商凭据。",
+    },
+    {
+        "key": "advanced.vlmModel",
+        "status": "partial",
+        "value_type": "string",
+        "default": "",
+        "applies_to": ["document", "image", "video"],
+        "description": "视觉理解用该厂商下的哪个模型；留空则用服务端为该厂商配置的模型。",
         "limitations": "需要服务端配置对应厂商凭据。",
     },
     {

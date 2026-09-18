@@ -11,8 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ModelType = Literal["embedding", "llm", "vlm"]
 DeployType = Literal["local", "cloud"]
-# 向量模型吃什么内容。空串表示未知（手填的模型名目录里查不到）
-Modality = Literal["", "text", "multimodal"]
 
 
 def mask_api_key(api_key: str) -> str:
@@ -36,12 +34,9 @@ class AiModelBase(BaseModel):
     vendor: str = Field(default="", max_length=32, description="云厂商标识，本地部署留空")
     model_name: str = Field(min_length=1, max_length=128, description="调用时传的模型名")
     api_base: str = Field(min_length=1, max_length=255, description="接口地址")
-    dimension: Optional[int] = Field(
-        default=None, ge=1, le=16384, description="向量维度，仅向量模型有意义"
-    )
-    modality: Modality = Field(
-        default="", description="向量模型吃什么内容：text/multimodal；另两类留空"
-    )
+    # 注意没有 dimension：向量维度是模型的物理属性，由服务端按厂商 + 模型名查
+    # 目录算出来（见 ai_model_service._resolve_dimension），不接受请求传入。
+    # 响应体里会带上它，那是给界面展示用的只读值
     enabled: bool = Field(default=True, description="是否启用")
     is_default: bool = Field(default=False, description="是否设为该用途下激活的模型")
     remark: str = Field(default="", max_length=255, description="备注")
@@ -66,7 +61,11 @@ class AiModelCreate(AiModelBase):
 
 
 class AiModelUpdate(BaseModel):
-    """更新。只传要改的字段；`api_key` 不传表示不改动原有密钥。"""
+    """更新。只传要改的字段；`api_key` 不传表示不改动原有密钥。
+
+    同样没有 `dimension`：换了模型名，服务端会按目录重算维度；目录里查不到
+    （存量的目录外模型名、未换名）则保留原值。
+    """
 
     model_config = ConfigDict(protected_namespaces=())
 
@@ -74,8 +73,6 @@ class AiModelUpdate(BaseModel):
     model_name: Optional[str] = Field(default=None, min_length=1, max_length=128)
     api_base: Optional[str] = Field(default=None, min_length=1, max_length=255)
     api_key: Optional[str] = Field(default=None, max_length=512)
-    dimension: Optional[int] = Field(default=None, ge=1, le=16384)
-    modality: Optional[Modality] = None
     enabled: Optional[bool] = None
     is_default: Optional[bool] = None
     remark: Optional[str] = Field(default=None, max_length=255)
@@ -105,7 +102,6 @@ class AiModel(BaseModel):
     api_key_masked: str
     has_api_key: bool
     dimension: Optional[int]
-    modality: Modality
     is_default: bool
     enabled: bool
     remark: str
@@ -128,7 +124,6 @@ class AiModel(BaseModel):
             api_key_masked=mask_api_key(record.api_key),
             has_api_key=bool((record.api_key or "").strip()),
             dimension=record.dimension,
-            modality=record.modality or "",
             is_default=record.is_default,
             enabled=record.enabled,
             remark=record.remark,

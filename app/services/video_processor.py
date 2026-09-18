@@ -1,7 +1,8 @@
 """
 视频导入：语音转文字 +（深度模式）FFmpeg 间隔抽帧与画面理解。
 
-两种模式，由前端向导传下来的 config 决定（解析策略 -> 媒体处理 -> 视频导入模式）：
+两种模式，由前端向导传下来的 config 决定（解析策略 -> 视频导入模式；
+采样率在媒体处理里，选了深度模式才出现）：
 
 - 极速模式 `fast`（纯文案）：只把音轨转成带时间戳的文字。
 - 深度模式 `deep`（文案 + 画面）：在此之上按采样率抽帧，把帧按时间窗口交给
@@ -60,6 +61,8 @@ class VideoOptions:
     frame_interval: int = 2
     # 画面理解用哪家厂商的在线 API
     vlm_vendor: str = ""
+    # 画面理解用该厂商下的哪个模型；空串表示用服务端为该厂商配置的模型
+    vlm_model: str = ""
     # 画面描述按多少秒一个窗口聚合，复用向导的时间轴分块间隔，
     # 这样画面块与文案块的时间粒度是一致的
     window_sec: int = 30
@@ -114,6 +117,7 @@ def options_from_config(config: dict) -> VideoOptions:
         mode=normalize_mode(pick("videoMode")),
         frame_interval=interval,
         vlm_vendor=vlm_client.normalize_vendor(pick("vlmVendor")),
+        vlm_model=vlm_client.normalize_model(pick("vlmModel")),
         # 画面窗口跟着文案分块的时间间隔走
         window_sec=transcript_chunker.options_from_config(config)[0],
     )
@@ -217,9 +221,12 @@ def understand_frames(
     interval: int,
     window_sec: int,
     vendor: str,
+    model: str = "",
     duration_ms: Optional[int] = None,
 ) -> tuple[list[VisualShot], list[str]]:
     """把帧按时间窗口交给厂商的多模态模型，产出每个窗口的画面描述。
+
+    model 是向导选的模型名，留空则用服务端为该厂商配置的那个。
 
     返回（画面描述列表，给 Markdown 的提示信息）。窗口取自向导的时间轴分块间隔，
     这样画面块与文案块的时间粒度一致，检索结果不会一边粗一边细。
@@ -254,7 +261,7 @@ def understand_frames(
         picked = _pick_frames([f for _, f in items], settings.VLM_MAX_FRAMES_PER_CALL)
         calls += 1
         try:
-            text = vlm_client.describe_frames(picked, vendor=vendor)
+            text = vlm_client.describe_frames(picked, vendor=vendor, model=model)
         except RuntimeError:
             failures += 1
             log.warning(
@@ -366,11 +373,11 @@ def process_video(
             progress("understanding_images", 40, "正在理解视频画面")
         if not frames:
             notes.append("没有抽到画面，已跳过画面理解。")
-        elif not vlm_client.is_configured(opts.vlm_vendor):
-            config = vlm_client.resolve_vendor(opts.vlm_vendor)
+        elif not vlm_client.is_configured(opts.vlm_vendor, model=opts.vlm_model):
+            config = vlm_client.resolve_vendor(opts.vlm_vendor, model=opts.vlm_model)
             notes.append(
                 f"未配置 {config.label} 的多模态接口"
-                f"（VLM_{config.key.upper()}_API_KEY / _MODEL），已跳过画面理解。"
+                f"（{'、'.join(vlm_client.missing_settings(config))}），已跳过画面理解。"
             )
             log.warning(
                 "深度模式要做画面理解但厂商未配齐，只抽帧不理解：厂商=%s", config.key
@@ -382,6 +389,7 @@ def process_video(
                 interval=interval,
                 window_sec=opts.window_sec,
                 vendor=opts.vlm_vendor,
+                model=opts.vlm_model,
                 duration_ms=duration_ms,
             )
             notes += visual_notes
@@ -408,7 +416,7 @@ def process_video(
         meta.append(f"| 抽帧间隔 | 每 {interval} 秒一帧 |")
         meta.append(f"| 关键帧数 | {len(frames)} |")
     if opts.visual:
-        vendor = vlm_client.resolve_vendor(opts.vlm_vendor)
+        vendor = vlm_client.resolve_vendor(opts.vlm_vendor, model=opts.vlm_model)
         meta.append(f"| 画面理解 | {vendor.label} {vendor.model or '<未配置模型>'} |")
         meta.append(f"| 画面描述段数 | {len(shots)} |")
 

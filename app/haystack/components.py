@@ -30,10 +30,12 @@ from app.haystack.documents import document_to_row, row_to_document, to_document
 from app.services import (
     document_formats,
     embedding_client,
+    embedding_router,
     milvus_client,
     text_chunker,
     transcript_chunker,
 )
+from app.services.embedding_client import EmbeddingConfig
 
 log = logging.getLogger(__name__)
 
@@ -91,7 +93,7 @@ class MediaChunker:
 
     - 音频：`transcript_chunker` 时间轴分块（间隔 / 重叠取自向导）
     - 视频：转写文案同上，画面描述本身已是按时间窗口产出的，一段一条
-    - 文档 / 图片：`text_chunker` 按向导的切分策略（语义 / 定长 / 问答）
+    - 文档 / 图片：`text_chunker` 按向导的切分策略（语义 / 定长）
 
     每个 Document 的 meta 就是 Milvus 的一行（见 `documents.to_document`），
     音视频块带绝对起止毫秒——这是前端精准跳转播放的依据。
@@ -243,16 +245,22 @@ class BgeM3DocumentEmbedder:
 class BgeM3TextEmbedder:
     """把一句查询变成向量。
 
-    与入库用的是同一个模型和同一个接口——查询向量和库里的向量必须出自同一个
-    向量空间，否则检索结果没有意义。
+    查询向量和库里的向量必须出自同一个模型、同一个向量空间，否则检索结果没有
+    意义。embedding_config 传知识库（或模型中心默认）解析出的模型配置——不传
+    时沿用 settings 的 EMBEDDING_* 环境配置（与库里的存量数据同源的旧用法）。
+    调用走 embedding_router：知识库选了智谱 / 阿里云的模型时，查询也用同一家的
+    接口向量化，维度随所选模型走，检索自动路由到对应维度的集合。
     """
+
+    def __init__(self, embedding_config: Optional["EmbeddingConfig"] = None):
+        self.embedding_config = embedding_config
 
     @component.output_types(embedding=list[float])
     def run(self, text: str) -> dict:
         query = (text or "").strip()
         if not query:
             raise RuntimeError("查询内容为空，无法向量化")
-        vectors = embedding_client.embed_texts([query])
+        vectors = embedding_router.embed_texts([query], self.embedding_config)
         return {"embedding": vectors[0]}
 
 

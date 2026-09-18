@@ -20,6 +20,7 @@ from app.core.workflow_engine.dsl import (
     validate_graph,
 )
 from app.core.workflow_engine.engine import GraphEngine, NodeState, RunResult
+from app.core.workflow_engine.langgraph_engine import LangGraphEngine
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.variables import VariablePool
 
@@ -27,6 +28,7 @@ __all__ = [
     "EdgeSpec",
     "GraphEngine",
     "GraphSpec",
+    "LangGraphEngine",
     "NodeSpec",
     "NodeState",
     "RunResult",

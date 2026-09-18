@@ -268,19 +268,26 @@ def get_doc_stats(
     )
 
 
-def _validate_embedding_model(db: Session, model_id: Optional[int]) -> None:
-    """知识库配置的向量模型必须是模型中心里启用中的文本向量模型。
+def _validate_embedding_model(
+    db: Session, model_id: Optional[int], *, required: bool = False
+) -> None:
+    """知识库配置的向量模型必须是模型中心里启用中的向量模型。
 
     校验放在服务层而不是接口层：创建和编辑两条路径共用同一条规则。
-    model_id 为 None 表示「跟随默认」，不需要校验。
+    创建时向量模型是必选项（required=True，不选不能建库）；编辑路径
+    model_id 为 None 表示「显式清除本库配置、回退模型中心默认」，放行。
     """
     if model_id is None:
+        if required:
+            raise ai_model_service.ModelValidationError(
+                "请选择向量模型：知识库必须绑定一个向量模型"
+            )
         return
-    ai_model_service.get_valid_text_embedding_model(db, model_id)
+    ai_model_service.get_valid_embedding_model(db, model_id)
 
 
 def create(db: Session, kb_in: KnowledgeBaseCreate) -> KnowledgeBase:
-    _validate_embedding_model(db, kb_in.embedding_model_id)
+    _validate_embedding_model(db, kb_in.embedding_model_id, required=True)
     kb = KnowledgeBase(
         name=kb_in.name,
         description=kb_in.description,

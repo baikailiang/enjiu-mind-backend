@@ -4,7 +4,7 @@
 与 `picture_ocr` 的分工：
 - `picture_ocr` 只认图里的**字**，本地跑、免费、恒开；
 - 本模块理解图的**内容**，走厂商在线 API、按量计费，由导入向导勾选才做
-  （解析策略 -> 视觉/OCR -> 配图深度理解）。
+  （解析策略 -> 视觉 -> 启用深度识图）。
 
 两种方式可同时开启，各自产出一段文字，都并进正文：
 - `visual_semantic` 视觉语义描述：这张图画了什么（流程图、示意图、照片）
@@ -101,10 +101,11 @@ def normalize_modes(value: object) -> list[str]:
     return picked
 
 
-def options_from_config(config: dict) -> tuple[list[str], str]:
-    """从向导传下来的 config 里取出（配图理解模式列表，多模态厂商）。
+def options_from_config(config: dict) -> tuple[list[str], str, str]:
+    """从向导传下来的 config 里取出（配图理解模式列表，多模态厂商，视觉模型）。
 
-    这两项挂在 advanced 下（imageParse / vlmVendor），也认平铺写法。
+    这三项挂在 advanced 下（imageParse / vlmVendor / vlmModel），也认平铺写法。
+    模型名留空表示用服务端为该厂商配置的模型。
     """
     raw_advanced = config.get("advanced")
     advanced = raw_advanced if isinstance(raw_advanced, dict) else {}
@@ -115,6 +116,7 @@ def options_from_config(config: dict) -> tuple[list[str], str]:
     return (
         normalize_modes(pick("imageParse")),
         vlm_client.normalize_vendor(pick("vlmVendor")),
+        vlm_client.normalize_model(pick("vlmModel")),
     )
 
 
@@ -123,8 +125,11 @@ def understand_pictures(
     *,
     modes: list[str],
     vendor: str,
+    model: str = "",
 ) -> UnderstandingResult:
     """按选定的模式逐张理解配图。
+
+    model 是向导选的模型名，留空则用服务端为该厂商配置的那个。
 
     单张图、单个模式失败只跳过并记账——公网接口抖动不该让整篇文档导入失败。
     全部调用都失败则抛异常：那通常是密钥或模型配错了，不该产出一个
@@ -134,11 +139,12 @@ def understand_pictures(
     if not image_paths or not modes:
         return result
 
-    if not vlm_client.is_configured(vendor):
-        config = vlm_client.resolve_vendor(vendor)
+    if not vlm_client.is_configured(vendor, model=model):
+        config = vlm_client.resolve_vendor(vendor, model=model)
         note = (
             f"未配置 {config.label} 的多模态接口"
-            f"（VLM_{config.key.upper()}_API_KEY / _MODEL），已跳过配图深度理解。"
+            f"（{'、'.join(vlm_client.missing_settings(config))}），"
+            f"已跳过配图深度理解。"
         )
         result.notes.append(note)
         log.warning("配图深度理解已勾选但厂商未配齐，跳过：厂商=%s", config.key)
@@ -158,7 +164,7 @@ def understand_pictures(
             result.calls += 1
             try:
                 text = vlm_client.describe_frames(
-                    [image_path], vendor=vendor, prompt=PROMPTS[mode]
+                    [image_path], vendor=vendor, model=model, prompt=PROMPTS[mode]
                 )
             except RuntimeError:
                 result.failures += 1
@@ -188,12 +194,13 @@ def understand_pictures(
         result.notes.append(f"有 {result.failures} 次配图理解失败，已跳过对应图片。")
 
     log.info(
-        "配图深度理解完成：图片=%d 模式=%s 产出=%d 调用=%d 失败=%d 厂商=%s",
+        "配图深度理解完成：图片=%d 模式=%s 产出=%d 调用=%d 失败=%d 厂商=%s 模型=%s",
         len(image_paths),
         ",".join(modes),
         len(result.items),
         result.calls,
         result.failures,
         vendor,
+        vlm_client.resolve_vendor(vendor, model=model).model or "<未选>",
     )
     return result

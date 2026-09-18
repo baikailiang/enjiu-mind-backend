@@ -5,7 +5,7 @@ python-multipart==0.0.9
 
 # 数据验证
 pydantic==2.7.4
-pydantic-settings==2.3.4
+pydantic-settings>=2.14.0
 email-validator==2.2.0
 
 # 数据库
@@ -24,7 +24,7 @@ passlib[bcrypt]==1.7.4
 bcrypt==4.0.1
 
 # HTTP 客户端
-httpx==0.27.0
+httpx>=0.28.0,<1.0.0
 requests==2.32.3
 
 # 工具
@@ -70,3 +70,13 @@ haystack-ai==2.31.0
 # DSL 导入导出（YAML 解析）与模板转换节点（Jinja2）
 pyyaml==6.0.3
 jinja2==3.1.6
+
+# 工作流编排执行引擎（LangGraph）。MIT 许可；langchain-core 是其运行时依赖。
+# 锁版本：升级前先在本地跑 tests/workflow 全量 + 前端 SSE 联调。
+langgraph==1.2.11
+langchain-core==1.6.3
+
+# 阿里云百炼（DashScope）SDK：文本向量走 SDK 原生调用
+# （app/services/dashscope_embedding_client），把登记维度通过 dimension 参数传给
+# 服务端；阿里云的多模态向量调用已整体移除
+dashscope==1.27.5

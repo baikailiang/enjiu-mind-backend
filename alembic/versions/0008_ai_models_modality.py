@@ -34,26 +34,10 @@ def upgrade() -> None:
         ),
     )
 
-    # 存量记录按模型名回目录补齐。放在迁移里而不是让代码兜底：
-    # 兜底逻辑要长期留在读路径上，而这件事只需要做一次。
-    from app.services import model_catalog
-
-    known: dict[str, str] = {}
-    for choice in model_catalog.LOCAL_EMBEDDING_MODELS:
-        known[choice.value] = choice.modality
-    for per_type in model_catalog.VENDOR_MODELS.values():
-        for choice in per_type.get("embedding", []):
-            known[choice.value] = choice.modality
-
-    conn = op.get_bind()
-    for model_name, modality in known.items():
-        conn.execute(
-            sa.text(
-                "UPDATE ai_models SET modality = :modality "
-                "WHERE model_type = 'embedding' AND model_name = :model_name"
-            ),
-            {"modality": modality, "model_name": model_name},
-        )
+    # 这里原来会把存量记录的 modality 按模型名回目录补齐。该字段已随多模态向量
+    # 能力一并移除（见 0019_drop_ai_models_modality），列随即被删掉，回填值不再
+    # 影响任何结果；而 model_catalog.ModelChoice 上也没有 modality 可读了，
+    # 故只保留建列这一步，不再回填。
 
 
 def downgrade() -> None:

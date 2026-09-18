@@ -32,8 +32,8 @@ TEXT_PAYLOAD = {
     "maxChunkSize": 512,
     "segmentLength": 512,
     "overlapChars": 50,
-    "qaMode": "auto",
-    "advanced": {"imageParse": [], "vlmVendor": "qwen"},
+    # vlmModel 只有从向导选了具体模型时才会带上，留空（服务端默认）时前端不发
+    "advanced": {"imageParse": [], "vlmVendor": "qwen", "vlmModel": "qwen3-vl-plus"},
 }
 
 AUDIO_PAYLOAD = {
@@ -49,6 +49,7 @@ VIDEO_PAYLOAD = {
         "videoMode": "deep",
         "videoSampleRate": 2,
         "vlmVendor": "qwen",
+        "vlmModel": "qwen3-vl-plus",
     },
     "timeInterval": 30,
     "overlapTime": 5,
@@ -66,6 +67,7 @@ MIXED_PAYLOAD = {
     "timeInterval": 30,
     "overlapTime": 5,
 }
+
 
 
 @pytest.mark.parametrize(
@@ -110,6 +112,8 @@ def test_removed_wizard_fields_are_rejected():
         "extractPublisher",
         "tagSkills",
         "detectTimeliness",
+        # 「问答对切分」策略下线时一并撤掉的键
+        "qaMode",
     ):
         with pytest.raises(ValueError, match=key):
             ic.reject_unconsumed_keys({key: "x"}, has_url=True, has_files=True)

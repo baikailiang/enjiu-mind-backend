@@ -39,6 +39,9 @@ class IterationExecutor(NodeExecutor):
 
     async def execute(self, ctx: NodeExecutionContext) -> NodeExecutionResult:
         from app.core.workflow_engine import GraphEngine, parse_graph
+        # 子图调度器：默认 GraphEngine；LangGraph 引擎通过 ctx.engine_factory 注入自己，
+        # 使迭代子图也走 LangGraph（两种调度器构造签名一致）
+        sub_engine_cls = ctx.engine_factory or GraphEngine
 
         items = ctx.resolve(ctx.get("items"))
         if not isinstance(items, list):
@@ -78,7 +81,7 @@ class IterationExecutor(NodeExecutor):
 
         async def run_one(index: int, item: Any) -> Any:
             async with semaphore:
-                sub_engine = GraphEngine(
+                sub_engine = sub_engine_cls(
                     graph,
                     {"item": item, "index": index},
                     run_id=f"{ctx.run_id}:iter:{ctx.node.id}:{index}",

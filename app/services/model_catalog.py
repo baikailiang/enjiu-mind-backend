@@ -11,18 +11,12 @@
 from dataclasses import dataclass
 
 from app.models.ai_model import (
+    DEPLOY_TYPE_LOCAL,
     MODEL_TYPE_EMBEDDING,
     MODEL_TYPE_LLM,
     MODEL_TYPE_VLM,
 )
 from app.services import vlm_client
-
-
-# 向量模型吃什么内容。这一类里「只吃文本」和「文本之外还能直接吃图片」是两种模型，
-# 建出来的集合互不通用，所以要在候选和已登记的卡片上标出来，别让人选错。
-# 只对 embedding 有意义，另两类不下发这个字段。
-MODALITY_TEXT = "text"
-MODALITY_MULTIMODAL = "multimodal"
 
 
 @dataclass(frozen=True)
@@ -50,8 +44,6 @@ class ModelChoice:
     label: str
     # 向量模型才有：该模型的输出维度，建集合时要与它对齐
     dimension: int = 0
-    # 向量模型才有：这个模型吃什么内容，见 MODALITY_*
-    modality: str = MODALITY_TEXT
 
 
 # 各厂商在三类用途下的推荐模型。
@@ -61,8 +53,9 @@ class ModelChoice:
 # 表示「支持，但模型名要用户自己填」——豆包的模型名是控制台里建的推理接入点 ID，
 # 硅基流动的是「组织/模型名」的完整串且随上架变动，都属于这种情况。
 #
-# 向量模型这一类还有个硬约束：弹窗里没有维度输入框，维度只能来自这里选中的模型，
-# 所以要支持 embedding 就必须至少给一个带 dimension 的候选，否则建不出来。
+# 向量模型这一类里的 `dimension` 是**服务端自己用的**：登记模型时由
+# `dimension_for` 按厂商 + 模型名查出来写进记录（见 ai_model_service），前端既不填
+# 也不传。目录里查不到（手填的模型名）时由 settings.EMBEDDING_DIM 兜底。
 VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
     "qwen": {
         MODEL_TYPE_LLM: [
@@ -82,6 +75,18 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
                 "qwen3.7-text-embedding-flash（快、便宜）",
                 1024,
             ),
+            # 下面这些的 label 就等于模型名：前端还有一份临时候选清单
+            # （lib/model-catalog-supplement.ts），两处按模型名去重、以目录为准，
+            # label 写成别的会把界面上原本显示的名字改掉。
+            #
+            # 维度取厂商文档里的**默认档**（不传 dimensions 参数时实际返回的长度）。
+            # MRL 的低维向量是高维的截断子集，同一模型不同维度不可混用检索，
+            # 要换档得重建索引，所以这里不做成可选项。
+            ModelChoice("text-embedding-v4", "text-embedding-v4", 1024),
+            ModelChoice("text-embedding-v3", "text-embedding-v3", 1024),
+            ModelChoice("text-embedding-v2", "text-embedding-v2", 1536),
+            ModelChoice("text-embedding-v1", "text-embedding-v1", 1536),
+            ModelChoice("text-embedding-async-v2", "text-embedding-async-v2", 1536),
         ],
     },
     "zhipu": {
@@ -98,11 +103,14 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
         ],
         MODEL_TYPE_EMBEDDING: [
             ModelChoice("embedding-3", "embedding-3", 2048),
+            # 固定 1024 档，label 同模型名（与前端那份临时候选保持一致）
+            ModelChoice("embedding-2", "embedding-2", 1024),
         ],
     },
     "doubao": {
         # 深度思考与视觉这两类现在给出通用模型名（seed 系列一个模型同时吃文字和
-        # 图片，两类指向同一批）；向量仍要填控制台里的推理接入点 ID
+        # 图片，两类指向同一批）；向量这边除了下面这个视觉向量模型，多数时候要填
+        # 控制台里的推理接入点 ID（那种名字目录里查不到，维度按 EMBEDDING_DIM 兜底）
         MODEL_TYPE_LLM: [
             ModelChoice("doubao-seed-evolving", "doubao-seed-evolving（旗舰）"),
             ModelChoice("doubao-seed-2-1-turbo", "doubao-seed-2-1-turbo（最快）"),
@@ -113,7 +121,11 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
             ModelChoice("doubao-seed-2-1-pro", "doubao-seed-2-1-pro（效果好）"),
             ModelChoice("doubao-seed-2-1-turbo", "doubao-seed-2-1-turbo（最快）"),
         ],
-        MODEL_TYPE_EMBEDDING: [],
+        MODEL_TYPE_EMBEDDING: [
+            # 模型本身支持文本 / 图片 / 视频向量化，但项目里只走文本向量链路
+            # （知识库只用文本向量）。默认 2048 档
+            ModelChoice("doubao-embedding-vision", "doubao-embedding-vision", 2048),
+        ],
     },
     "openai": {
         # 深度思考、视觉理解两类里都不再列 OpenAI，所以这两个键都不写。
@@ -197,12 +209,18 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
             ),
         ],
     },
-    # 10. 新增百度千帆。只声明了 MODEL_TYPE_LLM，所以只出现在深度思考那一类里
+    # 10. 新增百度千帆。声明了对话与向量两类。
+    # 注意：这家在文件前面**不能**再写一个 "baidu" 键——同一个字典里的重复键是
+    # 后者胜，写在前面那份会被这一份静默盖掉（踩过一次）。
     "baidu": {
         MODEL_TYPE_LLM: [
             ModelChoice("ernie-5.1", "ernie-5.1（效果最好）"),
             ModelChoice("ernie-5.0", "ernie-5.0"),
             ModelChoice("ernie-4.5-turbo", "ernie-4.5-turbo（快、便宜）"),
+        ],
+        # 千帆 v2 推理接口兼容 OpenAI 规范，向量端点复用 vlm_client 里的公共 base
+        MODEL_TYPE_EMBEDDING: [
+            ModelChoice("embedding-v1", "embedding-v1", 384),
         ],
     },
 }
@@ -261,13 +279,10 @@ LOCAL_EMBEDDING_MODELS = [
 LOCAL_API_BASE_PLACEHOLDER = "http://127.0.0.1:9997/v1"
 
 
-def _choice_payload(choice: ModelChoice, *, with_modality: bool = False) -> dict:
+def _choice_payload(choice: ModelChoice) -> dict:
     payload = {"value": choice.value, "label": choice.label}
     if choice.dimension:
         payload["dimension"] = choice.dimension
-    if with_modality:
-        # 只有向量模型分「文本 / 多模态」，另两类带上这个字段只会误导
-        payload["modality"] = choice.modality
     return payload
 
 
@@ -280,12 +295,33 @@ def _api_base_var_payload(var: ApiBaseVar) -> dict:
     }
 
 
+def dimension_for(
+    model_type: str, deploy_type: str, vendor: str, model_name: str
+) -> int:
+    """这个模型实际输出多少维：从目录里按「厂商 + 模型名」查。查不到返回 0。
+
+    维度是模型的物理属性，不是用户可填的配置项：同一个模型名换一家厂商还是那个
+    维度，让前端填只会有填错的机会（填错了要到建集合或索引时才炸，离出错的地方
+    隔着一整条链路）。所以登记模型时不收这个值，由服务端查出来写进记录；
+    目录里查不到（手填的模型名）时返回 0，调用方用 settings.EMBEDDING_DIM 兜底。
+    """
+    if model_type != MODEL_TYPE_EMBEDDING:
+        return 0
+    if deploy_type == DEPLOY_TYPE_LOCAL:
+        choices = LOCAL_EMBEDDING_MODELS
+    else:
+        choices = VENDOR_MODELS.get(vendor, {}).get(model_type, [])
+    for choice in choices:
+        if choice.value == model_name:
+            return choice.dimension
+    return 0
+
+
 def vendors_for(model_type: str) -> list[dict]:
     """列出某个用途下可选的云厂商，带接口地址与推荐模型。
 
     只列在 VENDOR_MODELS 里声明了这一类的厂商，键的含义见 VENDOR_MODELS 上方说明。
     """
-    with_modality = model_type == MODEL_TYPE_EMBEDDING
     result: list[dict] = []
     for key, vendor in vlm_client.VENDORS.items():
         per_type = VENDOR_MODELS.get(key, {})
@@ -303,9 +339,7 @@ def vendors_for(model_type: str) -> list[dict]:
                 "api_base": api_base,
                 # 地址里带占位符时，前端要为每一项给一个输入框，填完再拼成最终地址
                 "api_base_vars": [_api_base_var_payload(v) for v in api_base_vars],
-                "models": [
-                    _choice_payload(c, with_modality=with_modality) for c in choices
-                ],
+                "models": [_choice_payload(c) for c in choices],
                 "model_hint": VENDOR_MODEL_HINTS.get(key, ""),
             }
         )
@@ -319,15 +353,12 @@ def catalog() -> dict:
             {
                 "value": MODEL_TYPE_EMBEDDING,
                 "label": "向量模型",
-                # 不写成「把文本转成向量」：多模态向量模型也吃图片，
-                # 说窄了用户会以为图文检索得另配一套
-                "description": "把文本、图片、视频等内容转成向量",
+                "description": "把文本转成向量，供入库与检索使用",
                 # 只有向量模型允许本地部署
                 "allow_local": True,
                 "vendors": vendors_for(MODEL_TYPE_EMBEDDING),
                 "local_models": [
-                    _choice_payload(c, with_modality=True)
-                    for c in LOCAL_EMBEDDING_MODELS
+                    _choice_payload(c) for c in LOCAL_EMBEDDING_MODELS
                 ],
                 "local_api_base_placeholder": LOCAL_API_BASE_PLACEHOLDER,
             },

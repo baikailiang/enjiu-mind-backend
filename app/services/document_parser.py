@@ -42,6 +42,9 @@ from app.services.document_formats import (
     is_video,
 )
 from app.services.transcript import TranscriptSegment, VisualShot
+# 只为了 ParseResult 上的类型标注；模块本身很轻（问答对解析器反过来只在函数内部
+# 才 import 本模块，没有循环导入）
+from app.services.qa_document import QaPair
 
 warnings.filterwarnings("ignore", category=UserWarning, module="pydantic")
 
@@ -64,6 +67,9 @@ class ParseResult:
     models_used: list[dict[str, str]] = field(default_factory=list)
     # 配图的 OCR 与深度理解文字：{图片文件名: 追加进正文的引用块 Markdown}
     picture_texts: dict[str, str] = field(default_factory=dict)
+    # 问答对文档解析出的问答对（向导选了「问答对文档」才有）。
+    # 上层拿它做向量化：**一组问答一块**，见 `qa_document.chunk_pairs`
+    qa_pairs: list[QaPair] = field(default_factory=list)
 
 
 def _enabled_formats() -> list[InputFormat]:
@@ -227,10 +233,10 @@ def _picture_texts(image_paths: list[Path], config: dict) -> dict[str, str]:
     for image_path, text in picture_ocr.ocr_images(image_paths):
         add(image_path, "图中文字", text)
 
-    modes, vendor = picture_understanding.options_from_config(config)
+    modes, vendor, vlm_model = picture_understanding.options_from_config(config)
     if modes:
         outcome = picture_understanding.understand_pictures(
-            image_paths, modes=modes, vendor=vendor
+            image_paths, modes=modes, vendor=vendor, model=vlm_model
         )
         for item in outcome.items:
             add(item.image_path, item.label, item.text)
@@ -248,6 +254,7 @@ def _markdown_result(
     video_segments: Optional[list[TranscriptSegment]] = None,
     visual_shots: Optional[list[VisualShot]] = None,
     models_used: Optional[list[dict[str, str]]] = None,
+    qa_pairs: Optional[list[QaPair]] = None,
 ) -> ParseResult:
     """音视频分支的共用收尾：落盘 content.md 并装成 ParseResult。
 
@@ -263,6 +270,7 @@ def _markdown_result(
         video_segments=video_segments or [],
         visual_shots=visual_shots or [],
         models_used=models_used or [],
+        qa_pairs=qa_pairs or [],
     )
 
 
@@ -282,6 +290,26 @@ def parse_document(
     output_dir.mkdir(parents=True, exist_ok=True)
     if progress:
         progress("parsing", 10, "正在解析文件")
+
+    # 问答对文档：向导里明确选了「问答对文档」才走这条，跟扩展名无关——
+    # 同一份 .txt 当普通文档还是当问答对，取决于用户的意思，不能靠猜
+    from app.services import qa_document
+
+    if qa_document.options_from_config(config or {}):
+        if not qa_document.is_qa_document(source_path.name):
+            raise ValueError(
+                f"「问答对文档」支持 {qa_document.qa_extensions_hint()}，"
+                f"当前文件是 {source_path.suffix or '无扩展名'}"
+            )
+        pairs = qa_document.parse_qa_pairs(source_path)
+        if progress:
+            progress("parsing", 30, f"识别到 {len(pairs)} 组问答")
+        return _markdown_result(
+            output_dir,
+            qa_document.to_markdown(pairs, source_path.name),
+            [],
+            qa_pairs=pairs,
+        )
 
     # 纯文本 docling 不认（InputFormat 里没有 TXT），内容本身就是正文，直接落盘
     if is_plain_text(source_path.name):
@@ -332,11 +360,15 @@ def parse_document(
         spk_model = audio_transcriber.resolve_spk_model(asr_options.speaker_id)
         if spk_model:
             models_used.append({"purpose": "说话人识别", "model": spk_model})
-        if video_options.visual and vlm_client.is_configured(video_options.vlm_vendor):
+        if video_options.visual and vlm_client.is_configured(
+            video_options.vlm_vendor, model=video_options.vlm_model
+        ):
             models_used.append(
                 {
                     "purpose": "画面理解",
-                    "model": vlm_client.resolve_vendor(video_options.vlm_vendor).model,
+                    "model": vlm_client.resolve_vendor(
+                        video_options.vlm_vendor, model=video_options.vlm_model
+                    ).model,
                 }
             )
         return _markdown_result(
@@ -407,10 +439,13 @@ def parse_document(
 
     if image_paths and picture_ocr.is_enabled():
         models_used.append({"purpose": "图片文字识别", "model": "RapidOCR"})
-    modes, vendor = picture_understanding.options_from_config(config or {})
-    if modes and vlm_client.is_configured(vendor):
+    modes, vendor, vlm_model = picture_understanding.options_from_config(config or {})
+    if modes and vlm_client.is_configured(vendor, model=vlm_model):
         models_used.append(
-            {"purpose": "配图理解", "model": vlm_client.resolve_vendor(vendor).model}
+            {
+                "purpose": "配图理解",
+                "model": vlm_client.resolve_vendor(vendor, model=vlm_model).model,
+            }
         )
 
     return ParseResult(

@@ -51,7 +51,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseStats,
     KnowledgeBaseUpdate,
 )
-from app.services import document_formats, import_capabilities, import_task_service, knowledge_service, url_crawler
+from app.services import ai_model_service, document_formats, import_capabilities, import_task_service, knowledge_service, url_crawler
 from app.tasks.import_tasks import run_import_task, run_url_source
 
 log = logging.getLogger(__name__)
@@ -117,7 +117,13 @@ def create_knowledge_base(
     _: Annotated[User, Depends(get_current_active_user)],
 ) -> KnowledgeBase:
     _reject_duplicate_name(db, kb_in.name)
-    kb = knowledge_service.create(db, kb_in=kb_in)
+    try:
+        kb = knowledge_service.create(db, kb_in=kb_in)
+    except ai_model_service.ModelValidationError as exc:
+        # 向量模型必选、且必须是启用中的向量模型（见 _validate_embedding_model）
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
     # 刚创建，还没有任何文档
     return _to_schema(kb, 0)
 
@@ -218,7 +224,13 @@ def update_knowledge_base(
             detail="知识库不存在",
         )
     _reject_duplicate_name(db, kb_in.name, exclude_id=kb_id)
-    kb = knowledge_service.update(db, kb, kb_in)
+    try:
+        kb = knowledge_service.update(db, kb, kb_in)
+    except ai_model_service.ModelValidationError as exc:
+        # 换绑的向量模型必须是启用中的向量模型（见 _validate_embedding_model）
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id])
     return _to_schema(kb, doc_counts.get(kb.id, 0))
 

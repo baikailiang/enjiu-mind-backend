@@ -522,7 +522,7 @@ def process_task(task_id: str, *, worker_id: str) -> str:
                 db, task, stage=IMPORT_STAGE_PARSING, progress=10, message="正在解析文件"
             )
             # 本库实际使用的向量模型：知识库显式配置优先，其次模型中心的默认
-            # 文本向量模型，都没有时 embedding_config 为 None，走 settings 兜底
+            # 向量模型，都没有时 embedding_config 为 None，走 settings 兜底
             embedding_model = ai_model_service.resolve_kb_embedding_model(db, task.kb_id)
             embedding_config = (
                 embedding_client.config_from_model(embedding_model)
@@ -815,4 +815,6 @@ def _index_document(
         config=_parse_config(task),
         progress=_progress_callback(db, task),
         embedding_config=embedding_config,
+        # 问答对文档：一组问答一块，不走语义/定长切分（解析阶段已经放在 ParseResult 上）
+        qa_pairs=result.qa_pairs,
     )

@@ -6,8 +6,9 @@ GLM-4V、火山豆包 vision、OpenAI）接口都兼容 OpenAI 的 chat/completi
 消息格式——content 里混排 text 与 image_url，图片用 base64 的 data URL 传，
 所以这里只有一套请求逻辑，厂商之间的差异收敛成「地址 + 模型 + 密钥」三项配置。
 
-厂商与开关都由导入向导决定（前端「解析策略 -> 媒体处理 -> 画面理解 / 多模态厂商」），
-取法见 `resolve_vendor`。只在 worker 里被用到（经 `video_processor`）。
+厂商与开关都由导入向导决定（前端「解析策略 -> 视觉 / 媒体处理 -> 多模态厂商」），
+用哪家、以及该家下的哪一个模型都由向导选，取法见 `resolve_vendor`。
+只在 worker 里被用到（经 `video_processor`）。
 """
 import base64
 import logging
@@ -95,8 +96,29 @@ def normalize_vendor(value: object) -> str:
     return fallback if fallback in VENDORS else DEFAULT_VENDOR
 
 
-def resolve_vendor(vendor: object) -> VendorConfig:
-    """厂商标识 -> 完整配置。配置项按 VLM_<厂商>_ 前缀取，缺项留空由 is_ready 判定。"""
+# 向导传来的模型名长度上限。模型名是厂商侧的标识符，各家格式不一（有的是控制台里的
+# 推理接入点 ID），拿不到权威清单所以不校验合法性，只挡住明显异常的输入。
+MAX_MODEL_LEN = 200
+
+
+def normalize_model(value: object) -> str:
+    """把向导选的模型名归一化。
+
+    空值 / 非字符串一律回落成空串，含义是「用服务端为该厂商配置的模型」，
+    由 `resolve_vendor` 去取 VLM_<厂商>_MODEL——保持向导加模型选择之前的行为。
+    """
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:MAX_MODEL_LEN]
+
+
+def resolve_vendor(vendor: object, *, model: object = None) -> VendorConfig:
+    """厂商标识 -> 完整配置。配置项按 VLM_<厂商>_ 前缀取，缺项留空由 is_ready 判定。
+
+    model 是导入向导选中的模型名（advanced.vlmModel，见「解析策略 -> 视觉 -> 视觉模型」）：
+    给了就用它，没给才回落服务端为该厂商配置的那个。凭据始终来自服务端配置——
+    向导只决定用哪一个模型，不携带密钥，所以换个模型不需要在服务端改配置。
+    """
     key = normalize_vendor(vendor)
     meta = VENDORS[key]
     prefix = f"VLM_{key.upper()}_"
@@ -105,14 +127,30 @@ def resolve_vendor(vendor: object) -> VendorConfig:
         key=key,
         label=meta.label,
         api_base=api_base or meta.api_base,
-        model=str(getattr(settings, prefix + "MODEL", "") or "").strip(),
+        model=normalize_model(model)
+        or str(getattr(settings, prefix + "MODEL", "") or "").strip(),
         api_key=str(getattr(settings, prefix + "API_KEY", "") or "").strip(),
     )
 
 
-def is_configured(vendor: object) -> bool:
+def is_configured(vendor: object, *, model: object = None) -> bool:
     """这家厂商配齐了没有。没配齐时上层跳过画面理解，只做文案。"""
-    return resolve_vendor(vendor).is_ready
+    return resolve_vendor(vendor, model=model).is_ready
+
+
+def missing_settings(config: VendorConfig) -> list[str]:
+    """这家厂商还缺哪些服务端配置项，用于把「为什么跳过」写清楚。
+
+    向导能选模型但不带凭据，所以缺的可能是密钥、模型，或者两者都缺——写死成
+    「缺 API_KEY 与 MODEL」会在向导已经选了模型时骗人。
+    """
+    prefix = f"VLM_{config.key.upper()}_"
+    missing: list[str] = []
+    if not config.api_key:
+        missing.append(prefix + "API_KEY")
+    if not config.model:
+        missing.append(prefix + "MODEL")
+    return missing
 
 
 def _data_url(frame_path: Path) -> str:
@@ -191,8 +229,11 @@ def describe_frames(
     *,
     vendor: object = None,
     prompt: Optional[str] = None,
+    model: object = None,
 ) -> str:
     """把若干帧描述成一段中文文字。
+
+    model 是向导选的模型名，留空则用服务端为该厂商配置的那个。
 
     调的是公网接口，抖一下很常见，所以带几次重试（VLM_MAX_RETRIES）；
     重试用完仍失败就把异常抛给调用方，由它决定是跳过这个窗口还是让任务失败。
@@ -200,11 +241,11 @@ def describe_frames(
     if not frame_paths:
         raise RuntimeError("没有帧可以描述")
 
-    config = resolve_vendor(vendor)
+    config = resolve_vendor(vendor, model=model)
     if not config.is_ready:
         raise RuntimeError(
-            f"{config.label} 的画面理解没配齐："
-            f"请设置 VLM_{config.key.upper()}_API_KEY 与 VLM_{config.key.upper()}_MODEL"
+            f"{config.label} 的画面理解没配齐：请设置 "
+            + " 与 ".join(missing_settings(config))
         )
 
     payload = _build_payload(config, frame_paths, prompt or settings.VLM_PROMPT)

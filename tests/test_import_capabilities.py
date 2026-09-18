@@ -74,13 +74,13 @@ def test_split_config_rejects_unknown_modality():
 
 def test_validate_file_config_accepts_consumed_keys():
     config = {
-        "chunkStrategy": "qa",
-        "qaMode": "dialogue",
+        "chunkStrategy": "fixed",
         "timeInterval": 45,
         "overlapTime": 5,
         "advanced": {
             "imageParse": ["visual_semantic"],
             "vlmVendor": "qwen",
+            "vlmModel": "qwen3-vl-plus",
             "asrModel": "advanced",
             "speakerId": True,
             "videoMode": "deep",

@@ -18,10 +18,12 @@ from sqlalchemy.orm import Session
 
 from app.core.workflow_engine import (
     GraphEngine,
+    LangGraphEngine,
     WorkflowDSLError,
     WorkflowEvent,
     parse_graph,
 )
+from app.core.config import settings
 from app.core.workflow_engine.dsl import NODE_TYPES as NODE_TYPES_FOR_TEST
 from app.core.workflow_engine.errors import ClassifiedError
 from app.core.workflow_engine.executors import get_executor
@@ -273,7 +275,9 @@ async def start_run(
         inputs, len(graph.nodes), workflow_version_id,
     )
     handle = ActiveRun(run_id)
-    engine = GraphEngine(
+    # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退
+    engine_cls = LangGraphEngine if settings.WORKFLOW_ENGINE == "langgraph" else GraphEngine
+    engine = engine_cls(
         graph,
         inputs,
         run_id=str(run_id),

@@ -3,9 +3,9 @@ AI 模型登记表的 ORM 模型。
 
 这里登记的模型服务于整个平台，不只是知识库检索：
 
-- `embedding` 向量模型：把文本、图片等内容转成向量（入库与检索必须用同一个）。
-  既可以是本地部署的（Xinference / TEI / vLLM 之类，走 OpenAI 兼容接口），
-  也可以直接用云厂商的向量接口；多模态向量模型同样归在这一类。
+- `embedding` 向量模型：把文本转成向量（入库与检索必须用同一个）。既可以是
+  本地部署的（Xinference / TEI / vLLM 之类，走 OpenAI 兼容接口），也可以直接
+  用云厂商的向量接口。
 - `llm` 大语言模型：理解与生成文字——问答作答、摘要、信息抽取，只接云厂商。
 - `vlm` 视觉模型：看懂画面——视频抽帧、文档配图与图表理解，只接云厂商。
 
@@ -84,12 +84,6 @@ class AiModel(Base):
     )
     dimension: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True, comment="向量维度，仅向量模型有意义"
-    )
-    modality: Mapped[str] = mapped_column(
-        String(16),
-        nullable=False,
-        default="",
-        comment="向量模型吃什么内容：text/multimodal；另两类为空",
     )
     is_default: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, comment="是否为该用途下的默认模型"

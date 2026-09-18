@@ -63,6 +63,11 @@ class Settings(BaseSettings):
     # 是否允许访问私网地址；生产环境必须保持 False
     URL_ALLOW_PRIVATE_HOSTS: bool = False
 
+    # 工作流执行引擎：langgraph = LangGraph 调度器（默认）；native = 自研 asyncio DAG 调度器。
+    # 两者对外接口与事件流等价（见 tests/workflow/test_langgraph_engine.py 的 parity 测试），
+    # 该开关用于上线前灰度 / 回退。
+    WORKFLOW_ENGINE: str = "langgraph"
+
     REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379
     REDIS_DB: int = 0
@@ -171,8 +176,8 @@ class Settings(BaseSettings):
     VIDEO_INDEX_ENABLED: bool = True
 
     # 画面理解：深度模式（文案 + 画面）会把抽出的帧交给厂商的在线多模态模型
-    # 描述成文字，再按文本走 bge-m3。用哪家由向导传下来（advanced.vlmVendor），
-    # 下面这项只是向导没传时的默认值
+    # 描述成文字，再按文本走 bge-m3。用哪家、以及该家下的哪个模型都由向导传下来
+    # （advanced.vlmVendor / advanced.vlmModel），下面这两项只是向导没传时的默认值
     # 默认厂商：qwen / zhipu / doubao / openai
     VLM_VENDOR: str = "qwen"
     # 同一个时间窗口内的帧合成一次多图请求，一次最多带几帧。
@@ -220,8 +225,23 @@ class Settings(BaseSettings):
     DOCUMENT_CHUNK_MAX_CHARS: int = 512
     DOCUMENT_CHUNK_SEGMENT_LENGTH: int = 512
     DOCUMENT_CHUNK_OVERLAP_CHARS: int = 50
-    # 短于这个字数的块直接丢掉（页码、孤立符号之类），0 表示都留着
+    # 短于这个字数的块并进相邻块，而不是丢掉——短不等于噪声，按字数丢会连
+    # 「## 术语 / API：应用接口」这种短小节和文档结尾一起丢掉。只有「只剩标题、
+    # 没有正文」的块才真的丢（那是结构性判断，见 text_chunker）
+    # 0 表示不做这一步合并
     DOCUMENT_CHUNK_MIN_CHARS: int = 15
+
+    # 语义切分要不要用向量找语义边界（关掉 = 回到「按结构 + 目标字数打包」的老行为）。
+    # 开着的话每篇文档会多做一轮向量化：导入变慢；向量模型若来自第三方厂商，
+    # 这一轮同样按量计费。这是出问题时能一键切回去的开关，不需要发版
+    SEMANTIC_CHUNK_EMBEDDING: bool = True
+    # 语义边界的分析粒度：相邻段落攒够这个字数才算一个分析单元。
+    # 太小会让「如下表所示。」这类过渡句单独成单元——它与上下文天然低相似，
+    # 会被误判成语义落差而切出假边界
+    SEMANTIC_CHUNK_MIN_UNIT_CHARS: int = 30
+    # 语义切分允许的最小块长：切开后两侧都不短于此值。
+    # 没有这道闸门时，高灵敏度会把文档切成一堆百字碎片，检索反而更差
+    SEMANTIC_CHUNK_MIN_CHUNK_CHARS: int = 120
 
     # 文档配图的文字提取。docling 只在「整个文件就是一张图」时才 OCR，
     # 文档内部插的图（PDF 里嵌的图、Word/PPT 里贴的截图）里的字它不会放进正文，
@@ -241,9 +261,9 @@ class Settings(BaseSettings):
     PICTURE_OCR_MAX_IMAGES: int = 200
 
     # 配图深度理解：在 OCR 取字之外，再调多模态厂商 API 理解图片内容。
-    # 由导入向导勾选才做（解析策略 -> 视觉/OCR -> 配图深度理解，可多选）：
+    # 由导入向导开启才做（解析策略 -> 视觉 -> 启用深度识图，可多选方式）：
     # visual_semantic 描述图画了什么、chart_data 把图表还原成表格。
-    # 厂商与密钥复用上面的 VLM_* 配置（和视频画面理解同一套）
+    # 厂商、模型与密钥复用上面的 VLM_* 配置（和视频画面理解同一套）
     # 单篇文档最多调用多少次（张数 × 勾选的模式数），兜住 API 账单
     PICTURE_VLM_MAX_CALLS: int = 50
 

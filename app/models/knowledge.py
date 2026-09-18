@@ -26,7 +26,7 @@ class KnowledgeBase(Base):
     embedding_model_id: Mapped[Optional[int]] = mapped_column(
         Integer,
         nullable=True,
-        comment="本库使用的向量模型（ai_models.id）；空表示跟随模型中心的默认文本向量模型",
+        comment="本库使用的向量模型（ai_models.id）；空表示跟随模型中心的默认向量模型",
     )
     doc_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, comment="文档数量")
     is_deleted: Mapped[bool] = mapped_column(

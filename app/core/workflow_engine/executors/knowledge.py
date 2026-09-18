@@ -33,14 +33,33 @@ _DEFAULT_MAX_CHARS = 10000
 
 
 def _do_search(query: str, kb_id: int, top_k: int) -> list[dict[str, Any]]:
-    """实际检索（可注入替换以便测试）。haystack 未安装时抛出可分类错误。"""
+    """实际检索（可注入替换以便测试）。haystack 未安装时抛出可分类错误。
+
+    查询向量用该知识库实际使用的向量模型（显式配置优先，其次模型中心默认，
+    都没有时传 None 走 settings 环境配置）：查询向量和库里的向量必须同源，
+    知识库选了非默认维度的模型时，检索也随之路由到对应维度的集合。
+    """
     try:
         from app.haystack.pipelines import search as haystack_search
     except ImportError as exc:
         raise RuntimeError(
             "向量检索组件不可用（haystack/milvus 未安装或配置缺失），无法执行知识库检索"
         ) from exc
-    return haystack_search(query, top_k=top_k, kb_id=kb_id)
+    embedding_config = _resolve_kb_embedding_config(kb_id)
+    return haystack_search(
+        query, top_k=top_k, kb_id=kb_id, embedding_config=embedding_config
+    )
+
+
+def _resolve_kb_embedding_config(kb_id: int):
+    """解析知识库实际使用的向量模型配置；没配任何模型时返回 None（settings 兜底）。"""
+    from app.db.session import SessionLocal
+    from app.services import ai_model_service
+    from app.services.embedding_client import config_from_model
+
+    with SessionLocal() as db:  # type: ignore[call-arg]
+        record = ai_model_service.resolve_kb_embedding_model(db, kb_id)
+        return config_from_model(record) if record is not None else None
 
 
 def _check_kb(kb_id: int) -> None:

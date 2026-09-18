@@ -5,6 +5,13 @@ Milvus 对接：音视频与文档分块的向量、元数据落库与检索。
 向量检索。用官方 SDK pymilvus 的 MilvusClient，pymilvus 只在真正要访问库时才
 import，没装 / 没配的环境不会影响 worker 启动。
 
+集合按**向量维度**分开（见 `collection_name_for`）：每个知识库可以在模型中心
+各自选向量模型，维度不必都是 settings.EMBEDDING_DIM 那一档——同一个集合的
+schema 只能定一个维度，不同维度的向量写不进同一张表。与 EMBEDDING_DIM 相同
+的那一档沿用不带后缀的原集合名（存量数据不动），其余维度各自建
+`{原名}_{维度}`。检索按查询向量的长度路由到对应集合；写入按 rows 里向量的
+实际长度选集合（调用方不用关心）。
+
 集合字段里 start_ms / end_ms 是这套方案的关键：检索命中一条记录后，
 前端拿 start_ms 就能直接把播放器 seek 到对应时间点。
 检索由 Haystack 的检索组件调用（见 `app/haystack`），本模块只提供最薄的一层。
@@ -144,16 +151,35 @@ def _get_client() -> Any:
     return _client
 
 
-def _build_schema(client: Any) -> Any:
+def collection_name_for(dim: Optional[int] = None) -> str:
+    """这个维度的向量该进哪个集合。
+
+    与 settings.EMBEDDING_DIM 相同的维度沿用不带后缀的原集合名——存量数据
+    都在那个集合里，改名等于把线上的数据丢了；其余维度各自建 `{原名}_{维度}`。
+    dim 为 None 表示「按服务端默认那一档」，同样回落原名（EMBEDDING_DIM）。
+    """
+    base = settings.MILVUS_COLLECTION.strip()
+    if dim is None or int(dim) == settings.EMBEDDING_DIM:
+        return base
+    return f"{base}_{int(dim)}"
+
+
+def _candidate_collection_re() -> "re.Pattern[str]":
+    """匹配「原集合名 或 原集合名_维度」的正则，用于枚举本项目的所有集合。"""
+    return re.compile(rf"^{re.escape(settings.MILVUS_COLLECTION.strip())}(_\d+)?$")
+
+
+def _build_schema(client: Any, dim: Optional[int] = None) -> Any:
     """建表用的 schema。
 
     id 交给 Milvus 自增；kb_id / task_id / media_type / content_kind 是检索时的
     过滤维度；start_ms / end_ms 是音视频播放定位用的时间点（文档为 0）；
     section 是文档命中时用来显示「在哪一节」的标题路径（音视频为空）；
-    vector 的维度必须与 bge-m3 对齐（EMBEDDING_DIM，bge-m3 是 1024）。
+    vector 的维度按 dim 建（None 用 EMBEDDING_DIM），须与写入的向量一致。
 
-    音频、视频、文档、图片共用这一个集合：正文都已经是文本、向量都出自同一个
-    bge-m3，放一起才能一次检索同时命中各种资料，要只搜某一种时按 media_type 过滤即可。
+    音频、视频、文档、图片共用集合：正文都已经是文本、同一知识库的向量都
+    出自它选定的同一个模型（同一维度），放一起才能一次检索同时命中各种资料，
+    要只搜某一种时按 media_type 过滤即可。
     """
     from pymilvus import DataType
 
@@ -172,18 +198,21 @@ def _build_schema(client: Any) -> Any:
     schema.add_field("speakers", DataType.VARCHAR, max_length=SPEAKERS_MAX_LENGTH)
     schema.add_field("section", DataType.VARCHAR, max_length=SECTION_MAX_LENGTH)
     schema.add_field("text", DataType.VARCHAR, max_length=TEXT_MAX_LENGTH)
-    schema.add_field("vector", DataType.FLOAT_VECTOR, dim=settings.EMBEDDING_DIM)
+    schema.add_field(
+        "vector", DataType.FLOAT_VECTOR, dim=dim or settings.EMBEDDING_DIM
+    )
     return schema
 
 
-def ensure_collection() -> str:
+def ensure_collection(dim: Optional[int] = None) -> str:
     """集合不存在就按 schema 建出来（带向量索引），返回集合名。
 
-    AUTOINDEX 让 Milvus 自己挑索引类型，standalone 与 Zilliz Cloud 都认；
-    COSINE 与 bge-m3 的归一化向量匹配。已存在则不动，避免覆盖线上数据。
+    dim 是这个集合要装的向量维度（None 用 EMBEDDING_DIM）。AUTOINDEX 让
+    Milvus 自己挑索引类型，standalone 与 Zilliz Cloud 都认；COSINE 与
+    归一化向量匹配。已存在则不动，避免覆盖线上数据。
     """
     client = _get_client()
-    name = settings.MILVUS_COLLECTION.strip()
+    name = collection_name_for(dim)
     if client.has_collection(name):
         return name
 
@@ -195,33 +224,52 @@ def ensure_collection() -> str:
     )
     client.create_collection(
         collection_name=name,
-        schema=_build_schema(client),
+        schema=_build_schema(client, dim),
         index_params=index_params,
     )
-    log.info("已创建 Milvus 集合：%s（维度 %d）", name, settings.EMBEDDING_DIM)
+    log.info(
+        "已创建 Milvus 集合：%s（维度 %d）", name, dim or settings.EMBEDDING_DIM
+    )
     return name
 
 
-def delete_by_task(task_id: str) -> None:
+def delete_by_task(task_id: str, dim: Optional[int] = None) -> None:
     """删掉某个导入任务已写入的记录。
 
     任务失败重投会重跑解析，不先清一遍就会在库里留下两份同样的分块。
+
+    dim 给了就只清那个维度的集合（导入路径知道自己刚写的是哪一档）；不给则
+    把本项目名下所有候选集合（原名 + 各维度后缀）都清一遍——删除任务的地方
+    （import_task_service）只知道 task_id，不知道当初写进了哪一档，按 task_id
+    过滤删不到就是 0 条，无害。
     """
     if not _SAFE_ID_RE.match(task_id or ""):
         raise RuntimeError(f"task_id 不是合法标识，拒绝拼过滤表达式：{task_id!r}")
     client = _get_client()
-    client.delete(
-        collection_name=settings.MILVUS_COLLECTION.strip(),
-        filter=f'task_id == "{task_id}"',
-    )
+    if dim is not None:
+        names = [collection_name_for(dim)]
+    else:
+        pattern = _candidate_collection_re()
+        names = [c for c in client.list_collections() if pattern.match(c)]
+    for name in names:
+        client.delete(
+            collection_name=name,
+            filter=f'task_id == "{task_id}"',
+        )
 
 
 def insert_rows(rows: list[dict]) -> int:
-    """批量写入，返回写入条数。"""
+    """批量写入，返回写入条数。
+
+    集合按 rows 里向量的实际维度选（见 collection_name_for）：维度已经在
+    向量化那一步按登记值校验过，写入侧以向量长度为准，调用方不用传维度。
+    """
     if not rows:
         return 0
+    first_vector = rows[0].get("vector")
+    dim = len(first_vector) if isinstance(first_vector, (list, tuple)) and first_vector else None
     client = _get_client()
-    name = settings.MILVUS_COLLECTION.strip()
+    name = collection_name_for(dim)
     batch_size = max(1, settings.MILVUS_INSERT_BATCH_SIZE)
     inserted = 0
     for start in range(0, len(rows), batch_size):
@@ -313,11 +361,15 @@ def search(
 
     只读，不动集合。命中项里的 start_ms 就是音视频的播放定位点，
     前端拿它把播放器 seek 过去；文档命中时该字段为 0，用 section 定位。
+
+    集合按查询向量的长度路由（见 collection_name_for）：查询向量来自哪个
+    模型（几维），就去装那个维度向量的集合里搜——不同维度的向量本来也
+    没法比相似度。
     """
     if not vector:
         return []
     client = _get_client()
-    name = settings.MILVUS_COLLECTION.strip()
+    name = collection_name_for(len(vector))
     expression = build_filter(
         kb_id=kb_id,
         media_types=media_types,
