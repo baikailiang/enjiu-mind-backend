@@ -41,3 +41,9 @@ Thumbs.db
 
 # 上传文件
 uploads/
+
+# 知识图谱 Mock 存储的 SQLite 数据文件（GRAPH_MOCK_DB_PATH 的默认落点）
+graph_store/*.db
+graph_store/*.db-wal
+graph_store/*.db-shm
+global_workspace/

@@ -16,9 +16,11 @@ import logging
 import re
 import shutil
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import func, select, update
@@ -26,14 +28,17 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import SessionLocal
+from app.models.ai_model import MODEL_TYPE_VLM
 from app.models.import_task import (
     IMPORT_STAGE_CHUNKING,
     IMPORT_STAGE_EMBEDDING,
     IMPORT_STAGE_FAILED,
+    IMPORT_STAGE_GRAPH_BUILDING,
     IMPORT_STAGE_INDEXING,
     IMPORT_STAGE_OCR,
     IMPORT_STAGE_PARSING,
     IMPORT_STAGE_SUCCESS,
+    IMPORT_STAGE_SUMMARIZING,
     IMPORT_STAGE_TRANSCRIBING,
     IMPORT_STAGE_UNDERSTANDING_IMAGES,
     IMPORT_STATUS_FAILED,
@@ -103,8 +108,19 @@ def create_task(
     canonical_url: Optional[str] = None,
     parent_task_id: Optional[str] = None,
     task_type: str = "document",
+    tenant_id: Optional[int] = None,
+    owner_id: Optional[int] = None,
+    scope_type: Optional[str] = None,
+    scope_id: Optional[int] = None,
+    visibility: Optional[str] = None,
+    storage_key: Optional[str] = None,
+    storage_driver: Optional[str] = None,
 ) -> KnowledgeImportTask:
-    """登记一条待处理的导入任务（不提交事务，由调用方统一 commit）。"""
+    """登记一条待处理的导入任务（不提交事务，由调用方统一 commit）。
+
+    权限标签（tenant/owner/scope/visibility）与存储标签（storage_key/driver）
+    均可选：不传时按旧行为落 NULL，由读取侧兜底。
+    """
     task = KnowledgeImportTask(
         task_id=task_id,
         batch_id=batch_id,
@@ -122,6 +138,13 @@ def create_task(
         status=IMPORT_STATUS_PENDING,
         image_paths_json="[]",
         attempt_count=0,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        scope_type=scope_type,
+        scope_id=scope_id,
+        visibility=visibility,
+        storage_key=storage_key,
+        storage_driver=storage_driver,
     )
     db.add(task)
     return task
@@ -160,6 +183,11 @@ def create_url_parent_task(
     parent_dir = (
         Path(settings.PARSED_DIR) / f"url_{source.id}" / f"parent_{parent_task_id}"
     )
+    # 权限标签跟随知识库（URL 来源自身没有范围概念）；owner 不标，
+    # 读取侧按「跟随库可见性」处理
+    from app.models.knowledge import KnowledgeBase as _KB
+
+    kb_row = db.get(_KB, source.kb_id)
     parent = create_task(
         db,
         kb_id=source.kb_id,
@@ -174,6 +202,10 @@ def create_url_parent_task(
         source_url=source.root_url,
         canonical_url=source.root_url,
         task_type="url_source",
+        tenant_id=getattr(kb_row, "tenant_id", None) if kb_row is not None else None,
+        scope_type=getattr(kb_row, "scope_type", None) if kb_row is not None else None,
+        scope_id=getattr(kb_row, "scope_id", None) if kb_row is not None else None,
+        visibility=getattr(kb_row, "visibility", None) if kb_row is not None else None,
     )
     source.batch_id = batch_id
     source.active_batch_id = batch_id
@@ -224,9 +256,12 @@ def list_by_kb(
     url_source_id: Optional[int] = None,
     status: Optional[str] = None,
     include_parent: bool = True,
+    extra_conditions: Optional[list] = None,
 ) -> tuple[list[KnowledgeImportTask], int]:
     """按知识库分页查询任务，并支持批次/来源/状态过滤。"""
     filters = [KnowledgeImportTask.kb_id == kb_id]
+    for condition in extra_conditions or []:
+        filters.append(condition)
     if batch_id:
         filters.append(KnowledgeImportTask.batch_id == batch_id)
     if url_source_id is not None:
@@ -298,6 +333,45 @@ def get_by_task_id(db: Session, task_id: str) -> Optional[KnowledgeImportTask]:
     )
 
 
+def resolve_source_path(task: KnowledgeImportTask) -> Optional[Path]:
+    """任务原文档的**本地可读**路径——解析管线 / 原文件下载 / 媒体播放共用。
+
+    三态兼容（零破坏）：
+    1. storage_driver=minio：从对象存储下载到本地缓存（存在即复用）；
+    2. storage_driver=local：按 storage_key 在本地存储根下取路径；
+    3. 无存储标签（存量旧数据）：直接用 source_path 记录的绝对路径。
+    任何一步失败返回 None，调用方按「文件不存在」处理，不抛异常。
+    """
+    from app.services.storage import get_storage
+    from app.services.storage.base import StorageError
+
+    try:
+        key = getattr(task, "storage_key", None)
+        driver = getattr(task, "storage_driver", None)
+        if key and driver == "minio":
+            store = get_storage()
+            from app.services.storage.minio_s3 import MinioStorage
+
+            if isinstance(store, MinioStorage):
+                return store.download_to(key, store._cache_path(key))
+            return None
+        if key and driver == "local":
+            store = get_storage()
+            from app.services.storage.local import LocalStorage
+
+            if isinstance(store, LocalStorage):
+                path = store.local_path(key)
+                return path if path.is_file() else None
+            return None
+    except StorageError:
+        log.warning("存储读取失败：task_id=%s key=%s", task.task_id, key, exc_info=True)
+        return None
+    # 存量数据 / URL 抓取产物：source_path 即本地（受控目录校验防越界）
+    return _resolve_within(task.source_path or "", Path(settings.UPLOAD_DIR)) or _resolve_within(
+        task.source_path or "", Path(settings.PARSED_DIR)
+    )
+
+
 def _resolve_within(path_str: str, root: Path) -> Optional[Path]:
     """把 path_str 解析成绝对路径，并确认它真的落在 root 之内。
 
@@ -319,7 +393,17 @@ def _resolve_within(path_str: str, root: Path) -> Optional[Path]:
 
 
 def _remove_task_files(task: KnowledgeImportTask) -> None:
-    """尽力清掉任务落盘的上传文件与解析产物；删不掉只记日志，不阻塞删除记录。"""
+    """尽力清掉任务的上传原件（存储对象或本地文件）与解析产物；
+    删不掉只记日志，不阻塞删除记录。"""
+    key = getattr(task, "storage_key", None)
+    if key:
+        try:
+            from app.services.storage import get_storage
+
+            get_storage().delete(key)
+        except Exception:  # noqa: BLE001 - 清理失败不阻塞
+            log.warning("存储对象删除失败：key=%s", key, exc_info=True)
+    # 存量数据 / local 双保险：绝对路径仍可能存在（老数据没有 storage_key）
     source = _resolve_within(task.source_path, Path(settings.UPLOAD_DIR))
     if source and source.is_file():
         try:
@@ -332,21 +416,93 @@ def _remove_task_files(task: KnowledgeImportTask) -> None:
         shutil.rmtree(output, ignore_errors=True)
 
 
-def delete_task(db: Session, task: KnowledgeImportTask) -> None:
-    """删除一条导入任务：先清文件，再删记录。
+@dataclass
+class TaskCleanupPayload:
+    """一条已删除任务在后台要清理的东西。
+
+    删记录是同步的（列表要立刻少一条），清理文件 / 向量 / 图谱是异步的——
+    Milvus、Neo4j、对象存储都是网络调用，同步做会让删除接口卡好几秒。
+    但记录一删任务行就没了，所以必须在删之前把这些信息抓下来。
+    """
+
+    task_id: str
+    storage_key: Optional[str] = None
+    source_path: Optional[str] = None
+    output_dir: Optional[str] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "storage_key": self.storage_key,
+            "source_path": self.source_path,
+            "output_dir": self.output_dir,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TaskCleanupPayload":
+        return cls(
+            task_id=str(data.get("task_id") or ""),
+            storage_key=data.get("storage_key"),
+            source_path=data.get("source_path"),
+            output_dir=data.get("output_dir"),
+        )
+
+
+def collect_cleanup_payload(task: KnowledgeImportTask) -> TaskCleanupPayload:
+    """把后台清理需要的信息从任务行上摘下来（必须在删行之前调用）。"""
+    return TaskCleanupPayload(
+        task_id=task.task_id,
+        storage_key=getattr(task, "storage_key", None),
+        source_path=getattr(task, "source_path", None),
+        output_dir=getattr(task, "output_dir", None),
+    )
+
+
+def cleanup_task_artifacts(payload: TaskCleanupPayload) -> None:
+    """清掉一条已删除任务的落盘文件、Milvus 向量与图谱数据。
+
+    幂等：东西已经不在时不会报错。失败只记日志 —— 它跑在后台，
+    请求那边早就返回了，没有任何人能在这里看到异常。
+    """
+    # 复用既有的文件清理逻辑：它只用到三个属性，喂一个轻量对象即可，
+    # 不必为一个 dataclass 再抄一份删除代码
+    shim = SimpleNamespace(
+        storage_key=payload.storage_key,
+        source_path=payload.source_path or "",
+        output_dir=payload.output_dir or "",
+    )
+    _remove_task_files(shim)  # type: ignore[arg-type]
+
+    if settings.MILVUS_URI.strip():
+        try:
+            milvus_client.delete_by_task(payload.task_id)
+        except Exception:  # noqa: BLE001 - 清理失败不能反过来影响别的清理
+            log.warning("删除任务向量失败：task_id=%s", payload.task_id, exc_info=True)
+    # 知识图谱数据同样跟随任务删除；删不掉只记日志
+    try:
+        from app.services.knowledge_graph.ingestion import cleanup_task
+
+        cleanup_task(payload.task_id)
+    except Exception:  # noqa: BLE001 - 图谱清理失败不影响其余
+        log.warning("删除任务图谱数据失败：task_id=%s", payload.task_id, exc_info=True)
+
+
+def delete_task_record(
+    db: Session, task: KnowledgeImportTask
+) -> TaskCleanupPayload:
+    """只删任务行（同步、快），返回后台清理所需的信息。
+
+    调用方拿到 payload 后应当投递给 `import_tasks.cleanup_deleted_task`。
+    这样用户点删除后列表立刻少一条，Milvus / 图谱 / 文件的清理在后台慢慢做。
 
     `pending` 的任务队列里可能还有消息，worker 领取时查不到任务行会走
     CLAIM_NOT_FOUND 丢弃，不会出错；`processing` 的任务由调用方拦住，
     因为那时 worker 正在读这些文件。
     """
-    _remove_task_files(task)
-    if settings.MILVUS_URI.strip():
-        try:
-            milvus_client.delete_by_task(task.task_id)
-        except Exception:  # noqa: BLE001 - database row deletion must still complete
-            log.warning("删除任务向量失败：task_id=%s", task.task_id, exc_info=True)
+    payload = collect_cleanup_payload(task)
     db.delete(task)
     db.commit()
+    return payload
 
 
 def mark_failed(db: Session, task: KnowledgeImportTask, message: str) -> None:
@@ -524,15 +680,44 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             # 本库实际使用的向量模型：知识库显式配置优先，其次模型中心的默认
             # 向量模型，都没有时 embedding_config 为 None，走 settings 兜底
             embedding_model = ai_model_service.resolve_kb_embedding_model(db, task.kb_id)
+            # 本任务的权限标签：任务行的租户/上传人 + 所属知识库的范围与可见性。
+            # kb 已删或字段为空时由 chunk_permission_from 兜底为默认租户 + 公开
+            chunk_permission = _task_chunk_permission(db, task)
             embedding_config = (
                 embedding_client.config_from_model(embedding_model)
                 if embedding_model is not None
                 else None
             )
-            result = _parse_document(task, progress=_progress_callback(db, task))
-            audio_outcome = _index_audio_segments(db, task, result, embedding_config)
-            video_outcome = _index_video_segments(db, task, result, embedding_config)
-            doc_outcome = _index_document(db, task, result, embedding_config)
+            # 向量化链路就绪了没有：解析成功但没就绪时，任务虽然算成功，也要在结果与
+            # 状态里写明「未向量化」，不能让前端显示成完全成功（见 _vectorization_ready）
+            indexed_any = False
+            vectorization_ready = _vectorization_ready(task, embedding_config)
+            # 画面理解用的视觉模型：向导选的模型（advanced.vlmVendor/vlmModel）在
+            # 模型中心登记的那条记录 —— 接口地址与密钥都用记录里用户填的值，
+            # 不再要求用户去配 VLM_<厂商>_* 环境变量（解析链路见 document_parser）
+            vlm_model = _resolve_import_vlm_model(db, task)
+            result = _parse_document(
+                task,
+                progress=_progress_callback(db, task),
+                vlm_record=vlm_model,
+            )
+            audio_outcome = _index_audio_segments(
+                db, task, result, embedding_config, chunk_permission
+            )
+            video_outcome = _index_video_segments(
+                db, task, result, embedding_config, chunk_permission
+            )
+            doc_outcome = _index_document(
+                db, task, result, embedding_config, chunk_permission
+            )
+            indexed_any = any(
+                outcome is not None
+                for outcome in (doc_outcome, audio_outcome, video_outcome)
+            )
+            # 内容总结与知识图谱都是向量化之后的可选后置任务：内部全兜底，
+            # 任何失败只进结果不进异常，绝不影响上面的解析与向量化结果
+            summary_payload = _summarize_document(db, task, result)
+            kg_payload = _build_knowledge_graph(db, task, result, chunk_permission)
             # 结果详情（分块/向量数量、使用的模型）只在成功路径落库；失败任务
             # 的详情就是失败原因本身，由 error_message 承担
             task.result_json = _build_result_json(
@@ -545,6 +730,9 @@ def process_task(task_id: str, *, worker_id: str) -> str:
                     if embedding_model is not None
                     else settings.EMBEDDING_MODEL
                 ),
+                vectorization_ready=vectorization_ready,
+                kg=kg_payload,
+                summary=summary_payload,
             )
         except SoftTimeLimitExceeded:
             log.error("导入任务解析超时：task_id=%s", task_id)
@@ -562,7 +750,14 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         task.status = IMPORT_STATUS_SUCCESS
         task.current_stage = IMPORT_STAGE_SUCCESS
         task.progress = 100
-        task.stage_message = "导入完成"
+        # 解析成功但没进向量库时，别在状态里只写「导入完成」：任务行与进度条上
+        # 都要能看出「解析好了，但检索不到」
+        if indexed_any:
+            task.stage_message = "导入完成"
+        elif not vectorization_ready:
+            task.stage_message = "导入完成（未向量化：向量化服务未配置）"
+        else:
+            task.stage_message = "导入完成（无内容可向量化）"
         task.error_message = None
         task.markdown_path = str(result.markdown_path)
         task.image_paths_json = json.dumps(
@@ -575,6 +770,26 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         return RESULT_SUCCESS
     finally:
         db.close()
+
+
+def _resolve_import_vlm_model(
+    db: Session, task: KnowledgeImportTask
+) -> Optional[object]:
+    """向导选的视觉模型 → 模型中心里对应的那条登记记录。
+
+    向导选完视觉模型后会把记录的 `vendor` 与 `model_name` 一起带下来
+    （advanced.vlmVendor / advanced.vlmModel），这里按这两项把记录找回来，
+    让画面理解用记录里的接口地址与密钥——用户是在模型中心填的这些值，
+    不该要求用户去改 .env。找不到返回 None，由解析链路回落环境变量。
+    """
+    from app.services import picture_understanding
+
+    _, vendor, model_name = picture_understanding.options_from_config(_parse_config(task))
+    if not model_name:
+        return None
+    return ai_model_service.resolve_registered_model(
+        db, MODEL_TYPE_VLM, vendor=vendor, model_name=model_name
+    )
 
 
 def _parse_config(task: KnowledgeImportTask) -> dict:
@@ -591,6 +806,33 @@ def _parse_config(task: KnowledgeImportTask) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def _vectorization_ready(
+    task: KnowledgeImportTask, embedding_config: Optional[EmbeddingConfig]
+) -> bool:
+    """这份文件对应的向量化链路准备好了没有（总开关 + 向量化服务 + 向量库）。
+
+    三类文件各有一套总开关（DOCUMENT_/AUDIO_/VIDEO_INDEX_ENABLED），其余条件一样，
+    按文件类型挑对应那套判定。解析成功但这里为 False 时，任务虽然算成功，内容却
+    没进向量库——必须在结果与状态里写明，不能让前端显示成「完全成功」。
+    """
+    from app.services import audio_indexer, document_indexer, video_indexer
+    from app.services.document_formats import is_audio, is_video
+
+    if is_audio(task.filename):
+        return audio_indexer.is_configured(embedding_config)
+    if is_video(task.filename):
+        return video_indexer.is_configured(embedding_config)
+    return document_indexer.is_configured(embedding_config)
+
+
+# 解析成功、也拿到了正文，但没能写进向量库时给前端看的那句话（这样检索不到）
+_NOT_INDEXED_WARNING = (
+    "未向量化：向量化服务尚未配置或未启用，这份资料的正文没有写进向量库，"
+    "检索时不会命中。请在「模型中心 → 向量模型」登记一个模型并设为默认，"
+    "或配置 EMBEDDING_API_KEY 与向量库地址后重新导入。"
+)
+
+
 def _build_result_json(
     parse_result,
     *,
@@ -598,11 +840,15 @@ def _build_result_json(
     audio_outcome: Optional[object],
     video_outcome: Optional[object],
     embedding_model_name: str,
+    vectorization_ready: bool = True,
+    kg: Optional[dict] = None,
+    summary: Optional[dict] = None,
 ) -> str:
     """汇总任务结果详情：分块/向量数量与各阶段使用的模型，成功后落库供结果详情展示。
 
     三条索引链路（文档/音频/视频）对单个任务互斥，谁返回了 outcome 就用谁的计数；
     都为 None 说明未启用向量化，数量留空而不是凑一个 0。
+    kg / summary 是两个后置任务的摘要（未执行时为 None 不写键，与旧数据一致）。
     """
     models: list[dict[str, str]] = list(parse_result.models_used)
     chunk_count: Optional[int] = None
@@ -622,10 +868,26 @@ def _build_result_json(
         indexed = True
     if indexed:
         models.append({"purpose": "文本向量化", "model": embedding_model_name})
-    return json.dumps(
-        {"chunk_count": chunk_count, "vector_count": vector_count, "models": models},
-        ensure_ascii=False,
-    )
+    # kg / summary 模型也进清单：内容是哪个模型生成的，结果详情里要说得清
+    if isinstance(summary, dict) and summary.get("status") == "built" and summary.get("model"):
+        models.append({"purpose": "内容总结", "model": str(summary["model"])})
+    if isinstance(kg, dict) and kg.get("status") == "built" and kg.get("model"):
+        models.append({"purpose": "知识图谱抽取", "model": str(kg["model"])})
+    # indexed=False 有两种可能：这份资料本来就没有可向量化的正文（正常），或者
+    # 向量化服务/向量库没配好（要提示用户）。后者给一句人话，前端据此展示
+    warning = None if indexed or vectorization_ready else _NOT_INDEXED_WARNING
+    payload: dict = {
+        "chunk_count": chunk_count,
+        "vector_count": vector_count,
+        "models": models,
+        "indexed": indexed,
+        "warning": warning,
+    }
+    if summary is not None:
+        payload["summary"] = summary
+    if kg is not None:
+        payload["kg"] = kg
+    return json.dumps(payload, ensure_ascii=False)
 
 
 # document_parser 把配图文字写成「> **标签**：内容」引用块，紧跟在图片链接后面。
@@ -659,10 +921,38 @@ def extract_picture_texts(markdown: str) -> list[dict[str, Optional[str]]]:
     return items
 
 
+def _conventional_markdown_paths(task: KnowledgeImportTask) -> list[str]:
+    """按约定推出的 Markdown 位置，用于 markdown_path 缺失的存量任务。
+
+    早期导入的任务没有写 markdown_path 这一列，但产物确实按当时的约定落盘了。
+    新布局是 parsed/kb_<kb_id>/<task_id>/content.md，更早还有扁平的
+    parsed/<task_id>/content.md，两个都试一遍。
+    """
+    base = Path(settings.PARSED_DIR)
+    candidates: list[str] = []
+    kb_id = getattr(task, "kb_id", None)
+    if kb_id is not None:
+        candidates.append(str(base / f"kb_{kb_id}" / task.task_id / "content.md"))
+    candidates.append(str(base / task.task_id / "content.md"))
+    return candidates
+
+
 def task_markdown_file(task: KnowledgeImportTask) -> Optional[Path]:
-    """把任务记录的 Markdown 路径解析成受控目录内真实存在的文件，防越界读取。"""
+    """把任务记录的 Markdown 路径解析成受控目录内真实存在的文件，防越界读取。
+
+    markdown_path 可能是空的（早期导入的任务没写这一列），也可能指向已经不在的
+    位置。这两种情况都不该直接判定为「没有正文」——先按约定路径兜底找一遍，
+    找不到才返回 None。
+    """
     path = _resolve_within(task.markdown_path, Path(settings.PARSED_DIR))
-    return path if path and path.is_file() else None
+    if path and path.is_file():
+        return path
+    for candidate in _conventional_markdown_paths(task):
+        resolved = _resolve_within(candidate, Path(settings.PARSED_DIR))
+        if resolved and resolved.is_file():
+            log.info("markdown_path 缺失或失效，按约定路径兜底命中：%s", resolved)
+            return resolved
+    return None
 
 
 def task_image_file(task: KnowledgeImportTask, index: int) -> Optional[Path]:
@@ -675,10 +965,14 @@ def task_image_file(task: KnowledgeImportTask, index: int) -> Optional[Path]:
 
 
 def task_source_file(task: KnowledgeImportTask) -> Optional[Path]:
-    """任务的原始文件：上传件在 UPLOAD_DIR，URL 页面/附件落盘在 PARSED_DIR。
+    """任务的原始文件（本地路径）：优先走存储适配器，存量回落受控目录校验。
 
-    两处都按受控目录校验，越界路径一律不返回。
+    音视频媒体端点、原文件下载都从这里取；minio 任务会触发缓存下载。
     """
+    resolved = resolve_source_path(task)
+    if resolved and resolved.is_file():
+        return resolved
+    # 兜底：存量绝对路径（resolve_source_path 已含受控校验，这里再查一次盘）
     for root in (Path(settings.UPLOAD_DIR), Path(settings.PARSED_DIR)):
         path = _resolve_within(task.source_path, root)
         if path and path.is_file():
@@ -686,22 +980,156 @@ def task_source_file(task: KnowledgeImportTask) -> Optional[Path]:
     return None
 
 
+def _build_knowledge_graph(
+    db: Session,
+    task: KnowledgeImportTask,
+    result: "ParseResult",
+    chunk_permission: Optional[dict] = None,
+) -> Optional[dict]:
+    """向量化成功后的知识图谱后置任务（enable_kg 触发，可选分支）。
+
+    新架构（app/services/knowledge_graph）：LLM 抽取课程结构 -> 向量对齐
+    桥梁 -> ETL 写图库。内部全兜底（失败转 failed 结果），这里再套一层
+    try/except 保险——任何异常都不允许传导到导入主流程。
+    """
+    if not _kg_requested(task):
+        return None
+    if not settings.KG_BUILD_ENABLED:
+        log.info("知识图谱构建已被服务端关闭（KG_BUILD_ENABLED=false），跳过：task_id=%s",
+                 task.task_id)
+        return {"status": "disabled",
+                "warning": "服务端未开启知识图谱构建（KG_BUILD_ENABLED=false）"}
+
+    # 音视频不再排除：其 ParseResult.markdown 就是 ASR 转写文本（深度模式
+    # 还含画面描述），与文档正文 / 图片 OCR 同一入口参与图谱抽取；
+    # 图片的 markdown 即 OCR 文本，原本就走这里
+    if not result.markdown or not result.markdown.strip():
+        return None
+
+    from app.services.knowledge_graph.ingestion import build_for_task
+
+    try:
+        update_progress(
+            db, task, stage=IMPORT_STAGE_GRAPH_BUILDING, progress=92,
+            message="正在构建课程知识图谱",
+        )
+        return build_for_task(
+            db, task=task, markdown=result.markdown,
+            config=_parse_config(task),
+            tenant_id=int(getattr(task, "tenant_id", None) or 1),
+            progress=_progress_callback(db, task),
+        )
+    except Exception as exc:  # noqa: BLE001 - KG 绝不拖垮主流程，这是最后保险
+        log.exception("知识图谱后置任务异常：task_id=%s", task.task_id)
+        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _summarize_document(
+    db: Session, task: KnowledgeImportTask, result: "ParseResult"
+) -> Optional[dict]:
+    """向量化成功后的知识概览后置任务（文档 / 音视频 / 图片 OCR 通吃）。
+
+    正文统一取解析出的 Markdown（音视频即转写文稿）。生成结果写进任务行的
+    summary 可空列，状态写进 result_json。summary_service 对「环境未就绪」
+    返回 skipped、对失败返回 failed，都不抛异常；这里再套一层 try/except 做
+    最后保险——本函数的任何异常都不允许传导到导入主流程。
+    """
+    from app.services import summary_service
+
+    try:
+        if not (result.markdown or "").strip():
+            return None  # 没有正文（理论上走不到，解析空正文不进成功路径）
+        # 阶段提示放在生成期间：任务列表能看到「正在生成知识概览」；
+        # 后续阶段（图谱 / 成功回写）会自然覆盖它
+        update_progress(
+            db, task, stage=IMPORT_STAGE_SUMMARIZING, progress=88,
+            message="正在生成知识概览",
+        )
+        outcome, summary_text = summary_service.summarize_document(
+            db,
+            task_id=task.task_id,
+            filename=task.filename,
+            markdown=result.markdown,
+        )
+        if outcome.status == summary_service.SUMMARY_STATUS_BUILT:
+            task.summary = summary_text
+        else:
+            # 旧任务可能带着上一次运行的概览：重跑没生成（跳过/失败）时清掉，
+            # 避免「新导入的内容」配着「上一次的概览」
+            task.summary = None
+        # 知识点已下线：新任务不再写这一列，旧任务的历史数据也一并清空
+        task.key_points_json = None
+        return outcome.to_result()
+    except Exception as exc:  # noqa: BLE001 - 总结绝不拖垮主流程，这是最后保险
+        log.exception("内容总结后置任务异常：task_id=%s", task.task_id)
+        return {"status": summary_service.SUMMARY_STATUS_FAILED,
+                "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _task_chunk_permission(db: Session, task: KnowledgeImportTask) -> dict:
+    """任务 -> 向量/图谱写入用的权限标签。
+
+    优先级：上传时任务行自己选的范围/可见性 > 所属知识库的设置 > 默认公开。
+    查不到的值由 chunk_permission_from 兜底回落旧语义（默认租户 / 公开）。
+    """
+    from app.services import permission_service
+    from app.models.knowledge import KnowledgeBase
+
+    kb = db.get(KnowledgeBase, task.kb_id)
+    scope_type = getattr(task, "scope_type", None) or (
+        getattr(kb, "scope_type", None) if kb is not None else None
+    )
+    scope_id = getattr(task, "scope_id", None) or (
+        getattr(kb, "scope_id", None) if kb is not None else None
+    )
+    visibility = getattr(task, "visibility", None) or (
+        getattr(kb, "visibility", None) if kb is not None else None
+    )
+    return permission_service.chunk_permission_from(
+        tenant_id=getattr(task, "tenant_id", None),
+        owner_id=getattr(task, "owner_id", None),
+        scope_type=scope_type,
+        scope_id=scope_id,
+        visibility=visibility,
+    )
+
+
+def _kg_requested(task: KnowledgeImportTask) -> bool:
+    """任务配置有没有勾「构建知识图谱」。宽松认布尔与 "true"/"1" 字符串。"""
+    value = _parse_config(task).get("enable_kg")
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"true", "1", "yes"}
+
+
+
 def _parse_document(
     task: KnowledgeImportTask,
     *,
     progress: Optional[Callable[[str, int, str], None]] = None,
+    vlm_record: object = None,
 ) -> "ParseResult":
     """执行文档解析，返回解析结果。
 
     docling 体积较大，放在函数内部导入以免拖慢 API 进程启动。
+    vlm_record 是模型中心登记的那条视觉模型记录，供画面理解取接口地址与密钥。
     """
     from app.services import document_parser
 
+    # 原文档可能躺在对象存储：先解析成本地路径（minio=下载缓存，local=直取）。
+    # 解析器 / FFmpeg / FunASR 都是本地文件消费者，这一步之后全部无感知
+    local_source = resolve_source_path(task)
+    if local_source is None:
+        raise RuntimeError(
+            f"原文档不可读（存储介质上找不到）：task_id={task.task_id} "
+            f"key={getattr(task, 'storage_key', None)}"
+        )
     return document_parser.parse_document(
-        Path(task.source_path),
+        local_source,
         Path(task.output_dir),
         _parse_config(task),
         progress=progress,
+        vlm_record=vlm_record,
     )
 
 
@@ -710,6 +1138,7 @@ def _index_audio_segments(
     task: KnowledgeImportTask,
     result: "ParseResult",
     embedding_config: Optional[EmbeddingConfig] = None,
+    chunk_permission: Optional[dict] = None,
 ) -> Optional[object]:
     """音频转写产物向量化入库，返回索引 outcome（未启用向量化时为 None）。
 
@@ -738,6 +1167,7 @@ def _index_audio_segments(
         config=_parse_config(task),
         progress=_progress_callback(db, task),
         embedding_config=embedding_config,
+        permission=chunk_permission,
     )
 
 
@@ -746,6 +1176,7 @@ def _index_video_segments(
     task: KnowledgeImportTask,
     result: "ParseResult",
     embedding_config: Optional[EmbeddingConfig] = None,
+    chunk_permission: Optional[dict] = None,
 ) -> Optional[object]:
     """视频的转写文案与画面描述向量化入库，返回索引 outcome（未启用时为 None）。
 
@@ -775,6 +1206,7 @@ def _index_video_segments(
         config=_parse_config(task),
         progress=_progress_callback(db, task),
         embedding_config=embedding_config,
+        permission=chunk_permission,
     )
 
 
@@ -783,6 +1215,7 @@ def _index_document(
     task: KnowledgeImportTask,
     result: "ParseResult",
     embedding_config: Optional[EmbeddingConfig] = None,
+    chunk_permission: Optional[dict] = None,
 ) -> Optional[object]:
     """文档 / 图片 OCR 的正文向量化入库，返回索引 outcome（未启用时为 None）。
 
@@ -790,10 +1223,9 @@ def _index_document(
     没配向量化服务（或总开关关掉）时直接跳过；配了但写失败会抛异常，
     理由同音视频：解析成功却没进向量库最容易埋坑。
     """
-    from app.services.document_formats import is_audio, is_video
-
-    if is_audio(task.filename) or is_video(task.filename):
-        return None
+    # 音视频不再排除：其 ParseResult.markdown 就是 ASR 转写文本（深度模式
+    # 还含画面描述），与文档正文 / 图片 OCR 同一入口参与图谱抽取；
+    # 图片的 markdown 即 OCR 文本，原本就走这里
     if not result.markdown or not result.markdown.strip():
         return None
 
@@ -817,4 +1249,5 @@ def _index_document(
         embedding_config=embedding_config,
         # 问答对文档：一组问答一块，不走语义/定长切分（解析阶段已经放在 ParseResult 上）
         qa_pairs=result.qa_pairs,
+        permission=chunk_permission,
     )

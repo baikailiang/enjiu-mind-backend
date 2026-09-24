@@ -126,10 +126,13 @@ def understand_pictures(
     modes: list[str],
     vendor: str,
     model: str = "",
+    record: object = None,
 ) -> UnderstandingResult:
     """按选定的模式逐张理解配图。
 
-    model 是向导选的模型名，留空则用服务端为该厂商配置的那个。
+    model 是向导选的模型名；record 是模型中心登记的那条视觉模型记录——
+    给了它就优先用记录里的接口地址与密钥（用户在模型中心填的，不用碰 .env），
+    没给才回落服务端 `VLM_<厂商>_*` 配置。
 
     单张图、单个模式失败只跳过并记账——公网接口抖动不该让整篇文档导入失败。
     全部调用都失败则抛异常：那通常是密钥或模型配错了，不该产出一个
@@ -139,12 +142,12 @@ def understand_pictures(
     if not image_paths or not modes:
         return result
 
-    if not vlm_client.is_configured(vendor, model=model):
-        config = vlm_client.resolve_vendor(vendor, model=model)
+    if not vlm_client.is_configured(vendor, model=model, record=record):
+        config = vlm_client.resolve_vendor(vendor, model=model, record=record)
         note = (
-            f"未配置 {config.label} 的多模态接口"
-            f"（{'、'.join(vlm_client.missing_settings(config))}），"
-            f"已跳过配图深度理解。"
+            f"模型中心里没有可用的 {config.label} 视觉模型"
+            f"（缺 {'、'.join(vlm_client.missing_settings(config))}），"
+            f"已跳过配图深度理解；请在「模型中心 → 视觉理解」登记该厂商的模型并填写 API Key。"
         )
         result.notes.append(note)
         log.warning("配图深度理解已勾选但厂商未配齐，跳过：厂商=%s", config.key)
@@ -164,7 +167,7 @@ def understand_pictures(
             result.calls += 1
             try:
                 text = vlm_client.describe_frames(
-                    [image_path], vendor=vendor, model=model, prompt=PROMPTS[mode]
+                    [image_path], vendor=vendor, model=model, prompt=PROMPTS[mode], record=record
                 )
             except RuntimeError:
                 result.failures += 1
@@ -201,6 +204,6 @@ def understand_pictures(
         result.calls,
         result.failures,
         vendor,
-        vlm_client.resolve_vendor(vendor, model=model).model or "<未选>",
+        vlm_client.resolve_vendor(vendor, model=model, record=record).model or "<未选>",
     )
     return result

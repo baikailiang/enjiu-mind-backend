@@ -80,3 +80,21 @@ langchain-core==1.6.3
 # （app/services/dashscope_embedding_client），把登记维度通过 dimension 参数传给
 # 服务端；阿里云的多模态向量调用已整体移除
 dashscope==1.27.5
+
+# 火山引擎 Ark SDK：多模态向量化（app/services/volces_embedding_client）。
+# 只在登记了 doubao-embedding-vision 这类火山向量模型时才用到，属惰性导入。
+volcengine-python-sdk[ark]>=5.0.50
+
+# 智谱 zhipuai SDK：对话/视觉模型调用（app/services/zhipu_client）。
+# 只在登记了智谱 llm/vlm 模型时才用到，属惰性导入。
+zhipuai>=2.1.5
+
+# Neo4j 官方驱动：知识图谱存储后端（app/services/graph_store/neo4j_store）。
+# 属惰性导入——未安装时图存储自动降级 Mock（SQLite），服务照常启动，
+# 所以只有要用 GRAPH_STORE_TYPE=neo4j 时才需要装它。
+neo4j>=5.20.0
+minio>=7.2.0  # MinIO/S3 存储驱动 SDK（app/services/storage/minio_s3）。可选依赖：
+# 惰性导入——STORAGE_TYPE=local（默认）时不需要装
+
+# 全局宏观图谱引擎（Global GraphRAG）：L2 归一化 + MiniBatchKMeans 流式聚类
+scikit-learn>=1.3

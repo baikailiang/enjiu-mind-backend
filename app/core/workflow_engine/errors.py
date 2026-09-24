@@ -204,6 +204,19 @@ def classify(exc: BaseException, node_type: str = "") -> ErrorInfo:
             suggestion="检查 URL 格式、Method 与 Body 类型组合是否合法。",
             stack_trace=stack,
         )
+    if node_type == "tool_call" and isinstance(exc, ValueError):
+        # 工具节点此前没有任何 ValueError 分支：URL 非法、SSRF 防护拦下私网地址
+        # 这类「配置/请求本身不合法」的错误会一路落成 INTERNAL_ERROR，用户只看到
+        # 「联系平台维护者」，看不到真正原因。口径与 HTTP 节点保持一致。
+        return ErrorInfo(
+            code=ErrorCode.TOOL_RESPONSE_PARSE_ERROR,
+            message=str(exc),
+            suggestion=(
+                "检查工具 URL 格式、Method 与 Body 类型组合；"
+                "内网工具需设置环境变量 URL_ALLOW_PRIVATE_HOSTS=true。"
+            ),
+            stack_trace=stack,
+        )
 
     # ---------- 代码节点 ----------
     if node_type == "code" and isinstance(exc, RuntimeError):

@@ -17,6 +17,7 @@ Haystack 的数据结构。业务逻辑一行都不在这里，所以这层换�
 查询侧
   BgeM3TextEmbedder      把问题变成查询向量
   MilvusMediaRetriever   向量检索，命中的音视频带 start_time（秒）
+  VendorChatGenerator    RAG 作答：按接口地址路由到厂商官方 SDK（阿里云走 DashScope）
 """
 import logging
 from dataclasses import dataclass, field, replace
@@ -332,8 +333,11 @@ class MilvusMediaRetriever:
         media_types: Optional[Sequence[str]] = None,
         content_kinds: Optional[Sequence[str]] = None,
         task_ids: Optional[Sequence[str]] = None,
+        permission: Optional[str] = None,
     ) -> dict:
-        # 运行时传的优先，没传就用构造时的默认值
+        # 运行时传的优先，没传就用构造时的默认值。permission 是
+        # permission_service.milvus_prefilter() 拼好的租户前置过滤表达式，
+        # None 表示不过滤（内部维护场景 / 未迁移集合）
         hits = milvus_client.search(
             embedding,
             top_k=top_k if top_k is not None else self.top_k,
@@ -343,7 +347,84 @@ class MilvusMediaRetriever:
                 content_kinds if content_kinds is not None else self.content_kinds
             ),
             task_ids=task_ids,
+            permission=permission,
         )
         documents = [row_to_document(hit) for hit in hits]
         log.info("Haystack 检索命中 %d 条", len(documents))
         return {"documents": documents}
+
+
+@component
+class VendorChatGenerator:
+    """RAG 作答的生成环节：提示词 -> 大模型文本，按接口地址路由到厂商官方 SDK。
+
+    **阿里云百炼（`aliyuncs.com`）一律走 DashScope SDK**
+    （`dashscope_client.text_generation`）。这一条是必须的：模型中心给百炼登记的
+    地址是 SDK 原生端点 `.../api/v1`，用 OpenAI 兼容客户端去拼
+    `{base}/chat/completions` 会得到一个非法 URL，也绕开了项目「阿里云一律走
+    SDK」的统一口径。智谱（`open.bigmodel.cn`）、火山
+    （`ark.cn-beijing.volces.com`）同理走各自 SDK；只有真正的 OpenAI 兼容端点
+    才交给 Haystack 自带的 `OpenAIGenerator`。
+
+    路由判据与 `summary_service.chat_text`、各 executors 完全一致——按地址判断，
+    不硬编码厂商（见 `dashscope_client.is_dashscope_base` 等三个 probe）。
+    """
+
+    def __init__(
+        self,
+        *,
+        api_base: str,
+        api_key: str,
+        model: str,
+        max_tokens: Optional[int] = None,
+        timeout: float = 120.0,
+    ) -> None:
+        self.api_base = api_base
+        self.api_key = api_key
+        self.model = model
+        self.max_tokens = max_tokens
+        self.timeout = timeout
+
+    @component.output_types(replies=list[str])
+    def run(self, prompt: str) -> dict:
+        # 惰性导入：与包内其它组件一样，不必为了构造组件就拉起这几家的 SDK
+        from app.services import dashscope_client, volces_client, zhipu_client
+
+        messages = [{"role": "user", "content": prompt}]
+        for probe, module in (
+            (dashscope_client.is_dashscope_base, dashscope_client),
+            (zhipu_client.is_zhipu_base, zhipu_client),
+            (volces_client.is_volces_base, volces_client),
+        ):
+            if probe(self.api_base):
+                text, _usage = module.text_generation(
+                    messages,
+                    model=self.model,
+                    api_key=self.api_key,
+                    api_base=self.api_base,
+                    max_tokens=self.max_tokens,
+                )
+                return {"replies": [text]}
+        return {"replies": self._openai_compatible(prompt)}
+
+    def _openai_compatible(self, prompt: str) -> list[str]:
+        """其余厂商（DeepSeek / Moonshot / 混元 / MiniMax / 千帆…）走 OpenAI 兼容
+        端点：沿用 Haystack 自带的 `OpenAIGenerator`，请求/响应结构与旧行为一致。
+        """
+        from haystack.components.generators import OpenAIGenerator
+        from haystack.utils import Secret
+
+        generation_kwargs: dict[str, Any] = {}
+        if self.max_tokens:
+            generation_kwargs["max_tokens"] = int(self.max_tokens)
+        generator = OpenAIGenerator(
+            # 密钥来自模型中心（pydantic-settings 读到的值不一定在进程环境变量里），
+            # 所以用 from_token 而不是 from_env_var。代价是这条流水线不能 to_dict()
+            # 序列化——Haystack 拒绝把明文 token 写进配置，这里也不需要序列化
+            api_key=Secret.from_token(self.api_key),
+            api_base_url=self.api_base,
+            model=self.model,
+            timeout=float(self.timeout),
+            generation_kwargs=generation_kwargs,
+        )
+        return list(generator.run(prompt=prompt).get("replies") or [])

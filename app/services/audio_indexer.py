@@ -50,9 +50,18 @@ def is_configured(embedding_config: Optional[EmbeddingConfig] = None) -> bool:
 
 
 def _to_row(
-    chunk: TimelineChunk, *, kb_id: int, task_id: str, filename: str
+    chunk: TimelineChunk,
+    *,
+    kb_id: int,
+    task_id: str,
+    filename: str,
+    permission: Optional[dict] = None,
 ) -> dict:
-    """把一块转成 Milvus 的一行（vector 由调用方补上）。"""
+    """把一块转成 Milvus 的一行（vector 由调用方补上）。
+
+    permission 是 permission_service.chunk_permission_from 整出的权限标签，
+    None 时按默认值打标（默认租户 / 公开，等价旧语义）。
+    """
     return milvus_client.build_row(
         kb_id=kb_id,
         task_id=task_id,
@@ -64,6 +73,7 @@ def _to_row(
         end_ms=chunk.end_ms,
         text=chunk.text,
         speakers=",".join(chunk.speakers),
+        **(permission or {}),
     )
 
 
@@ -76,6 +86,7 @@ def index_segments(
     config: dict,
     progress: Optional[Callable[[str, int, str], None]] = None,
     embedding_config: Optional[EmbeddingConfig] = None,
+    permission: Optional[dict] = None,
 ) -> IndexResult:
     """把一个音频文件的转写结果向量化入库，返回写入的块数。
 
@@ -113,7 +124,7 @@ def index_segments(
 
     rows = []
     for chunk, vector in zip(chunks, vectors):
-        row = _to_row(chunk, kb_id=kb_id, task_id=task_id, filename=filename)
+        row = _to_row(chunk, kb_id=kb_id, task_id=task_id, filename=filename, permission=permission)
         row["vector"] = vector
         rows.append(row)
 

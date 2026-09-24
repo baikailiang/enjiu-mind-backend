@@ -19,7 +19,7 @@ bge-m3 + Milvus 向量检索），本模块只做编排，不改动任何既有�
 - context: 拼接后的引用上下文（可直接喂给 LLM 节点的提示词）
 """
 import asyncio
-from typing import Any
+from typing import Optional, Any
 
 from app.core.workflow_engine.executors.base import (
     NodeExecutionContext,
@@ -46,9 +46,33 @@ def _do_search(query: str, kb_id: int, top_k: int) -> list[dict[str, Any]]:
             "向量检索组件不可用（haystack/milvus 未安装或配置缺失），无法执行知识库检索"
         ) from exc
     embedding_config = _resolve_kb_embedding_config(kb_id)
+    # 租户隔离：按库归属租户做前置过滤（执行上下文里没有终端用户，按库
+    # 剪枝是可用的最强隔离），杜绝 workflow 路径的跨租户向量召回
+    permission = _kb_tenant_filter(kb_id)
     return haystack_search(
-        query, top_k=top_k, kb_id=kb_id, embedding_config=embedding_config
+        query, top_k=top_k, kb_id=kb_id, embedding_config=embedding_config,
+        permission=permission,
     )
+
+
+def _kb_tenant_filter(kb_id: int) -> Optional[str]:
+    """库所属租户的 Milvus 前置过滤片段。
+
+    查不到租户（存量 NULL / 旧集合未迁移）返回 None：milvus_client 的双模式
+    会兜底，检索不因权限解析失败而中断。
+    """
+    from app.db.session import SessionLocal
+    from app.models.knowledge import KnowledgeBase
+
+    try:
+        with SessionLocal() as db:  # type: ignore[call-arg]
+            kb = db.get(KnowledgeBase, kb_id)
+            tenant_id = getattr(kb, "tenant_id", None) if kb is not None else None
+        if tenant_id is None:
+            return None
+        return f"tenant_id == {int(tenant_id)}"
+    except Exception:  # noqa: BLE001 - 解析失败交由双模式兜底，不拦检索
+        return None
 
 
 def _resolve_kb_embedding_config(kb_id: int):

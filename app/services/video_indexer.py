@@ -59,9 +59,14 @@ def is_configured(embedding_config: Optional[EmbeddingConfig] = None) -> bool:
 
 
 def _transcript_rows(
-    chunks: list[TimelineChunk], *, kb_id: int, task_id: str, filename: str
+    chunks: list[TimelineChunk],
+    *,
+    kb_id: int,
+    task_id: str,
+    filename: str,
+    permission: Optional[dict] = None,
 ) -> list[dict]:
-    """转写文案的块 -> 待写入的行。"""
+    """转写文案的块 -> 待写入的行。permission 为权限标签（None 按默认公开）。"""
     return [
         milvus_client.build_row(
             kb_id=kb_id,
@@ -74,13 +79,19 @@ def _transcript_rows(
             end_ms=chunk.end_ms,
             text=chunk.text,
             speakers=",".join(chunk.speakers),
+            **(permission or {}),
         )
         for chunk in chunks
     ]
 
 
 def _visual_rows(
-    shots: list[VisualShot], *, kb_id: int, task_id: str, filename: str
+    shots: list[VisualShot],
+    *,
+    kb_id: int,
+    task_id: str,
+    filename: str,
+    permission: Optional[dict] = None,
 ) -> list[dict]:
     """画面描述 -> 待写入的行。
 
@@ -98,6 +109,7 @@ def _visual_rows(
             start_ms=shot.start_ms,
             end_ms=shot.end_ms,
             text=shot.text,
+            **(permission or {}),
         )
         for index, shot in enumerate(shots)
     ]
@@ -113,6 +125,7 @@ def index_video(
     config: dict,
     progress: Optional[Callable[[str, int, str], None]] = None,
     embedding_config: Optional[EmbeddingConfig] = None,
+    permission: Optional[dict] = None,
 ) -> VideoIndexResult:
     """把一个视频的文案与画面描述向量化入库，返回各自写入的块数。
 
@@ -132,8 +145,10 @@ def index_video(
         progress("chunking", 50, "内容切分完成")
 
     rows = _transcript_rows(
-        chunks, kb_id=kb_id, task_id=task_id, filename=filename
-    ) + _visual_rows(valid_shots, kb_id=kb_id, task_id=task_id, filename=filename)
+        chunks, kb_id=kb_id, task_id=task_id, filename=filename, permission=permission
+    ) + _visual_rows(
+        valid_shots, kb_id=kb_id, task_id=task_id, filename=filename, permission=permission
+    )
     if not rows:
         log.info("视频没有可向量化的正文与画面描述，跳过：task_id=%s", task_id)
         return VideoIndexResult(0, 0, settings.MILVUS_COLLECTION)

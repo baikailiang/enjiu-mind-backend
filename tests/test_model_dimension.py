@@ -199,7 +199,6 @@ def test_non_embedding_model_has_no_dimension(db: Session):
         ("zhipu", "embedding-2", 1024),
         ("doubao", "doubao-embedding-vision", 2048),
         ("baidu", "embedding-v1", 384),
-        ("openai", "text-embedding-3-large", 3072),
     ],
 )
 def test_catalog_covers_every_embedding_model_the_ui_offers(
@@ -254,3 +253,16 @@ def test_create_derives_the_documented_dimension(db: Session):
         ),
     )
     assert record.dimension == 2048
+
+
+def test_qwen_llm_vlm_carry_bailian_workspace_var():
+    """深度思考 / 视觉理解选通义千问时，同样带「百炼业务空间 ID」占位符
+    （与向量模型同款体验）。"""
+    from app.services.model_catalog import vendors_for
+
+    for model_type in ("llm", "vlm"):
+        qwen = next(v for v in vendors_for(model_type) if v["value"] == "qwen")
+        assert "{WorkspaceId}" in qwen["api_base"]
+        var = qwen["api_base_vars"][0]
+        assert var["name"] == "WorkspaceId"
+        assert "百炼业务空间" in var["label"]

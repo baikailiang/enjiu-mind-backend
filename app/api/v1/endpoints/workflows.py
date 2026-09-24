@@ -299,7 +299,10 @@ def get_run(db: DbDep, ctx: TenantDep, workflow_id: int, run_id: int) -> RunDeta
 
 
 @router.post("/{workflow_id}/runs/{run_id}/stop", summary="停止进行中的运行")
-def stop_run(run_id: int) -> dict:
+def stop_run(db: DbDep, ctx: TenantDep, workflow_id: int, run_id: int) -> dict:
+    # 先按租户校验这次运行确实属于该工作流：活跃运行表是进程内全局的，
+    # 只凭 run_id 取句柄会让任何登录用户停掉别人的运行（越权）。
+    svc.get_run(db, ctx.tenant_id, workflow_id, run_id)
     handle = wf_runner.get_active_run(run_id)
     if handle is None:
         raise HTTPException(status_code=404, detail="运行已结束或不存在")

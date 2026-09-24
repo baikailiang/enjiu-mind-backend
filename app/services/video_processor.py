@@ -223,10 +223,12 @@ def understand_frames(
     vendor: str,
     model: str = "",
     duration_ms: Optional[int] = None,
+    record: object = None,
 ) -> tuple[list[VisualShot], list[str]]:
     """把帧按时间窗口交给厂商的多模态模型，产出每个窗口的画面描述。
 
-    model 是向导选的模型名，留空则用服务端为该厂商配置的那个。
+    model 是向导选的模型名；record 是模型中心登记的那条视觉模型记录——给了它就优先
+    用记录里的接口地址与密钥，没给才回落服务端 `VLM_<厂商>_*` 配置。
 
     返回（画面描述列表，给 Markdown 的提示信息）。窗口取自向导的时间轴分块间隔，
     这样画面块与文案块的时间粒度一致，检索结果不会一边粗一边细。
@@ -261,7 +263,7 @@ def understand_frames(
         picked = _pick_frames([f for _, f in items], settings.VLM_MAX_FRAMES_PER_CALL)
         calls += 1
         try:
-            text = vlm_client.describe_frames(picked, vendor=vendor, model=model)
+            text = vlm_client.describe_frames(picked, vendor=vendor, model=model, record=record)
         except RuntimeError:
             failures += 1
             log.warning(
@@ -321,10 +323,13 @@ def process_video(
     options: Optional[VideoOptions] = None,
     asr_options: Optional[audio_transcriber.AsrOptions] = None,
     progress: Optional[Callable[[str, int, str], None]] = None,
+    vlm_record: object = None,
 ) -> VideoResult:
     """按指定选项处理一个视频，返回 Markdown、关键帧、转写片段与画面描述。
 
     asr_options 是向导「媒体处理」里的 ASR 精度与说话人识别，原样转给语音转写。
+    vlm_record 是模型中心登记的那条视觉模型记录（用户在模型中心填的接口地址与密钥，
+    调用时就用它，不用去配 .env）。
     转写片段与画面描述都带绝对起止毫秒，上层用它们做向量化（见 `video_indexer`）。
     """
     opts = options or VideoOptions()
@@ -373,11 +378,12 @@ def process_video(
             progress("understanding_images", 40, "正在理解视频画面")
         if not frames:
             notes.append("没有抽到画面，已跳过画面理解。")
-        elif not vlm_client.is_configured(opts.vlm_vendor, model=opts.vlm_model):
-            config = vlm_client.resolve_vendor(opts.vlm_vendor, model=opts.vlm_model)
+        elif not vlm_client.is_configured(opts.vlm_vendor, model=opts.vlm_model, record=vlm_record):
+            config = vlm_client.resolve_vendor(opts.vlm_vendor, model=opts.vlm_model, record=vlm_record)
             notes.append(
-                f"未配置 {config.label} 的多模态接口"
-                f"（{'、'.join(vlm_client.missing_settings(config))}），已跳过画面理解。"
+                f"模型中心里没有可用的 {config.label} 视觉模型"
+                f"（缺 {'、'.join(vlm_client.missing_settings(config))}），"
+                f"已跳过画面理解；请在「模型中心 → 视觉理解」登记该厂商的模型并填写 API Key。"
             )
             log.warning(
                 "深度模式要做画面理解但厂商未配齐，只抽帧不理解：厂商=%s", config.key
@@ -391,6 +397,7 @@ def process_video(
                 vendor=opts.vlm_vendor,
                 model=opts.vlm_model,
                 duration_ms=duration_ms,
+                record=vlm_record,
             )
             notes += visual_notes
 
@@ -416,7 +423,7 @@ def process_video(
         meta.append(f"| 抽帧间隔 | 每 {interval} 秒一帧 |")
         meta.append(f"| 关键帧数 | {len(frames)} |")
     if opts.visual:
-        vendor = vlm_client.resolve_vendor(opts.vlm_vendor, model=opts.vlm_model)
+        vendor = vlm_client.resolve_vendor(opts.vlm_vendor, model=opts.vlm_model, record=vlm_record)
         meta.append(f"| 画面理解 | {vendor.label} {vendor.model or '<未配置模型>'} |")
         meta.append(f"| 画面描述段数 | {len(shots)} |")
 

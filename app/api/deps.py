@@ -1,16 +1,17 @@
 """
 API 公共依赖。
 """
-from typing import Annotated
+from typing import Annotated, Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
 
 from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.user import User
-from app.services import user_service
+from app.services import permission_service, user_service
+from app.services.permission_service import PermissionContext
 
 # tokenUrl 指向登录接口，供 Swagger UI 的 "Authorize" 使用
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
@@ -65,3 +66,26 @@ def get_current_superuser(
             detail="需要超级管理员权限",
         )
     return current_user
+
+
+def get_permission_context(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+    x_tenant_id: Annotated[Optional[str], Header(alias="X-Tenant-Id")] = None,
+) -> PermissionContext:
+    """解析当前用户的钥匙包（租户 + 组织 + 本人）。
+
+    X-Tenant-Id 只是提示值：仅当用户记录里还没有租户归属时参考，权威值
+    始终以数据库为准（前端头可被伪造，不能作为隔离边界）。解析内部全兜底，
+    任何异常回落默认租户 + 空组织，不会把请求打成 500。
+    """
+    hint = None
+    if x_tenant_id:
+        try:
+            hint = int(x_tenant_id)
+        except (TypeError, ValueError):
+            hint = None
+    return permission_service.resolve_permission_context(db, current_user, tenant_hint=hint)
+
+
+PermissionDep = Annotated[PermissionContext, Depends(get_permission_context)]

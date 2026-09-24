@@ -19,7 +19,7 @@ from app.core.workflow_engine.errors import ErrorInfo, classify
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
-from app.core.workflow_engine.variables import VariablePool, VariableResolutionError
+from app.core.workflow_engine.variables import VariablePool
 
 # 节点状态
 PENDING = "pending"
@@ -193,15 +193,20 @@ class GraphEngine:
         self._finalize()
         if self._abort_reason == "node_failed":
             self.result.status = "failed"
+            # 带上完整的 result 载荷：workflow.completed 走的是 to_payload()，
+            # 失败事件原先只发 error/error_node_id/error_code，于是 runner 落库时
+            # 取不到 elapsed_time / total_tokens，失败记录在运行历史里永远显示
+            # 耗时 0、Token 0 —— 恰恰是最需要这两个数字来定位问题的场景。
             self._emit(WorkflowEventType.WORKFLOW_FAILED, {
                 "run_id": self.run_id,
-                "error": self.result.error,
-                "error_node_id": self.result.error_node_id,
-                "error_code": self.result.error_code,
+                **self.result.to_payload(),
             })
         elif self._abort_reason == "stopped":
             self.result.status = "stopped"
-            self._emit(WorkflowEventType.WORKFLOW_STOPPED, {"run_id": self.run_id})
+            self._emit(WorkflowEventType.WORKFLOW_STOPPED, {
+                "run_id": self.run_id,
+                **self.result.to_payload(),
+            })
         else:
             self._emit(WorkflowEventType.WORKFLOW_COMPLETED, {"run_id": self.run_id, **self.result.to_payload()})
         return self.result
@@ -471,7 +476,12 @@ class GraphEngine:
         self.result.node_states = self.states
 
     def _emit_terminal(self, status: str) -> None:
-        self._emit(WorkflowEventType.WORKFLOW_STOPPED, {"run_id": self.run_id, "status": status})
+        # 同样带上 result 载荷（耗时/Token），与另两条终止路径保持一致
+        self._emit(WorkflowEventType.WORKFLOW_STOPPED, {
+            "run_id": self.run_id,
+            "status": status,
+            **self.result.to_payload(),
+        })
 
     def _init_global_variables(self) -> None:
         """初始化 features.global_variables 声明的全局变量（变量赋值器的目标命名空间）。"""
@@ -495,17 +505,23 @@ class GraphEngine:
 
 
 def _truncate_pool_snapshot(pool: VariablePool, per_node_limit: int = 2000, max_nodes: int = 20) -> dict[str, Any]:
-    """失败诊断用：截断的变量池快照（每个节点的输出最多保留 per_node_limit 字符）。"""
+    """失败诊断用：截断的变量池快照（每个节点的输出最多保留 per_node_limit 字符）。
+
+    超长时保留序列化后的**前 N 个字符原文**（而不是试图再解析回 JSON：截断点可能
+    落在半个 token 上，任何"补一下再 loads"的写法都会失败，早先那版给 `}` / `]`
+    结尾的串补 `null` 就是这种无效拼接，最终永远走兜底分支）。诊断要的是"当时
+    大概是什么"，文本形态已经够用。
+    """
     import json as _json
 
     snapshot: dict[str, Any] = {}
     for node_id, outputs in list(pool.raw().items())[:max_nodes]:
         try:
             text = _json.dumps(outputs, ensure_ascii=False, default=str)
-            if len(text) > per_node_limit:
-                snapshot[node_id] = _json.loads(text[:per_node_limit] + "null") if text[:per_node_limit].rstrip().endswith(("}", "]")) else {"_truncated": text[:per_node_limit]}
-            else:
-                snapshot[node_id] = outputs
         except (TypeError, ValueError):
             snapshot[node_id] = {"_unserializable": str(outputs)[:per_node_limit]}
+            continue
+        snapshot[node_id] = (
+            {"_truncated": text[:per_node_limit]} if len(text) > per_node_limit else outputs
+        )
     return snapshot

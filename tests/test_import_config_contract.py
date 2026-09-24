@@ -32,6 +32,8 @@ TEXT_PAYLOAD = {
     "maxChunkSize": 512,
     "segmentLength": 512,
     "overlapChars": 50,
+    # 图谱开关：向导勾选「构建知识图谱」时才带上（默认关不发这个键）
+    "enable_kg": True,
     # vlmModel 只有从向导选了具体模型时才会带上，留空（服务端默认）时前端不发
     "advanced": {"imageParse": [], "vlmVendor": "qwen", "vlmModel": "qwen3-vl-plus"},
 }

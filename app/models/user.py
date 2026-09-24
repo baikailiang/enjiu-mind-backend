@@ -3,6 +3,8 @@ User ORM 模型。
 """
 from datetime import datetime
 
+from typing import Optional
+
 from sqlalchemy import Boolean, DateTime, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -26,6 +28,11 @@ class User(Base):
     )
     is_superuser: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, comment="是否为超级管理员"
+    )
+    # 多租户归属。可空：存量用户与未分配用户由读取侧兜底为默认租户（id=1），
+    # 回填脚本会把历史值补齐
+    tenant_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="所属租户；空表示默认租户"
     )
 
     created_at: Mapped[datetime] = mapped_column(

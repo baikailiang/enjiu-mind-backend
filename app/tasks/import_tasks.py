@@ -253,3 +253,25 @@ def sync_due_url_sources() -> int:
         return count
     finally:
         db.close()
+
+@celery_app.task(name="import_tasks.cleanup_deleted_task", bind=True)
+def cleanup_deleted_task(self: Task, payload: dict) -> str:
+    """删除任务记录之后的异步清理：落盘文件、Milvus 向量、图谱数据。
+
+    删除接口只做「删记录」这一件快事（用户点完列表立刻少一条），
+    清理交给这里 —— Milvus / Neo4j / 对象存储都是网络调用，同步做要好几秒。
+
+    payload 是删行之前抓下来的信息（见 import_task_service.TaskCleanupPayload），
+    因为到这里任务行已经不存在了，回查不到。
+    清理是幂等的，失败只记日志：这是后台任务，没有请求方能收到异常。
+    """
+    from app.services import import_task_service
+
+    data = import_task_service.TaskCleanupPayload.from_dict(payload)
+    if not data.task_id:
+        log.warning("删除清理任务收到空 payload，跳过")
+        return ""
+    log.info("[删除] 开始后台清理 task_id=%s", data.task_id)
+    import_task_service.cleanup_task_artifacts(data)
+    log.info("[删除] 后台清理完成 task_id=%s", data.task_id)
+    return data.task_id

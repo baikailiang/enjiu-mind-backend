@@ -79,6 +79,10 @@ class IterationExecutor(NodeExecutor):
         total = len(items)
         ctx.emit_log("info", f"迭代开始：共 {total} 项，并发 {concurrency}，策略 {policy}")
 
+        # 记录已实例化的子图引擎：某一项失败要中止整节点时，必须把这些子图也停掉，
+        # 否则它们会继续在后台跑（继续发 LLM / HTTP 请求、继续写事件）。
+        sub_engines: list[Any] = []
+
         async def run_one(index: int, item: Any) -> Any:
             async with semaphore:
                 sub_engine = sub_engine_cls(
@@ -90,9 +94,11 @@ class IterationExecutor(NodeExecutor):
                     stream=False,
                     on_event=lambda event, _idx=index: _forward(ctx, _idx, event),
                 )
+                sub_engines.append(sub_engine)
                 try:
                     result = await asyncio.wait_for(sub_engine.run(), timeout=timeout)
                 except asyncio.TimeoutError:
+                    sub_engine.stop()
                     if policy == "skip":
                         ctx.emit_log("error", f"子项 {index + 1}/{total} 超时（{timeout:g}s），按策略跳过")
                         return {"__error__": f"子图执行超时（{timeout:g}s）"}
@@ -116,7 +122,22 @@ class IterationExecutor(NodeExecutor):
                 ctx.emit_log("info", f"子项 {index + 1}/{total} 完成")
                 return result.outputs
 
-        results = await asyncio.gather(*[run_one(i, item) for i, item in enumerate(items)])
+        tasks = [asyncio.create_task(run_one(i, item)) for i, item in enumerate(items)]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            # terminate 策略下任一项抛错时，gather 会立刻把异常抛出来，但**其余子图
+            # 任务仍在后台继续执行**——它们还在跑 LLM / HTTP、还在往外发事件，节点却
+            # 已经失败返回了。这里显式停掉子图引擎、取消未完成任务并等它们收尾，
+            # 保证「节点失败」之后没有任何幽灵执行。
+            for engine in sub_engines:
+                engine.stop()
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
         error_count = sum(1 for r in results if isinstance(r, dict) and "__error__" in r)
         return NodeExecutionResult(
             outputs={"results": list(results), "count": len(results), "error_count": error_count},

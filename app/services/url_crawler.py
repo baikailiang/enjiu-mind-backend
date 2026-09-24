@@ -373,6 +373,11 @@ class UrlCrawler:
             canonical_url=url,
             parent_task_id=self.parent_task.task_id,
             task_type="url_page",
+            tenant_id=getattr(self.parent_task, "tenant_id", None),
+            owner_id=getattr(self.parent_task, "owner_id", None),
+            scope_type=getattr(self.parent_task, "scope_type", None),
+            scope_id=getattr(self.parent_task, "scope_id", None),
+            visibility=getattr(self.parent_task, "visibility", None),
         )
         return task_id
 
@@ -399,6 +404,11 @@ class UrlCrawler:
             canonical_url=url,
             parent_task_id=self.parent_task.task_id,
             task_type="url_attachment",
+            tenant_id=getattr(self.parent_task, "tenant_id", None),
+            owner_id=getattr(self.parent_task, "owner_id", None),
+            scope_type=getattr(self.parent_task, "scope_type", None),
+            scope_id=getattr(self.parent_task, "scope_id", None),
+            visibility=getattr(self.parent_task, "visibility", None),
         )
         return task_id
 

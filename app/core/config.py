@@ -178,7 +178,7 @@ class Settings(BaseSettings):
     # 画面理解：深度模式（文案 + 画面）会把抽出的帧交给厂商的在线多模态模型
     # 描述成文字，再按文本走 bge-m3。用哪家、以及该家下的哪个模型都由向导传下来
     # （advanced.vlmVendor / advanced.vlmModel），下面这两项只是向导没传时的默认值
-    # 默认厂商：qwen / zhipu / doubao / openai
+    # 默认厂商：qwen / zhipu / doubao
     VLM_VENDOR: str = "qwen"
     # 同一个时间窗口内的帧合成一次多图请求，一次最多带几帧。
     # 帧越多越贵，也越容易超厂商的图片数与 token 上限；超出则在窗口内均匀取样
@@ -211,9 +211,16 @@ class Settings(BaseSettings):
     # 豆包填的是控制台里推理接入点的 ID（形如 ep-2024xxxx），没有通用模型名
     VLM_DOUBAO_MODEL: str = ""
     VLM_DOUBAO_API_BASE: str = ""
-    VLM_OPENAI_API_KEY: str = ""
-    VLM_OPENAI_MODEL: str = "gpt-4o"
-    VLM_OPENAI_API_BASE: str = ""
+    # 腾讯混元（走 TokenHub 的 OpenAI 兼容端点，地址留空则用 vlm_client 里内置的那个）。
+    # 配图理解那条链路只从服务端取凭据（向导只带模型名），所以要在这里配 API_KEY
+    VLM_HUNYUAN_API_KEY: str = ""
+    VLM_HUNYUAN_MODEL: str = "hy-vision-2.0-instruct"
+    VLM_HUNYUAN_API_BASE: str = ""
+    # 硅基流动（https://api.siliconflow.cn/v1）。这里填的必须是**多模态**模型名
+    # （VL/VLM 系列，如 Qwen/Qwen3-VL-32B-Instruct），纯文本模型不认图片输入
+    VLM_SILICONFLOW_API_KEY: str = ""
+    VLM_SILICONFLOW_MODEL: str = "Qwen/Qwen3-VL-32B-Instruct"
+    VLM_SILICONFLOW_API_BASE: str = ""
 
     # 文档 / 图片向量化：解析出的 Markdown 正文按导入向导的切分策略分块，
     # 用 bge-m3 转成向量写进 Milvus（与音视频同一个集合，media_type 记
@@ -270,14 +277,103 @@ class Settings(BaseSettings):
     # 检索 / RAG（Haystack 流水线，见 app/haystack）
     # 一次检索返回多少条
     RAG_TOP_K: int = 5
-    # 作答用的大模型：厂商留空则沿用 VLM_VENDOR，地址与密钥都复用那套厂商配置
-    #（同一个平台的 OpenAI 兼容接口），只有模型名要单独配——文本模型不是视觉模型
-    RAG_LLM_VENDOR: str = ""
-    # 留空则用 pipelines.DEFAULT_LLM_MODELS 里的默认文本模型（那张表只覆盖
-    # 通义千问 / 智谱 / 火山引擎 / OpenAI 四家，其余厂商必须在这里显式填模型名）
+    # 作答用的大模型：只认「模型中心 → 深度思考」登记的记录（地址与密钥都取记录里
+    # 用户填的值），不再有环境变量兜底，所以不再需要 RAG_LLM_VENDOR 这类厂商开关
+    # 指定用哪条登记的记录（按模型名匹配）；留空则用该用途下标记为默认的那条
     RAG_LLM_MODEL: str = ""
     RAG_MAX_TOKENS: int = 1024
     RAG_TIMEOUT: int = 120
+
+    # 原文档存储适配器（app/services/storage）：local=本地磁盘（默认零依赖），
+    # minio=自建 MinIO/S3（私有化交付）。业务层只依赖 BaseStorage，切换无需改代码
+    STORAGE_TYPE: str = "local"
+    # local 驱动的根目录（空则沿用 UPLOAD_DIR；存量 uploads/kb_* 布局不受影响）
+    STORAGE_LOCAL_ROOT: str = ""
+    # minio 驱动连接信息（endpoint 不带 scheme，如 192.168.1.10:9000）
+    STORAGE_MINIO_ENDPOINT: str = ""
+    STORAGE_MINIO_ACCESS_KEY: str = ""
+    STORAGE_MINIO_SECRET_KEY: str = ""
+    STORAGE_MINIO_BUCKET: str = "enjiu-knowledge"
+    # 是否走 HTTPS 访问 MinIO（内网自建一般是 False）
+    STORAGE_MINIO_SECURE: bool = False
+    # 未知长度流式上传的分片大小（字节）
+    STORAGE_MINIO_PART_SIZE: int = 16 * 1024 * 1024
+    # minio 模式下解析/播放用的本地缓存目录（下载一次反复复用）
+    STORAGE_CACHE_DIR: str = "parsed/storage_cache"
+
+    # 智能问答（多模态 RAG 流式接口，见 app/services/rag_chat_service.py）
+    # 注入 prompt 的历史轮数（一轮 = 一问一答，超出的旧轮次丢弃）
+    RAG_CHAT_HISTORY_TURNS: int = 6
+    # 引用源 snippet 的展示截断长度（字符）
+    RAG_CHAT_SNIPPET_CHARS: int = 500
+    # SSE 心跳间隔（秒）：LLM 首字延迟较久时保住中间代理不掐连接
+    CHAT_SSE_HEARTBEAT_SECONDS: int = 15
+    # 媒体端点 query token 的有效时长（秒）。独立于登录 JWT：播放地址会出现在
+    # 前端 <video src> 里，短时效把暴露面压到最小；默认 30 分钟
+    CHAT_MEDIA_TOKEN_EXPIRE_MINUTES: int = 30
+
+    # 内容总结与知识点提炼：导入任务完成解析与向量化后，后置任务用大模型为
+    # 每份文档 / 音视频生成摘要与核心知识点，写进任务行（可空列）。失败只记
+    # 日志与 result 摘要，绝不影响向量化主流程与任务的成功状态。
+    # 服务端总开关。关掉后所有任务跳过总结（不出错，列为空）
+    SUMMARY_ENABLED: bool = True
+    # 送大模型的正文截断（字符）：总结不需要全文，长文档 / 长转写截到这个量
+    SUMMARY_MAX_INPUT_CHARS: int = 12000
+    # 单次调用超时（秒）与失败重试次数
+    SUMMARY_TIMEOUT: int = 180
+    SUMMARY_MAX_RETRIES: int = 1
+    # 知识点数量上限（防模型罗列过多，超出截断）
+    SUMMARY_MAX_KEY_POINTS: int = 15
+
+    # 知识图谱（KG）构建：导入向导勾选「构建知识图谱」后，解析与向量化完成的
+    # 文档正文会再交给大模型抽产教融合实体与关系，写进图存储。整条链路是
+    # 可选后置任务：任何失败只记日志与任务结果，绝不影响向量化主流程。
+    # 服务端总开关。关掉后向导的 enable_kg 一律按未开启处理（不出错）
+    KG_BUILD_ENABLED: bool = True
+    # 产教融合知识图谱（app/services/knowledge_graph，新架构）
+    # 图存储：auto（配了 NEO4J_URI 且可达则 Neo4j，否则降级 SQLite Mock）/
+    # neo4j / mock。降级只记 warning，服务与导入主流程不受影响
+    KGRAPH_STORE_TYPE: str = "auto"
+    # Mock 图存储的 SQLite 文件位置（相对后端项目根，或绝对路径）
+    KGRAPH_MOCK_DB_PATH: str = "graph_store/kgraph_mock.db"
+    # 向量对齐桥梁阈值：知识点与标准概念的余弦相似度 >= 该值才建 RESOLVED_TO
+    KGRAPH_ALIGN_THRESHOLD: float = 0.85
+    # ── 全局宏观洞察图谱引擎（Global GraphRAG，app/services/global_graph，
+    # 与微观 kgraph 完全独立并存）──
+    # 工作目录：centroids.npy / 簇文件 / Mock 图库全部落在这里
+    GLOBAL_KGRAPH_WORKSPACE: str = "global_workspace"
+    # 图存储：auto（Neo4j 可达则用，否则降级独立 SQLite Mock）/ neo4j / mock。
+    # 与微观 kgraph 的存储互不共享（新标签 + 独立文件双隔离）
+    GLOBAL_KGRAPH_STORE_TYPE: str = "auto"
+    # 聚类簇数 K（数据不足时自适应收缩到 min(K, 样本数//5+1)）
+    GLOBAL_KGRAPH_NUM_CLUSTERS: int = 60
+    # 流式批次大小（partial_fit 每批向量数，1000~5000 区间）
+    GLOBAL_KGRAPH_BATCH_SIZE: int = 2000
+    # 增量分流阈值：新文本与最近簇中心余弦 >= 该值归入既有簇，否则开新簇预警
+    GLOBAL_KGRAPH_ASSIGN_THRESHOLD: float = 0.85
+    # 簇摘要目标字数（600~800）
+    GLOBAL_KGRAPH_SUMMARY_CHARS: int = 700
+    # Reduce 阶段最多组装的社区报告份数（Token 预算）
+    GLOBAL_KGRAPH_MAX_REPORTS: int = 12
+    # Neo4j 连接（与旧配置同名沿用）
+    NEO4J_ENABLED: bool = False
+    NEO4J_URI: str = ""
+    NEO4J_USER: str = "neo4j"
+    NEO4J_PASSWORD: str = ""
+    NEO4J_DATABASE: str = "neo4j"
+    # 抽取用的大模型：按模型名匹配「模型中心 → 深度思考」里登记并启用的记录，
+    # 留空则用该用途下标记为默认的那条。没有可用记录时 KG 任务记失败（不影响主流程）
+    KG_LLM_MODEL: str = ""
+    # 单次抽取调用的超时（秒）与失败重试次数（网络抖动兜底）
+    KG_LLM_TIMEOUT: int = 120
+    KG_LLM_MAX_RETRIES: int = 2
+    # 单次调用拼接的正文长度（字符）：相邻分块攒够这么多再发给模型，控制调用次数
+    KG_CHARS_PER_CALL: int = 1600
+    # 单个文档最多调用多少次抽取（超出部分跳过），兜住 Token 账单
+    KG_MAX_CALLS_PER_DOC: int = 30
+    # 单个文档抽取结果的数量上限（防幻觉刷屏），超出截断
+    KG_MAX_NODES_PER_DOC: int = 500
+    KG_MAX_EDGES_PER_DOC: int = 1000
 
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:

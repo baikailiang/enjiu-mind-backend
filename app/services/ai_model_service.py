@@ -381,3 +381,59 @@ def resolve_kb_embedding_model(db: Session, kb_id: int) -> Optional[AiModel]:
         ):
             return record
     return get_default_embedding_model(db)
+
+
+def get_default_model(db: Session, model_type: str) -> Optional[AiModel]:
+    """模型中心里某个用途下「标记为默认且启用」的那条记录。"""
+    return db.scalar(
+        select(AiModel).where(
+            AiModel.model_type == model_type,
+            AiModel.is_default.is_(True),
+            AiModel.enabled.is_(True),
+        )
+    )
+
+
+def resolve_registered_model(
+    db: Session,
+    model_type: str,
+    *,
+    vendor: object = None,
+    model_name: object = None,
+) -> Optional[AiModel]:
+    """按「厂商 + 模型名」找回模型中心里对应的那条记录，供调用链路取接口地址与密钥。
+
+    存在的意义：**用户是在模型中心把 API Key / 接口地址填进去的，调用时就该用
+    这条路填的值**，而不是让用户去改 .env（终端用户不可能去配环境变量）。
+
+    匹配顺序（都只认启用的记录）：
+
+    1. 厂商 + 模型名都给 → 精确匹配这两项（导入向导选完模型就是这种，客户端会把
+       记录的 vendor/model_name 一起带上）；
+    2. 只给了模型名 → 按模型名匹配；
+    3. 只给了厂商 → 该厂商下优先默认、其次任意一条启用记录；
+    4. 都没给 → 该用途下的默认记录。
+
+    查不到返回 None，调用方自行决定回落到环境变量还是报错。
+    """
+    vendor_key = str(vendor or "").strip()
+    name = str(model_name or "").strip()
+    base = select(AiModel).where(
+        AiModel.model_type == model_type, AiModel.enabled.is_(True)
+    )
+    if vendor_key and name:
+        record = db.scalar(base.where(AiModel.vendor == vendor_key, AiModel.model_name == name))
+        if record is not None:
+            return record
+        # 厂商和模型名对不上（例如目录换代后模型名改了），退一步只按模型名找
+    if name:
+        record = db.scalar(base.where(AiModel.model_name == name))
+        if record is not None:
+            return record
+    if vendor_key:
+        record = db.scalar(
+            base.where(AiModel.vendor == vendor_key).order_by(AiModel.is_default.desc(), AiModel.id.asc())
+        )
+        if record is not None:
+            return record
+    return get_default_model(db, model_type)

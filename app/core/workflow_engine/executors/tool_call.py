@@ -34,7 +34,12 @@ class ToolCallExecutor(NodeExecutor):
     node_type = "tool_call"
 
     async def execute(self, ctx: NodeExecutionContext) -> NodeExecutionResult:
-        from app.core.workflow_engine.executors.http import _guard_private_host, _to_text
+        from app.core.workflow_engine.executors.http import (
+            _guard_private_host,
+            _to_text,
+            merge_url_params,
+            normalize_key_values,
+        )
 
         resolved = ctx.resolve_config(
             {
@@ -60,8 +65,10 @@ class ToolCallExecutor(NodeExecutor):
         timeout = max(1.0, min(timeout, 300.0))
         body_type = str(ctx.get("body_type") or "none")
 
-        headers = {str(k): _to_text(v) for k, v in (resolved.get("headers") or {}).items() if k}
-        params = {str(k): _to_text(v) for k, v in (resolved.get("params") or {}).items() if k}
+        # 与 HTTP 节点同一口径：前端面板存的是 [{key, value}] 数组，两种形状都收
+        headers = normalize_key_values(resolved.get("headers"))
+        params = normalize_key_values(resolved.get("params"))
+        request_url, params = merge_url_params(url, params)
 
         # ---- 鉴权预设 ----
         auth = resolved.get("auth") or {}
@@ -98,12 +105,22 @@ class ToolCallExecutor(NodeExecutor):
         elif body_type == "raw":
             content = _to_text(resolved.get("body")).encode("utf-8")
 
-        await _guard_private_host(url)
+        # SSRF 防护抛的是 ValueError；工具节点没有对应的分类分支，不包一层就会
+        # 落成 INTERNAL_ERROR，用户看不到「私网被拦」这个真正原因。
+        try:
+            await _guard_private_host(url)
+        except ValueError as exc:
+            raise ClassifiedError(
+                ErrorCode.TOOL_RESPONSE_PARSE_ERROR,
+                str(exc),
+                suggestion="确认工具地址是公网可访问的；内网工具需设置环境变量 URL_ALLOW_PRIVATE_HOSTS=true。",
+                detail={"url": url[:200]},
+            ) from exc
         client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
         async with client:
             try:
                 resp = await client.request(
-                    method, url, headers=headers, params=params or None,
+                    method, request_url, headers=headers, params=params or None,
                     json=data if body_type == "json" else None,
                     data=data if body_type == "form" else None,
                     content=content,

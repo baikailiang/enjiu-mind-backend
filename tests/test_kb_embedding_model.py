@@ -129,3 +129,68 @@ def test_update_allows_explicit_clear(kb_db: Session):
         KnowledgeBaseUpdate(name="改名", description="描述", embedding_model_id=None),
     )
     assert updated.embedding_model_id is None
+
+
+def test_embed_texts_delegates_bailian_to_dashscope_sdk(monkeypatch):
+    """阿里云百炼的向量模型只走 DashScope SDK：地址命中即转交，不发 OpenAI 兼容请求。"""
+    from app.services import dashscope_embedding_client
+
+    captured: dict = {}
+
+    def fake_embed(texts, config=None):
+        captured["texts"] = texts
+        captured["config"] = config
+        return [[0.1, 0.2, 0.3]]
+
+    def no_http(*args, **kwargs):
+        raise AssertionError("百炼向量不应走 OpenAI 兼容的 /embeddings 接口")
+
+    monkeypatch.setattr(dashscope_embedding_client, "embed_texts", fake_embed)
+    monkeypatch.setattr(embedding_client.httpx, "post", no_http)
+
+    config = EmbeddingConfig(
+        api_base="https://llm-xxxxxxxx.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+        api_key="sk-bailian",
+        model="text-embedding-v4",
+        dimension=1024,
+    )
+    vectors = embedding_client.embed_texts(["一段文本"], config)
+
+    assert vectors == [[0.1, 0.2, 0.3]]
+    assert captured["texts"] == ["一段文本"]
+    # 交给 SDK 的是解析后的有效配置；地址形态由 SDK 侧换算成 `.../api/v1`
+    assert captured["config"].api_base.endswith("/compatible-mode/v1")
+    assert captured["config"].model == "text-embedding-v4"
+
+
+def test_embed_texts_keeps_openai_compatible_for_other_vendors(monkeypatch):
+    """非百炼地址不受影响：仍走 OpenAI 兼容接口（本次只改百炼这一家）。"""
+    from app.services import dashscope_embedding_client
+
+    def no_delegate(texts, config=None):
+        raise AssertionError("非百炼地址不应转交 DashScope SDK")
+
+    monkeypatch.setattr(dashscope_embedding_client, "embed_texts", no_delegate)
+
+    calls: dict = {}
+
+    class _Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"index": 0, "embedding": [0.5, 0.5]}]}
+
+    def fake_post(url, **kwargs):
+        calls["url"] = url
+        return _Resp()
+
+    monkeypatch.setattr(embedding_client.httpx, "post", fake_post)
+
+    config = EmbeddingConfig(
+        api_base="http://127.0.0.1:9997/v1", api_key="", model="bge-m3", dimension=2
+    )
+    assert embedding_client.embed_texts(["x"], config) == [[0.5, 0.5]]
+    assert calls["url"] == "http://127.0.0.1:9997/v1/embeddings"

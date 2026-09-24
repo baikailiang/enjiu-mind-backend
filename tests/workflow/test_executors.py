@@ -349,6 +349,110 @@ async def test_llm_missing_api_key():
     assert exc_info.value.code == ErrorCode.LLM_CONFIG_ERROR
 
 
+# ---------- 模型中心解析（LLM 节点从模型中心选模型） ----------
+class _FakeDb:
+    """`_center_model_config` 用的最小 Session 替身：scalar 直接返回预置记录。"""
+
+    def __init__(self, record: Any) -> None:
+        self._record = record
+
+    def scalar(self, _stmt: Any) -> Any:
+        return self._record
+
+    def __enter__(self) -> "_FakeDb":
+        return self
+
+    def __exit__(self, *args: Any) -> bool:
+        return False
+
+
+def _patch_center_record(monkeypatch, record: Any) -> None:
+    from app.db import session as session_mod
+
+    monkeypatch.setattr(session_mod, "SessionLocal", lambda: _FakeDb(record))
+
+
+def _center_record(**overrides: Any) -> Any:
+    from types import SimpleNamespace
+
+    kwargs = {
+        "vendor": "cvendor",
+        "model_name": "center-model",
+        "model_type": "llm",
+        "api_base": "https://center.example.com/v1",
+        "api_key": "center-key",
+    }
+    kwargs.update(overrides)
+    return SimpleNamespace(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_llm_resolves_credentials_from_model_center(monkeypatch):
+    """从模型中心选模型的节点（带 model_type）：密钥与接口地址来自登记记录。"""
+    _patch_center_record(monkeypatch, _center_record())
+
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        import json as _json
+
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers["Authorization"]
+        seen["model"] = _json.loads(request.read())["model"]
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    _mock_llm_client(monkeypatch, handler)
+    node = _llm_node(
+        api_key="", api_base="", provider="cvendor", model="center-model", model_type="llm"
+    )
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "hi"})
+    result = await LlmExecutor().execute(build_ctx(node, pool))
+
+    assert seen["auth"] == "Bearer center-key"
+    assert seen["url"].startswith("https://center.example.com/v1")
+    assert seen["model"] == "center-model"
+    assert result.outputs["text"] == "ok"
+
+
+@pytest.mark.asyncio
+async def test_llm_center_miss_falls_back_to_env(monkeypatch):
+    """中心查无记录时不模糊兜底，仍走环境变量 -> 缺密钥的原报错。"""
+    from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
+
+    _patch_center_record(monkeypatch, None)
+    node = _llm_node(
+        api_key="", api_base="", provider="nosuchvendor", model="m", model_type="llm"
+    )
+    with pytest.raises(ClassifiedError, match="API Key") as exc_info:
+        await LlmExecutor().execute(build_ctx(node))
+    assert exc_info.value.code == ErrorCode.LLM_CONFIG_ERROR
+
+
+@pytest.mark.asyncio
+async def test_llm_explicit_key_beats_center(monkeypatch):
+    """节点手填的 api_key 优先于中心记录（api_base 缺省时仍取中心的地址）。"""
+    _patch_center_record(monkeypatch, _center_record())
+
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers["Authorization"]
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
+
+    _mock_llm_client(monkeypatch, handler)
+    node = _llm_node(
+        api_key="test-key", api_base="", provider="cvendor", model="center-model", model_type="llm"
+    )
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "hi"})
+    await LlmExecutor().execute(build_ctx(node, pool))
+
+    assert seen["auth"] == "Bearer test-key"
+    assert seen["url"].startswith("https://center.example.com/v1")
+
+
 # ---------- HTTP（MockTransport） ----------
 def _mock_http_client(monkeypatch, handler):
     from app.core.workflow_engine.executors import http as http_mod

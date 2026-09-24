@@ -20,6 +20,7 @@ from typing import Any, Optional
 import httpx
 
 from app.core.config import settings
+from app.services import dashscope_client, volces_client, zhipu_client
 
 log = logging.getLogger(__name__)
 
@@ -46,12 +47,14 @@ VENDORS: dict[str, Vendor] = {
     "doubao": Vendor(
         "doubao", "火山豆包", "https://ark.cn-beijing.volces.com/api/v3"
     ),
-    "openai": Vendor("openai", "OpenAI", "https://api.openai.com/v1"),
     "deepseek": Vendor("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
     # 国内站；国际站是 https://api.moonshot.ai/v1，两边的密钥不通用
     "moonshot": Vendor("moonshot", "月之暗面 Kimi", "https://api.moonshot.cn/v1"),
     "hunyuan": Vendor(
-        "hunyuan", "腾讯混元", "https://api.hunyuan.cloud.tencent.com/v1"
+        # 走腾讯 TokenHub（MaaS 统一网关）的 OpenAI 兼容端点；模型 ID 与官方一致
+        # （hy3 / hy4-preview / hy-vision-2.0-instruct / hunyuan-t1-vision-20250916 /
+        # hunyuan-turbos-vision-video-20250728），鉴权用 Bearer API Key
+        "hunyuan", "腾讯混元", "https://tokenhub.tencentmaas.com/v1"
     ),
     "siliconflow": Vendor(
         "siliconflow", "硅基流动", "https://api.siliconflow.cn/v1"
@@ -112,44 +115,54 @@ def normalize_model(value: object) -> str:
     return value.strip()[:MAX_MODEL_LEN]
 
 
-def resolve_vendor(vendor: object, *, model: object = None) -> VendorConfig:
-    """厂商标识 -> 完整配置。配置项按 VLM_<厂商>_ 前缀取，缺项留空由 is_ready 判定。
+def resolve_vendor(
+    vendor: object, *, model: object = None, record: object = None
+) -> VendorConfig:
+    """厂商标识 -> 完整配置。
 
-    model 是导入向导选中的模型名（advanced.vlmModel，见「解析策略 -> 视觉 -> 视觉模型」）：
-    给了就用它，没给才回落服务端为该厂商配置的那个。凭据始终来自服务端配置——
-    向导只决定用哪一个模型，不携带密钥，所以换个模型不需要在服务端改配置。
+    **凭据只认模型中心登记的那条记录**（`record`，即 `AiModel`）：接口地址、密钥、
+    模型名都取记录里用户填的值 —— 用户在「模型中心 → 视觉理解」里填的就是要用的，
+    不再读 `VLM_<厂商>_*` 环境变量（那几组字段现在只服务于工作流 LLM 节点自己的
+    环境变量兜底，与知识库这条链路无关）。
+
+    记录里没填接口地址时回落厂商内置地址（`VENDORS` 里的 base）；没给 record
+    就视为未配置，由 `is_ready` 判定，上层跳过画面理解。
+
+    `model` 是导入向导选的模型名（advanced.vlmModel）：给了就用它，没给才用记录里的
+    模型名。
     """
     key = normalize_vendor(vendor)
     meta = VENDORS[key]
-    prefix = f"VLM_{key.upper()}_"
-    api_base = str(getattr(settings, prefix + "API_BASE", "") or "").strip()
     return VendorConfig(
         key=key,
         label=meta.label,
-        api_base=api_base or meta.api_base,
-        model=normalize_model(model)
-        or str(getattr(settings, prefix + "MODEL", "") or "").strip(),
-        api_key=str(getattr(settings, prefix + "API_KEY", "") or "").strip(),
+        api_base=str(getattr(record, "api_base", "") or "").strip() or meta.api_base,
+        model=normalize_model(model) or normalize_model(getattr(record, "model_name", "")),
+        api_key=str(getattr(record, "api_key", "") or "").strip(),
     )
 
 
-def is_configured(vendor: object, *, model: object = None) -> bool:
-    """这家厂商配齐了没有。没配齐时上层跳过画面理解，只做文案。"""
-    return resolve_vendor(vendor, model=model).is_ready
+def is_configured(
+    vendor: object, *, model: object = None, record: object = None
+) -> bool:
+    """这家厂商配齐了没有（地址 + 密钥 + 模型名都有）。没配齐时上层跳过画面理解，只做文案。
+
+    record 是模型中心登记的那条视觉模型记录 —— 凭据只从它来，不读环境变量。
+    """
+    return resolve_vendor(vendor, model=model, record=record).is_ready
 
 
 def missing_settings(config: VendorConfig) -> list[str]:
-    """这家厂商还缺哪些服务端配置项，用于把「为什么跳过」写清楚。
+    """这条配置还缺哪几项，用于把「为什么跳过」写清楚。
 
-    向导能选模型但不带凭据，所以缺的可能是密钥、模型，或者两者都缺——写死成
-    「缺 API_KEY 与 MODEL」会在向导已经选了模型时骗人。
+    凭据只从模型中心登记记录来，所以缺的就是「记录里没填 API Key / 模型名」，
+    这里给人话的项名，由调用方拼进「请到模型中心登记」的提示里。
     """
-    prefix = f"VLM_{config.key.upper()}_"
     missing: list[str] = []
     if not config.api_key:
-        missing.append(prefix + "API_KEY")
+        missing.append("API Key")
     if not config.model:
-        missing.append(prefix + "MODEL")
+        missing.append("模型名")
     return missing
 
 
@@ -230,10 +243,13 @@ def describe_frames(
     vendor: object = None,
     prompt: Optional[str] = None,
     model: object = None,
+    record: object = None,
 ) -> str:
     """把若干帧描述成一段中文文字。
 
-    model 是向导选的模型名，留空则用服务端为该厂商配置的那个。
+    model 是向导选的模型名，留空则用模型中心记录里的模型名、再不然用服务端为该厂商
+    配置的那个；record 是模型中心登记的那条视觉模型记录，给了就用它填的接口地址与
+    密钥（用户不用去配 .env）。
 
     调的是公网接口，抖一下很常见，所以带几次重试（VLM_MAX_RETRIES）；
     重试用完仍失败就把异常抛给调用方，由它决定是跳过这个窗口还是让任务失败。
@@ -241,18 +257,63 @@ def describe_frames(
     if not frame_paths:
         raise RuntimeError("没有帧可以描述")
 
-    config = resolve_vendor(vendor, model=model)
+    config = resolve_vendor(vendor, model=model, record=record)
     if not config.is_ready:
         raise RuntimeError(
-            f"{config.label} 的画面理解没配齐：请设置 "
-            + " 与 ".join(missing_settings(config))
+            f"{config.label} 的画面理解没配齐（缺 "
+            + "、".join(missing_settings(config))
+            + "）：请在「模型中心 → 视觉理解」登记该厂商的视觉模型并填写 API Key"
         )
 
-    payload = _build_payload(config, frame_paths, prompt or settings.VLM_PROMPT)
+    # 阿里云百炼（aliyuncs.com —— 登记成 `.../api/v1` 或 `.../compatible-mode/v1`
+    # 都一样）走 DashScope SDK 的多模态路径；智谱端点（open.bigmodel.cn）走智谱
+    # SDK；火山端点（ark.cn-beijing.volces.com）走火山 Ark SDK（responses API）；
+    # 其余厂商仍用下面的 OpenAI 请求。按地址判断，不硬编码厂商。
+    use_dashscope = dashscope_client.is_dashscope_base(config.api_base)
+    use_zhipu = (not use_dashscope) and zhipu_client.is_zhipu_base(config.api_base)
+    use_volces = (
+        (not use_dashscope)
+        and (not use_zhipu)
+        and volces_client.is_volces_base(config.api_base)
+    )
+    prompt_text = prompt or settings.VLM_PROMPT
+    payload = (
+        None
+        if (use_dashscope or use_zhipu or use_volces)
+        else _build_payload(config, frame_paths, prompt_text)
+    )
     attempts = max(0, settings.VLM_MAX_RETRIES) + 1
     for attempt in range(1, attempts + 1):
         try:
-            text = _request(config, payload)
+            if use_dashscope:
+                text = dashscope_client.multimodal_describe(
+                    frame_paths,
+                    prompt_text,
+                    model=config.model,
+                    api_key=config.api_key,
+                    api_base=config.api_base,
+                    max_tokens=settings.VLM_MAX_TOKENS,
+                )
+            elif use_zhipu:
+                text = zhipu_client.multimodal_describe(
+                    frame_paths,
+                    prompt_text,
+                    model=config.model,
+                    api_key=config.api_key,
+                    api_base=config.api_base,
+                    max_tokens=settings.VLM_MAX_TOKENS,
+                )
+            elif use_volces:
+                text = volces_client.multimodal_describe(
+                    frame_paths,
+                    prompt_text,
+                    model=config.model,
+                    api_key=config.api_key,
+                    api_base=config.api_base,
+                    max_tokens=settings.VLM_MAX_TOKENS,
+                )
+            else:
+                text = _request(config, payload)
             log.debug(
                 "画面理解成功：厂商=%s 模型=%s 帧数=%d 描述长度=%d",
                 config.key,

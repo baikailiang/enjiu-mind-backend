@@ -1,6 +1,7 @@
 """
 FastAPI 应用入口。
 """
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -10,6 +11,20 @@ from app import __version__
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.errors import install_error_handling
+
+# 让本项目的 log.info 真的打出来。
+#
+# 不能靠 logging.basicConfig：uvicorn 启动时已经给 root 装了 handler，
+# basicConfig 检测到已有 handler 就**直接返回**（空操作），root 的级别仍是
+# uvicorn 默认的 WARNING —— 于是所有 log.info 被静默丢掉，排查时「一行日志都没有」。
+# 这里只把 app.* 这一支调到 INFO，不动 uvicorn 自己的 handler 与格式。
+logging.getLogger("app").setLevel(logging.INFO)
+if not logging.getLogger().handlers:
+    # 用脚本直接跑（没有 uvicorn）时 root 没有任何 handler，日志同样会丢
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
 
 
 @asynccontextmanager

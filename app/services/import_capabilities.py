@@ -62,6 +62,19 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "description": "固定长度分块的重叠字符数，最多取分段长度的一半（超出按一半处理）。",
     },
     {
+        "key": "enable_kg",
+        "status": "implemented",
+        "value_type": "boolean",
+        "default": False,
+        "applies_to": ["document", "image", "audio", "video"],
+        "description": "导入完成后用大模型抽取知识图谱（文档正文 / 图片 OCR /"
+                       "音视频转写文本均可参与）。",
+        "limitations": (
+            "需要「模型中心 → 深度思考」有启用的模型；会消耗额外 Token 与解析时间。"
+            "图谱抽取失败不影响文档解析与向量化。"
+        ),
+    },
+    {
         "key": "advanced.imageParse",
         "status": "implemented",
         "value_type": "string_list",

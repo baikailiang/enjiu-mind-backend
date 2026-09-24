@@ -65,6 +65,10 @@ def to_document(
     end_ms: int = 0,
     speakers: str = "",
     section: str = "",
+    tenant_id: int = 0,
+    owner_id: int = 0,
+    scope_id: int = 0,
+    visibility: str = "PUBLIC_TENANT",
 ) -> Document:
     """按 Milvus 的字段口径造一个待入库的 Document。
 
@@ -83,6 +87,10 @@ def to_document(
         text=text,
         speakers=speakers,
         section=section,
+        tenant_id=tenant_id,
+        owner_id=owner_id,
+        scope_id=scope_id,
+        visibility=visibility,
     )
     return row_to_document(row)
 

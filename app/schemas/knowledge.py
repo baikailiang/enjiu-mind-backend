@@ -33,6 +33,14 @@ class KnowledgeBaseCreate(BaseModel):
         description="本库使用的向量模型（模型中心里启用中的向量模型）；创建时必选，"
         "缺失会被服务层拦下（见 knowledge_service._validate_embedding_model）",
     )
+    # 可见范围（可选，默认全校公开 = 升级前的行为）。旧客户端不传即兼容
+    scope_type: Optional[str] = Field(
+        default=None, max_length=32, description="范围类型：tenant/college/department/class/team"
+    )
+    scope_id: Optional[int] = Field(default=None, ge=1, description="范围组织 ID")
+    visibility: Optional[str] = Field(
+        default=None, max_length=16, description="PUBLIC_TENANT/SCOPE/PRIVATE"
+    )
 
     _strip_name = field_validator("name", "description")(_strip_required)
 
@@ -70,6 +78,15 @@ class KnowledgeBase(BaseModel):
     deleted_at: Optional[datetime]
     created_at: datetime
     updated_at: datetime
+
+    # ── 多租户权限元数据（读取侧可见；旧数据由回填补齐）
+    tenant_id: Optional[int] = None
+    scope_type: Optional[str] = None
+    scope_id: Optional[int] = None
+    owner_id: Optional[int] = None
+    visibility: Optional[str] = None
+    # 当前用户能否编辑/删除（owner 或管理员）；由接口层按钥匙包填充
+    can_manage: bool = False
 
     model_config = ConfigDict(from_attributes=True)
 

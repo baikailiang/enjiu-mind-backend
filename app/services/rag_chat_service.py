@@ -1,0 +1,339 @@
+"""多模态 RAG 问答服务：召回 -> Citation 组装 -> 引用注入 -> 流式作答。
+
+只做只读检索与提示词组装，不碰任何入库链路（向量写入仍在 worker 的导入路径里）。
+检索复用 `app/haystack/pipelines.search`（它再走 `milvus_client.search`），
+作答复用 workflow 引擎的 `chat_completion` 流式调用（含三家 SDK 分支与
+OpenAI 兼容 SSE 解析），本模块只负责把两边接起来并补齐 Citation 协议。
+
+返回给前端的 `media_url` 是相对路径（`/api/v1/chat/media/{task_id}`）：播放地址
+由前端拼上 API 站点地址与一次性携带的 JWT query 参数——后端不知道自己的公网
+地址，token 也不该经后端日志中转。
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.models.ai_model import MODEL_TYPE_LLM
+from app.services import ai_model_service, vlm_client
+
+log = logging.getLogger(__name__)
+
+# 媒体播放地址前缀（相对路径，前端拼接站点地址与鉴权 token）
+MEDIA_URL_PREFIX = "/api/v1/chat/media"
+
+# 无命中 / 无可用资料时的兜底话术：直接短路返回，绝不带着空上下文去问大模型
+NO_SOURCE_REPLY = (
+    "知识库中没有检索到与这个问题相关的内容。\n\n"
+    "可以尝试：\n1. 换个说法或用更具体的关键词描述问题；\n"
+    "2. 确认相关文档已经导入并完成向量化；\n"
+    "3. 在上方切换到正确的知识库再提问。"
+)
+
+_MEDIA_DOC_TYPES = frozenset({"audio", "video"})
+_PDF_SUFFIX = ".pdf"
+
+# 文件扩展名 -> MIME 类型。媒体端点按它 inline 返回，浏览器才能直接播放；
+# 认不出的扩展名一律按二进制流返回（浏览器自己嗅探）
+MIME_BY_SUFFIX: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".flv": "video/x-flv",
+    ".wmv": "video/x-ms-wmv",
+    ".mp3": "audio/mpeg",
+    ".wav": "audio/wav",
+    ".m4a": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".wma": "audio/x-ms-wma",
+}
+
+
+@dataclass
+class SourceReference:
+    """一条引用源的标准元数据（前端角标、溯源面板、播放器都吃这个结构）。"""
+
+    chunk_id: str
+    doc_id: str
+    doc_name: str
+    doc_type: str  # 'text' | 'pdf' | 'audio' | 'video'
+    score: float
+    snippet: str
+    # 文本 / 文档特有（page_number 现有分块没有，恒为 None，前端降级用 section）
+    page_number: Optional[int] = None
+    paragraph_index: Optional[int] = None
+    section: str = ""
+    # 音视频特有
+    media_url: Optional[str] = None
+    start_time: Optional[float] = None
+    end_time: Optional[float] = None
+    formatted_time: Optional[str] = None
+    # 补充信息
+    content_kind: str = ""
+    speakers: str = ""
+    kb_id: Optional[int] = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chunk_id": self.chunk_id,
+            "doc_id": self.doc_id,
+            "doc_name": self.doc_name,
+            "doc_type": self.doc_type,
+            "score": self.score,
+            "snippet": self.snippet,
+            "page_number": self.page_number,
+            "paragraph_index": self.paragraph_index,
+            "section": self.section,
+            "media_url": self.media_url,
+            "start_time": self.start_time,
+            "end_time": self.end_time,
+            "formatted_time": self.formatted_time,
+            "content_kind": self.content_kind,
+            "speakers": self.speakers,
+            "kb_id": self.kb_id,
+        }
+
+
+def format_timecode(seconds: Optional[float]) -> Optional[str]:
+    """秒数 -> `MM:SS` / `H:MM:SS` 标签（向下取整：125.5s 显示 02:05）。
+
+    非法输入返回 None。
+    """
+    if seconds is None:
+        return None
+    try:
+        total = max(0, int(float(seconds)))
+    except (TypeError, ValueError):
+        return None
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def doc_type_of(media_type: Optional[str], filename: str) -> str:
+    """Milvus 的 media_type -> 前端展示的 doc_type。
+
+    document 按扩展名细分成 pdf / text（pdf 能显示页码占位、text 显示段落），
+    image（OCR 文本）并入 text。
+    """
+    if media_type in _MEDIA_DOC_TYPES:
+        return str(media_type)
+    if filename and filename.lower().endswith(_PDF_SUFFIX):
+        return "pdf"
+    return "text"
+
+
+def _as_float(value: Any) -> Optional[float]:
+    try:
+        if value is None:
+            return None
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def hit_to_source(hit: dict[str, Any]) -> SourceReference:
+    """Milvus 命中行 -> 标准 SourceReference。
+
+    对存量数据容错：时间戳缺失 / 为 0 时 start_time 保持 None，前端从 00:00
+    开始播放或退化为纯文本卡片；score 缺失按 0 处理。
+    """
+    media_type = str(hit.get("media_type") or "document")
+    filename = str(hit.get("filename") or "未知文件")
+    task_id = str(hit.get("task_id") or "")
+    chunk_index = hit.get("chunk_index")
+
+    start_time = _as_float(hit.get("start_time"))
+    end_time = _as_float(hit.get("end_time"))
+    # 文档命中的 start_ms/end_ms 恒为 0：那不是时间点，别发给前端造成「可跳转」的错觉
+    is_media = media_type in _MEDIA_DOC_TYPES
+    if not is_media:
+        start_time, end_time = None, None
+
+    media_url = f"{MEDIA_URL_PREFIX}/{task_id}" if (is_media and task_id) else None
+    snippet = str(hit.get("text") or "")
+    snippet_chars = max(100, settings.RAG_CHAT_SNIPPET_CHARS)
+    if len(snippet) > snippet_chars:
+        snippet = snippet[:snippet_chars] + "…"
+
+    start_label = format_timecode(start_time)
+    end_label = format_timecode(end_time)
+    formatted_time = (
+        f"{start_label} - {end_label}"
+        if start_label and end_label
+        else (start_label if start_label else None)
+    )
+
+    return SourceReference(
+        chunk_id=str(hit.get("id") or f"{task_id}:{chunk_index}"),
+        doc_id=task_id,
+        doc_name=filename,
+        doc_type=doc_type_of(media_type, filename),
+        score=round(_as_float(hit.get("score")) or 0.0, 4),
+        snippet=snippet,
+        # 现有分块没有页码（docling 只给标题路径），显式给 None 让前端走降级展示
+        page_number=None,
+        paragraph_index=int(chunk_index) if isinstance(chunk_index, (int, float)) else None,
+        section=str(hit.get("section") or ""),
+        media_url=media_url,
+        start_time=start_time if is_media else None,
+        end_time=end_time if is_media else None,
+        formatted_time=formatted_time if is_media else None,
+        content_kind=str(hit.get("content_kind") or ""),
+        speakers=str(hit.get("speakers") or ""),
+        kb_id=hit.get("kb_id"),
+    )
+
+
+def retrieve_hits(
+    query: str,
+    *,
+    kb_id: Optional[int] = None,
+    task_ids: Optional[list[str]] = None,
+    top_k: Optional[int] = None,
+    embedding_config: Any = None,
+    permission: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """向量检索（同步，端点里放线程池跑）。失败抛异常，由端点转 SSE error 事件。
+
+    permission 是当前用户钥匙包拼出的 Milvus 前置过滤表达式（Pre-filtering，
+    相似度计算前就剪掉无权数据）；None 仅用于内部维护场景。
+    """
+    from app.haystack.pipelines import search as haystack_search
+
+    return haystack_search(
+        query,
+        top_k=top_k if top_k is not None else settings.RAG_TOP_K,
+        kb_id=kb_id,
+        task_ids=task_ids,
+        embedding_config=embedding_config,
+        permission=permission,
+    )
+
+
+def resolve_kb_embedding(db: Session, kb_id: Optional[int]) -> Any:
+    """检索向量必须与库里的同源：按知识库解析向量模型配置，None 走 settings 兜底。"""
+    if kb_id is None:
+        return None
+    try:
+        record = ai_model_service.resolve_kb_embedding_model(db, kb_id)
+    except Exception:  # noqa: BLE001 - 知识库查不到时按默认向量配置检索
+        log.warning("解析知识库向量模型失败，按默认配置检索：kb_id=%s", kb_id, exc_info=True)
+        return None
+    if record is None:
+        return None
+    from app.services.embedding_client import config_from_model
+
+    return config_from_model(record)
+
+
+def resolve_chat_llm(db: Session):
+    """问答作答的大模型：模型中心「深度思考」记录 -> LlmConfig。
+
+    与 RAG_LLM_MODEL 的匹配规则一致（指定模型名优先，其次默认记录）。
+    返回 workflow 引擎的 LlmConfig，直接喂给它的 chat_completion。
+    """
+    from app.core.workflow_engine.executors.llm import LlmConfig
+
+    record = ai_model_service.resolve_registered_model(
+        db, MODEL_TYPE_LLM, model_name=settings.RAG_LLM_MODEL.strip() or None
+    )
+    if record is None:
+        raise RuntimeError(
+            "模型中心里没有可用的大语言模型：请到「模型中心 → 深度思考」登记一个并设为默认"
+        )
+    vendor = vlm_client.resolve_vendor(
+        record.vendor, model=record.model_name, record=record
+    )
+    if not vendor.is_ready:
+        missing = "、".join(vlm_client.missing_settings(vendor))
+        raise RuntimeError(
+            f"模型中心登记的「{record.name}」不完整（缺 {missing}），请先在模型中心补全"
+        )
+    return LlmConfig(
+        provider=vendor.key,
+        model=vendor.model,
+        api_base=vendor.api_base,
+        api_key=vendor.api_key,
+    )
+
+
+# 引用注入协议：回答里的 [n] 必须能对回资料编号
+_CITATION_ANCHOR_RE = re.compile(r"\[(\d{1,2})\]")
+
+SYSTEM_PROMPT = """你是企业知识库的多模态问答助手。请只依据下面编号的参考资料回答问题。
+
+回答规则：
+1. 只用参考资料作答，资料里没有的就直说「资料里没有提到」，不要编造。
+2. 在陈述对应事实的句末标注引用序号，格式如「实训项目共 12 个[1]」；引用序号必须与参考资料编号一致，不要凭空编序号。
+3. 参考资料里的音视频片段带有时间点，回答时可以自然引用（如「在 03:25 处讲到…[2]」）。
+4. 用中文回答，条理清晰；能分点就分点，不要输出与问题无关的客套。
+5. 不要在回答末尾重复罗列来源清单（界面上会单独展示）。"""
+
+
+def build_context_block(sources: list[SourceReference]) -> str:
+    """把引用源编号拼成资料块。编号即角标序号，两端协议的唯一约定。"""
+    lines: list[str] = []
+    for index, source in enumerate(sources, start=1):
+        if source.doc_type in _MEDIA_DOC_TYPES:
+            kind = "视频片段" if source.doc_type == "video" else "音频片段"
+            origin = f"{kind} {source.formatted_time}" if source.formatted_time else kind
+        elif source.page_number:
+            origin = f"第 {source.page_number} 页"
+        elif source.section:
+            origin = f"章节「{source.section}」"
+        else:
+            origin = "文档"
+        speaker = f"（说话人：{source.speakers}）" if source.speakers else ""
+        lines.append(
+            f"[{index}] 来源：{source.doc_name}（{origin}）{speaker}\n内容：{source.snippet}"
+        )
+    return "\n\n".join(lines)
+
+
+def build_llm_messages(
+    query: str,
+    sources: list[SourceReference],
+    history: Optional[list[dict[str, str]]] = None,
+) -> list[dict[str, str]]:
+    """组装 chat/completions 的 messages：system + 截断的历史 + 带编号资料的问题。"""
+    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    recent = (history or [])[-settings.RAG_CHAT_HISTORY_TURNS * 2 :]
+    for turn in recent:
+        role = str(turn.get("role") or "")
+        content = str(turn.get("content") or "").strip()
+        if role in {"user", "assistant"} and content:
+            messages.append({"role": role, "content": content[:2000]})
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                f"参考资料：\n{build_context_block(sources)}\n\n"
+                f"问题：{query}\n请依据参考资料回答，并按规则标注引用序号。"
+            ),
+        }
+    )
+    return messages
+
+
+def extract_citation_ids(answer: str, source_count: int) -> list[int]:
+    """从回答里抽出实际引用的序号（去重保序），供前端校验角标有效性。"""
+    seen: list[int] = []
+    for match in _CITATION_ANCHOR_RE.finditer(answer or ""):
+        number = int(match.group(1))
+        if 1 <= number <= source_count and number not in seen:
+            seen.append(number)
+    return seen

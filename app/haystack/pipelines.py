@@ -26,35 +26,13 @@ from app.haystack.components import (
     MediaParser,
     MilvusMediaRetriever,
     MilvusMediaWriter,
+    VendorChatGenerator,
 )
-from app.services import vlm_client
+from app.models.ai_model import MODEL_TYPE_LLM
+from app.services import ai_model_service, vlm_client
 from app.services.embedding_client import EmbeddingConfig
 
 log = logging.getLogger(__name__)
-
-# 各厂商的默认文本模型（RAG 作答用，与画面理解的视觉模型不是一个）。
-# 都是 OpenAI 兼容的 chat/completions 接口，所以地址与密钥直接复用 vlm_client 的厂商配置。
-#
-# 取值一律选各家的「性价比 / 均衡」那一档，不选旗舰：RAG 是每次提问都要走一遍的
-# 高频路径，默认值该偏成本。要用旗舰的把模型名配到 RAG_LLM_MODEL，那个优先。
-#
-# 这张表和模型中心的厂商目录（`services/model_catalog.VENDOR_MODELS`）是两套东西：
-# 目录管的是「界面上让用户挑哪些」，这里管的是「没配 RAG_LLM_MODEL 时用哪个」。
-# 但模型名得是真实可用的，所以目录里的清单换代时这里要跟着看一眼——之前就是漏了
-# 这一步，目录已经换到新一代、这里还留着 qwen-plus / glm-4-plus 那批老名字。
-#
-# 只列这几家：其余厂商（deepseek / moonshot / minimax / baidu 等）保持「没有默认值」
-# 的现状，走 resolve_llm 里那句报错提示用户显式配 RAG_LLM_MODEL。给它们凭空塞一个
-# 默认值会把「没配」这件事悄悄咽掉，不在这次要修的问题里。
-DEFAULT_LLM_MODELS = {
-    "qwen": "qwen3.7-plus",
-    "zhipu": "glm-4.7",
-    # 豆包过去只能填控制台里的推理接入点 ID，现在 seed 系列有通用模型名了
-    "doubao": "doubao-seed-2-1-turbo",
-    # OpenAI 已从模型中心的深度思考 / 视觉理解目录里摘掉，但那只是界面上不再让用户
-    # 新选；存量部署可能仍把 RAG 指向 OpenAI，所以这里的默认值保留
-    "openai": "gpt-4o-mini",
-}
 
 RAG_PROMPT_TEMPLATE = """你是企业知识库的问答助手。请只依据下面提供的资料回答问题。
 
@@ -200,6 +178,7 @@ def search(
     content_kinds: Optional[Sequence[str]] = None,
     task_ids: Optional[Sequence[str]] = None,
     embedding_config: Optional[EmbeddingConfig] = None,
+    permission: Optional[str] = None,
 ) -> list[dict]:
     """检索：返回命中列表，音视频项带 start_time（秒）。
 
@@ -217,35 +196,48 @@ def search(
     result = pipeline.run(
         {
             "text_embedder": {"text": query},
-            "retriever": {"task_ids": list(task_ids) if task_ids else None},
+            "retriever": {
+                "task_ids": list(task_ids) if task_ids else None,
+                "permission": permission,
+            },
         }
     )
     documents = result.get("retriever", {}).get("documents", [])
     return [hit_to_dict(doc) for doc in documents]
 
 
-def resolve_llm() -> tuple[str, str, str, str]:
-    """解析 RAG 作答用的大模型配置，返回（厂商标识，厂商名，接口地址，模型）。
+def resolve_llm(db: Optional[Any] = None) -> "vlm_client.VendorConfig":
+    """解析 RAG 作答用的大模型配置，返回模型中心那条记录对应的完整厂商配置。
 
-    地址与密钥复用画面理解那套厂商配置（同一个平台、同一个 key，
-    OpenAI 兼容接口），只有模型名单独配——文本模型和视觉模型不是一个。
+    **只认模型中心登记的大语言模型记录**：默认记录优先，其次按 `RAG_LLM_MODEL`
+    指定的模型名匹配；接口地址、密钥、模型名都取记录里用户填的值。没有可用记录就
+    直接报错，不再回落环境变量 —— 终端用户不可能去配 `.env`，凭据只该来自模型中心。
+
+    返回 `vlm_client.VendorConfig`（key / label / api_base / model / api_key）：
+    生成环节要按地址路由到厂商 SDK，所以除了展示用的 label，密钥也必须一并带出去。
+
+    db 是 SQLAlchemy Session（这里不 import 其类型，避免 haystack 模块依赖 ORM）。
     """
-    vendor_key = vlm_client.normalize_vendor(
-        settings.RAG_LLM_VENDOR or settings.VLM_VENDOR
+    if db is None:
+        raise RuntimeError(
+            "RAG 作答要读模型中心登记的大语言模型记录，但调用方没有传 db"
+        )
+    record = ai_model_service.resolve_registered_model(
+        db, MODEL_TYPE_LLM, model_name=settings.RAG_LLM_MODEL.strip() or None
     )
-    vendor = vlm_client.resolve_vendor(vendor_key)
-    model = settings.RAG_LLM_MODEL.strip() or DEFAULT_LLM_MODELS.get(vendor_key, "")
-    if not vendor.api_key:
+    if record is None:
         raise RuntimeError(
-            f"未配置 {vendor.label} 的密钥，无法做 RAG 作答："
-            f"请设置 VLM_{vendor_key.upper()}_API_KEY"
+            "模型中心里没有可用的大语言模型：请到「模型中心 → 深度思考」登记一个并设为默认"
         )
-    if not model:
+    vendor = vlm_client.resolve_vendor(
+        record.vendor, model=record.model_name, record=record
+    )
+    if not vendor.is_ready:
         raise RuntimeError(
-            f"{vendor.label} 没有默认文本模型，请把模型名（豆包填推理接入点 ID）"
-            f"配到 RAG_LLM_MODEL"
+            f"模型中心登记的「{record.name}」不完整"
+            f"（缺 {'、'.join(vlm_client.missing_settings(vendor))}），请先在模型中心补全"
         )
-    return vendor_key, vendor.label, vendor.api_base, model
+    return vendor
 
 
 def build_rag_pipeline(
@@ -255,17 +247,16 @@ def build_rag_pipeline(
     media_types: Optional[Sequence[str]] = None,
     content_kinds: Optional[Sequence[str]] = None,
     template: Optional[str] = None,
+    db: Optional[Any] = None,
 ) -> Pipeline:
     """搭 RAG 流水线：检索 -> 拼提示词 -> 大模型作答。
 
-    生成用 Haystack 自带的 OpenAIGenerator，但地址指向配置的国内厂商——
-    通义千问 / 智谱 / 豆包 / OpenAI 的 chat/completions 都是这套协议。
+    生成环节用 `VendorChatGenerator`：它按接口地址路由——阿里云百炼一律走
+    DashScope SDK（模型中心给百炼登记的地址是 SDK 原生端点 `.../api/v1`，
+    拼 `/chat/completions` 会得到非法 URL），智谱 / 火山走各自 SDK，其余
+    OpenAI 兼容厂商才用 Haystack 自带的生成器。
     """
-    from haystack.components.generators import OpenAIGenerator
-    from haystack.utils import Secret
-
-    vendor_key, label, api_base, model = resolve_llm()
-    vendor = vlm_client.resolve_vendor(vendor_key)
+    vendor = resolve_llm(db)
 
     pipeline = build_query_pipeline(
         top_k=top_k, kb_id=kb_id, media_types=media_types, content_kinds=content_kinds
@@ -279,20 +270,17 @@ def build_rag_pipeline(
     )
     pipeline.add_component(
         "llm",
-        OpenAIGenerator(
-            # 密钥来自 .env（pydantic-settings），不一定在进程环境变量里，
-            # 所以用 from_token 而不是 from_env_var。代价是这条流水线不能 to_dict()
-            # 序列化——Haystack 拒绝把明文 token 写进配置，这里也不需要序列化
-            api_key=Secret.from_token(vendor.api_key),
-            api_base_url=api_base,
-            model=model,
+        VendorChatGenerator(
+            api_base=vendor.api_base,
+            api_key=vendor.api_key,
+            model=vendor.model,
+            max_tokens=settings.RAG_MAX_TOKENS,
             timeout=float(settings.RAG_TIMEOUT),
-            generation_kwargs={"max_tokens": settings.RAG_MAX_TOKENS},
         ),
     )
     pipeline.connect("retriever.documents", "prompt_builder.documents")
     pipeline.connect("prompt_builder.prompt", "llm.prompt")
-    log.info("RAG 流水线已就绪：厂商=%s 模型=%s", label, model)
+    log.info("RAG 流水线已就绪：厂商=%s 模型=%s", vendor.label, vendor.model)
     return pipeline
 
 
@@ -304,6 +292,7 @@ def answer(
     media_types: Optional[Sequence[str]] = None,
     content_kinds: Optional[Sequence[str]] = None,
     task_ids: Optional[Sequence[str]] = None,
+    db: Optional[Any] = None,
 ) -> dict:
     """RAG 问答：返回 {答案, 命中来源}。
 
@@ -311,7 +300,11 @@ def answer(
     前端可以把答案里引用的时间点做成可点击的跳转。
     """
     pipeline = build_rag_pipeline(
-        top_k=top_k, kb_id=kb_id, media_types=media_types, content_kinds=content_kinds
+        top_k=top_k,
+        kb_id=kb_id,
+        media_types=media_types,
+        content_kinds=content_kinds,
+        db=db,
     )
     result = pipeline.run(
         {

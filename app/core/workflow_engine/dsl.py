@@ -128,8 +128,13 @@ class GraphSpec:
         }
 
 
-def parse_graph(dsl: Optional[dict[str, Any]]) -> GraphSpec:
-    """把原始 DSL dict 解析为 GraphSpec，失败抛 WorkflowDSLError。"""
+def parse_graph(dsl: Optional[dict[str, Any]], *, require_node_config: bool = True) -> GraphSpec:
+    """把原始 DSL dict 解析为 GraphSpec，失败抛 WorkflowDSLError。
+
+    require_node_config=False 时**只跳过逐节点的配置完整性检查**（如「LLM 未配置模型」），
+    结构校验、开始节点数量、连线方向/分支端点、成环检测全部照常执行。
+    这个开关只给「写草稿」用，详见 validate_graph 的说明。
+    """
     if not isinstance(dsl, dict):
         raise WorkflowDSLError("图 DSL 必须是对象")
 
@@ -197,12 +202,22 @@ def parse_graph(dsl: Optional[dict[str, Any]]) -> GraphSpec:
         end_ids=end_ids,
         features=dsl.get("features") or {},
     )
-    validate_graph(graph)
+    validate_graph(graph, require_node_config=require_node_config)
     return graph
 
 
-def validate_graph(graph: GraphSpec) -> None:
-    """结构之外的语义校验：方向、sourceHandle 合法性、环。"""
+def validate_graph(graph: GraphSpec, *, require_node_config: bool = True) -> None:
+    """结构之外的语义校验：方向、sourceHandle 合法性、节点配置完整性、环。
+
+    require_node_config=False 只用于**保存草稿**：编辑中的图必然存在「刚拖进来还没配好」
+    的节点（知识库检索、迭代、变量赋值、文档提取…），若要求配全才能落库，
+    自动保存会持续失败、草稿永远存不下去，用户刷新页面就丢工作。
+    注意这里**只放行节点配置**这一项 —— 开始节点数量、连线方向、分支端点、成环
+    这些结构性规则一律照旧执行，保证存进库的草稿始终是可解析的合法结构。
+
+    运行（runner.parse_graph）与发布（publish_workflow）必须用默认的 True，
+    否则没配好的图会被真的跑起来。
+    """
     for e in graph.edges:
         src, dst = graph.node(e.source), graph.node(e.target)
         if dst.type == "start":
@@ -224,8 +239,9 @@ def validate_graph(graph: GraphSpec) -> None:
                     f"分类节点 {src.id} 的连线分支 {e.source_handle!r} 不存在（可用：{sorted(valid_handles)}）"
                 )
 
-    for node in graph.nodes.values():
-        _validate_node_config(node)
+    if require_node_config:
+        for node in graph.nodes.values():
+            _validate_node_config(node)
 
     cycle = detect_cycle(graph)
     if cycle:
@@ -235,7 +251,14 @@ def validate_graph(graph: GraphSpec) -> None:
 def _validate_node_config(node: NodeSpec) -> None:
     """节点配置的最小校验（执行前的早期失败）。"""
     data = node.data
-    if node.type == "llm":
+    if node.type == "start":
+        # trigger 显式为 null = 「还没选触发方式」（新建工作流的初始态，与前端
+        # startTriggerOf 的约定一致）。这里只在发布/运行（require_node_config=True）
+        # 时拦截：触发方式都没定的图跑起来没有意义；保存草稿不走这条路，
+        # 字段缺省的老工作流也按「用户输入」处理，不受影响。
+        if data.get("trigger", "user_input") is None:
+            raise WorkflowDSLError(f"开始节点 {node.id} 尚未选择触发方式")
+    elif node.type == "llm":
         if not str(data.get("model") or "").strip():
             raise WorkflowDSLError(f"LLM 节点 {node.id} 未配置模型")
     elif node.type == "code":

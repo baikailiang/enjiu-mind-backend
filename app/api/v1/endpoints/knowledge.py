@@ -1,13 +1,17 @@
 """
 知识库管理接口。
 """
+import asyncio
 import json
 import logging
 import shutil
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import Annotated, AsyncIterator, Optional
+
+from pydantic import BaseModel, Field
 
 from fastapi import (
     APIRouter,
@@ -19,11 +23,17 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_active_user, get_db
+from app.api.deps import PermissionDep, get_current_active_user, get_db
+from app.models.tenant import (
+    SCOPE_TYPE_TENANT,
+    SCOPE_TYPE_VALUES,
+    VISIBILITY_VALUES,
+)
+from app.services import permission_service
 from app.core.config import settings
 from app.models.import_task import IMPORT_STATUS_PROCESSING, KnowledgeImportTask
 from app.models.url_source import UrlPage, UrlSource
@@ -40,6 +50,7 @@ from app.schemas.import_task import (
     UrlPageResponse,
     UrlSourceResponse,
     UrlSourceUpdate,
+    ImportTaskArtifact,
     ImportTaskResultDetail,
 )
 from app.schemas.knowledge import (
@@ -51,8 +62,19 @@ from app.schemas.knowledge import (
     KnowledgeBaseStats,
     KnowledgeBaseUpdate,
 )
-from app.services import ai_model_service, document_formats, import_capabilities, import_task_service, knowledge_service, url_crawler
-from app.tasks.import_tasks import run_import_task, run_url_source
+from app.schemas.graph import (
+    GraphEdgeOut,
+    GraphNodeOut,
+    KbGraphResponse,
+    TaskGraphResponse,
+)
+from app.services import ai_model_service, artifact_service, document_formats, import_capabilities, import_task_service, knowledge_service, summary_service, url_crawler
+from app.services.storage import StorageUnavailable, build_object_key, get_storage
+from app.tasks.import_tasks import (
+    cleanup_deleted_task,
+    run_import_task,
+    run_url_source,
+)
 
 log = logging.getLogger(__name__)
 
@@ -63,9 +85,84 @@ UPLOAD_CHUNK_SIZE = 1024 * 1024
 router = APIRouter(prefix="/knowledge", tags=["知识库"])
 
 
-def _to_schema(kb, doc_count: int) -> KnowledgeBase:
-    """把 ORM 对象转成响应体，并用真实文档数覆盖恒为 0 的 doc_count 列。"""
-    return KnowledgeBase.model_validate(kb).model_copy(update={"doc_count": doc_count})
+def _to_schema(kb, doc_count: int, ctx=None) -> KnowledgeBase:
+    """把 ORM 对象转成响应体：真实文档数覆盖恒为 0 的 doc_count 列，
+    并按当前用户钥匙包填 can_manage（编辑/删除按钮的禁用依据）。"""
+    update = {"doc_count": doc_count}
+    if ctx is not None:
+        update["can_manage"] = ctx.can_manage_row(owner_id=getattr(kb, "owner_id", None))
+    return KnowledgeBase.model_validate(kb).model_copy(update=update)
+
+
+def _normalize_scope_input(
+    scope_type: Optional[str], scope_id: Optional[int], visibility: Optional[str]
+) -> tuple[Optional[str], Optional[int], str]:
+    """上传/建库时可选范围入参的归一化：认不出的值回落公开（旧语义）。"""
+    vis = permission_service.normalize_visibility(visibility)
+    st = str(scope_type or "").strip().lower()
+    if st not in SCOPE_TYPE_VALUES:
+        st, sid = SCOPE_TYPE_TENANT, None
+    else:
+        sid = int(scope_id) if scope_id else None
+        if st != SCOPE_TYPE_TENANT and sid is None:
+            st, sid = SCOPE_TYPE_TENANT, None
+    return st, sid, vis
+
+
+def _kb_or_404(db: Session, kb_id: int, ctx) -> "KnowledgeBase":
+    """按 id 取知识库：不存在或无权可见都 404（不向无权用户暴露存在性）。"""
+    kb = knowledge_service.get_by_id(db, kb_id)
+    if kb is None or not ctx.can_read_row(
+        tenant_id=kb.tenant_id,
+        visibility=kb.visibility,
+        scope_id=kb.scope_id,
+        owner_id=kb.owner_id,
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="知识库不存在")
+    return kb
+
+
+def _source_or_404(
+    db: Session, kb_id: int, source_id: int, ctx, *, require_manage: bool = False
+):
+    """URL 来源的归属与权限校验：库不可见 404；写操作要求 owner/editor/超管。"""
+    kb = _kb_or_404(db, kb_id, ctx)
+    if require_manage and not permission_service.can_write_kb(db, kb, ctx):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的编辑权限"
+        )
+    from app.models.url_source import UrlSource
+
+    source = db.scalar(
+        select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id)
+    )
+    if source is None:
+        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    return source
+
+
+def _task_or_404(db: Session, kb_id: int, task_id: str, ctx) -> KnowledgeImportTask:
+    """按 (kb, task) 取导入任务：不存在、跨租户或无权可见统一 404。
+
+    可见性 = 知识库可见（钥匙包）或本人上传；媒体播放、结果详情、图谱、
+    原文下载都从这里过一遍，防止拿到 task_id 就能读内容。
+    """
+    task = import_task_service.get_by_task_id(db, task_id)
+    if task is None or task.kb_id != kb_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="导入任务不存在")
+    task_tenant = getattr(task, "tenant_id", None)
+    if task_tenant is not None and task_tenant != ctx.tenant_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="导入任务不存在")
+    if getattr(task, "owner_id", None) == ctx.user_id:
+        return task
+    kb = knowledge_service.get_by_id(db, kb_id)
+    kb_visible = kb is not None and ctx.can_read_row(
+        tenant_id=kb.tenant_id, visibility=kb.visibility,
+        scope_id=kb.scope_id, owner_id=kb.owner_id,
+    )
+    if not (kb_visible or ctx.is_superuser):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="导入任务不存在")
+    return task
 
 
 def _reject_duplicate_name(
@@ -91,16 +188,23 @@ def _reject_duplicate_name(
 def list_knowledge_bases(
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
     keyword: Optional[str] = Query(default=None, max_length=100, description="搜索关键词"),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
 ) -> KnowledgeBaseListResponse:
+    from sqlalchemy import and_
+
     items, total = knowledge_service.list_knowledge_bases(
-        db, keyword=keyword, page=page, page_size=page_size
+        db,
+        keyword=keyword,
+        page=page,
+        page_size=page_size,
+        extra_conditions=ctx.kb_read_conditions(knowledge_service.KnowledgeBase),
     )
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id for kb in items])
     return KnowledgeBaseListResponse(
-        items=[_to_schema(kb, doc_counts.get(kb.id, 0)) for kb in items],
+        items=[_to_schema(kb, doc_counts.get(kb.id, 0), ctx) for kb in items],
         total=total,
     )
 
@@ -114,9 +218,19 @@ def list_knowledge_bases(
 def create_knowledge_base(
     kb_in: KnowledgeBaseCreate,
     db: Annotated[Session, Depends(get_db)],
-    _: Annotated[User, Depends(get_current_active_user)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> KnowledgeBase:
     _reject_duplicate_name(db, kb_in.name)
+    # 可见范围入参归一化：认不出的值回落全校公开（旧客户端不传 = 旧行为）
+    kb_in.scope_type, kb_in.scope_id, kb_in.visibility = _normalize_scope_input(
+        kb_in.scope_type, kb_in.scope_id, kb_in.visibility
+    )
+    if kb_in.visibility == "SCOPE" and not kb_in.scope_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="指定组织可见时必须选择范围组织（scope_id）",
+        )
     try:
         kb = knowledge_service.create(db, kb_in=kb_in)
     except ai_model_service.ModelValidationError as exc:
@@ -124,8 +238,16 @@ def create_knowledge_base(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+    # 打上当前用户的钥匙包标签：租户 + 所有者 + 范围 + 可见性
+    kb.tenant_id = ctx.tenant_id
+    kb.owner_id = user.id
+    kb.scope_type = kb_in.scope_type
+    kb.scope_id = kb_in.scope_id
+    kb.visibility = kb_in.visibility
+    db.commit()
+    db.refresh(kb)
     # 刚创建，还没有任何文档
-    return _to_schema(kb, 0)
+    return _to_schema(kb, 0, ctx)
 
 
 @router.get(
@@ -136,12 +258,17 @@ def create_knowledge_base(
 def get_knowledge_base_stats(
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> KnowledgeBaseStats:
     """列表接口分页后，概览数字不能再由前端按当前页汇总，统一走这里。
 
+    统计范围与列表同口径：按当前用户的钥匙包过滤（租户 + 可见性），
+    不再把全平台（含其他租户）的数字汇总给前端。
     注意：本路由必须声明在 `/{kb_id}` 之前，否则 "stats" 会被当成 kb_id 解析。
     """
-    stats = knowledge_service.get_stats(db)
+    stats = knowledge_service.get_stats(
+        db, extra_conditions=ctx.kb_read_conditions(knowledge_service.KnowledgeBase)
+    )
     return KnowledgeBaseStats(
         kb_total=stats.kb_total,
         doc_total=stats.doc_total,
@@ -160,15 +287,11 @@ def get_knowledge_base(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> KnowledgeBase:
-    kb = knowledge_service.get_by_id(db, kb_id)
-    if not kb:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="知识库不存在",
-        )
+    kb = _kb_or_404(db, kb_id, ctx)
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id])
-    return _to_schema(kb, doc_counts.get(kb.id, 0))
+    return _to_schema(kb, doc_counts.get(kb.id, 0), ctx)
 
 
 @router.get(
@@ -180,13 +303,9 @@ def get_knowledge_base_doc_stats(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> KnowledgeBaseDocStats:
-    kb = knowledge_service.get_by_id(db, kb_id)
-    if not kb:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="知识库不存在",
-        )
+    kb = _kb_or_404(db, kb_id, ctx)
     stats = knowledge_service.get_doc_stats(db, kb_id)
     # 「最近更新」取两者较晚的一个：改名/改描述会动知识库行，导入文档只会动任务行
     last_activity_at = kb.updated_at
@@ -216,12 +335,12 @@ def update_knowledge_base(
     kb_in: KnowledgeBaseUpdate,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> KnowledgeBase:
-    kb = knowledge_service.get_by_id(db, kb_id)
-    if not kb:
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not ctx.can_manage_row(owner_id=kb.owner_id):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="知识库不存在",
+            status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限"
         )
     _reject_duplicate_name(db, kb_in.name, exclude_id=kb_id)
     try:
@@ -232,7 +351,7 @@ def update_knowledge_base(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id])
-    return _to_schema(kb, doc_counts.get(kb.id, 0))
+    return _to_schema(kb, doc_counts.get(kb.id, 0), ctx)
 
 
 @router.delete(
@@ -244,12 +363,12 @@ def delete_knowledge_base(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> None:
-    kb = knowledge_service.get_by_id(db, kb_id)
-    if not kb:
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not ctx.can_manage_row(owner_id=kb.owner_id):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="知识库不存在",
+            status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限"
         )
     knowledge_service.delete(db, kb)
 
@@ -263,18 +382,46 @@ def delete_knowledge_base(
 def import_knowledge_documents(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
-    _: Annotated[User, Depends(get_current_active_user)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
     files: list[UploadFile] = File(default=[], description="上传的文件列表"),
     url: Optional[str] = Form(default=None, description="网页链接"),
     config: str = Form(default="{}", description="解析与索引配置（JSON 字符串）"),
+    scope_type: Optional[str] = Form(default=None, description="可见范围类型（可选，默认跟随知识库）"),
+    scope_id: Optional[int] = Form(default=None, description="范围组织 ID（可选）"),
+    visibility: Optional[str] = Form(default=None, description="可见性（可选：PUBLIC_TENANT/SCOPE/PRIVATE）"),
 ) -> ImportTaskCreateResponse:
-    """接收上传文件、登记导入任务后立即返回，文档解析在后台异步执行。"""
-    kb = knowledge_service.get_by_id(db, kb_id)
-    if not kb:
+    """接收上传文件、登记导入任务后立即返回，文档解析在后台异步执行。
+
+    可选的范围/可见性参数只作用于本批任务（不传 = 跟随知识库设置，
+    旧客户端完全兼容）；任务与后续向量/图谱写入都带同一份权限标签。
+    """
+    kb = _kb_or_404(db, kb_id, ctx)
+    # 上传是内容写操作：owner / editor 成员 / 超管；普通可见成员（viewer）只读
+    if not permission_service.can_write_kb(db, kb, ctx):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="知识库不存在",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="没有向该知识库上传文档的权限（需要所有者或编辑者角色）",
         )
+    # 上传级的范围选择优先；没传的字段落 NULL，写入侧自动回落知识库设置。
+    # 注意保留 None 与显式值的区别：None = 跟随知识库，显式值 = 本批文档独立生效
+    if visibility is not None and visibility not in VISIBILITY_VALUES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"非法的可见性 {visibility!r}，可选：{', '.join(VISIBILITY_VALUES)}",
+        )
+    if scope_type is not None and scope_type not in SCOPE_TYPE_VALUES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"非法的范围类型 {scope_type!r}",
+        )
+    if visibility == "SCOPE" and not scope_id:
+        raise HTTPException(
+            status_code=400, detail="指定组织可见时必须选择范围组织（scope_id）"
+        )
+    task_scope_type = scope_type
+    task_scope_id = scope_id if scope_type else None
+    task_visibility = visibility
 
     if not files and not (url and url.strip()):
         raise HTTPException(
@@ -342,14 +489,23 @@ def import_knowledge_documents(
             batch_id=batch_id,
         )
 
-    upload_base = Path(settings.UPLOAD_DIR) / f"kb_{kb_id}"
     parsed_base = Path(settings.PARSED_DIR) / f"kb_{kb_id}"
-    upload_base.mkdir(parents=True, exist_ok=True)
+    parsed_base.mkdir(parents=True, exist_ok=True)
+
+    # 存储适配器：local（默认）/ minio 由 STORAGE_TYPE 决定，业务无感知。
+    # MinIO 不可用时明确 503（不静默降级，避免数据落错位置）
+    try:
+        storage = get_storage()
+    except StorageUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"文件存储暂不可用：{exc}",
+        ) from exc
 
     tasks = []
     skipped: list[SkippedFile] = []
-    # 已落盘的文件：任务行还没 commit 就出错时要把它们删掉，别留一堆孤儿文件
-    written_paths: list[Path] = []
+    # 已写入存储的对象键：任务行还没 commit 就出错时把它们删掉，别留孤儿文件
+    written_keys: list[str] = []
 
     try:
         for file in files:
@@ -363,26 +519,40 @@ def import_knowledge_documents(
                 continue
 
             task_id = uuid.uuid4().hex
-            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
             safe_name = Path(filename).name
-            upload_path = upload_base / f"{timestamp}_{task_id}_{safe_name}"
+            # 租户隔离的对象键（local 驱动即相对路径，minio 即对象名）
+            object_key = build_object_key(
+                tenant_id=ctx.tenant_id, kb_id=kb_id,
+                task_id=task_id, filename=safe_name,
+            )
 
             try:
-                # 分块拷贝而不是 file.file.read()：一次传几个大视频时，
-                # 整份读进内存会把 API 进程直接撑爆
-                with open(upload_path, "wb") as target:
-                    shutil.copyfileobj(file.file, target, UPLOAD_CHUNK_SIZE)
-                written_paths.append(upload_path)
-                file_size = upload_path.stat().st_size
-            except OSError as exc:
-                log.exception("上传文件落盘失败：%s", filename)
-                upload_path.unlink(missing_ok=True)
+                # 分块流式写入（不整读内存）：local=分块拷贝到本地规范路径，
+                # minio=分片上传到对象存储
+                stored = storage.save_stream(
+                    file.file, key=object_key,
+                    content_type=file.content_type or "",
+                )
+                written_keys.append(object_key)
+                file_size = stored.size
+            except (OSError, Exception) as exc:  # noqa: BLE001 - 存储失败逐文件跳过
+                log.exception("上传文件写入存储失败：%s", filename)
                 skipped.append(
                     SkippedFile(
                         filename=filename, reason=f"文件保存失败：{type(exc).__name__}"
                     )
                 )
                 continue
+
+            # local 驱动下 source_path 继续记绝对路径（兼容一切旧读取方）；
+            # minio 驱动下记对象键（读取统一走 resolve_source_path）
+            from app.services.storage.local import LocalStorage
+
+            source_path = (
+                storage.local_path(object_key)
+                if isinstance(storage, LocalStorage)
+                else object_key
+            )
 
             tasks.append(
                 import_task_service.create_task(
@@ -392,9 +562,16 @@ def import_knowledge_documents(
                     task_id=task_id,
                     filename=filename,
                     file_size=file_size,
-                    source_path=upload_path,
+                    source_path=source_path,
                     output_dir=parsed_base / task_id,
                     config=file_config_json,
+                    tenant_id=ctx.tenant_id,
+                    owner_id=user.id,
+                    scope_type=task_scope_type,
+                    scope_id=task_scope_id,
+                    visibility=task_visibility,
+                    storage_key=object_key,
+                    storage_driver=storage.driver,
                 )
             )
 
@@ -410,10 +587,13 @@ def import_knowledge_documents(
         # 必须先 commit 再投递，否则 worker 可能先跑起来却查不到任务行
         db.commit()
     except Exception:
-        # commit 之前出任何问题，把这一批已经写进磁盘的文件清掉
+        # commit 之前出任何问题，把这一批已经写入存储的对象清掉
         db.rollback()
-        for path in written_paths:
-            path.unlink(missing_ok=True)
+        for key in written_keys:
+            try:
+                storage.delete(key)
+            except Exception:  # noqa: BLE001 - 清理失败只记日志
+                log.warning("回滚清理存储对象失败：%s", key, exc_info=True)
         raise
 
     dispatched, failed = [], []
@@ -482,9 +662,9 @@ def list_import_capabilities(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> ImportCapabilitiesResponse:
-    if not knowledge_service.get_by_id(db, kb_id):
-        raise HTTPException(status_code=404, detail="知识库不存在")
+    _kb_or_404(db, kb_id, ctx)
     return ImportCapabilitiesResponse(items=import_capabilities.import_capabilities())
 
 
@@ -497,9 +677,9 @@ def list_url_config_options(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> UrlConfigOptionsResponse:
-    if not knowledge_service.get_by_id(db, kb_id):
-        raise HTTPException(status_code=404, detail="知识库不存在")
+    _kb_or_404(db, kb_id, ctx)
     return UrlConfigOptionsResponse(items=url_crawler.url_config_options())
 
 
@@ -512,9 +692,9 @@ def list_url_sources(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> list[UrlSourceResponse]:
-    if not knowledge_service.get_by_id(db, kb_id):
-        raise HTTPException(status_code=404, detail="知识库不存在")
+    _kb_or_404(db, kb_id, ctx)
     sources = db.scalars(
         select(UrlSource).where(UrlSource.kb_id == kb_id).order_by(UrlSource.id.desc())
     ).all()
@@ -531,10 +711,9 @@ def get_url_source(
     source_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> UrlSourceResponse:
-    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id))
-    if source is None:
-        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    source = _source_or_404(db, kb_id, source_id, ctx)
     return UrlSourceResponse.model_validate(source)
 
 
@@ -549,10 +728,9 @@ def update_url_source(
     source_in: UrlSourceUpdate,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> UrlSourceResponse:
-    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id))
-    if source is None:
-        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    source = _source_or_404(db, kb_id, source_id, ctx, require_manage=True)
     if source_in.root_url is not None:
         try:
             source.root_url = url_crawler.validate_url(
@@ -590,10 +768,9 @@ def enable_url_source(
     source_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> UrlSourceResponse:
-    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id))
-    if source is None:
-        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    source = _source_or_404(db, kb_id, source_id, ctx, require_manage=True)
     source.enabled = True
     db.commit()
     db.refresh(source)
@@ -610,10 +787,9 @@ def disable_url_source(
     source_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> UrlSourceResponse:
-    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id))
-    if source is None:
-        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    source = _source_or_404(db, kb_id, source_id, ctx, require_manage=True)
     source.enabled = False
     db.commit()
     db.refresh(source)
@@ -631,7 +807,10 @@ def sync_url_source(
     source_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> ImportTaskCreateResponse:
+    # 写操作（触发抓取）：先按钥匙包与管理权限校验，再走原锁逻辑
+    _source_or_404(db, kb_id, source_id, ctx, require_manage=True)
     source = db.scalar(
         select(UrlSource)
         .where(UrlSource.id == source_id, UrlSource.kb_id == kb_id)
@@ -681,10 +860,9 @@ def delete_url_source(
     source_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> None:
-    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id))
-    if source is None:
-        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    source = _source_or_404(db, kb_id, source_id, ctx, require_manage=True)
     source.enabled = False
     db.commit()
 
@@ -699,14 +877,13 @@ def list_url_pages(
     source_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     status_filter: Optional[str] = Query(default=None, alias="status"),
     keyword: Optional[str] = Query(default=None, max_length=200),
 ) -> UrlPageListResponse:
-    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id))
-    if source is None:
-        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    source = _source_or_404(db, kb_id, source_id, ctx)
     filters = [UrlPage.source_id == source_id]
     if status_filter:
         filters.append(UrlPage.status == status_filter)
@@ -740,6 +917,7 @@ def get_url_page_snapshot(
     page_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
     download: bool = Query(default=False, description="true 时按附件下载返回"),
 ) -> FileResponse:
     """返回抓取当时保存的原始 HTML，供引用溯源比对。
@@ -748,9 +926,7 @@ def get_url_page_snapshot(
     `CSP: sandbox`（无脚本、不透明源）；前端展示时再套一层 iframe sandbox
     双保险。带 download=1 时走附件下载，由用户在本地自行打开。
     """
-    source = db.scalar(select(UrlSource).where(UrlSource.id == source_id, UrlSource.kb_id == kb_id))
-    if source is None:
-        raise HTTPException(status_code=404, detail="URL 来源不存在")
+    source = _source_or_404(db, kb_id, source_id, ctx)
     page = db.scalar(
         select(UrlPage).where(UrlPage.id == page_id, UrlPage.source_id == source_id)
     )
@@ -775,9 +951,9 @@ def get_import_batch(
     batch_id: str,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> ImportBatchSummary:
-    if not knowledge_service.get_by_id(db, kb_id):
-        raise HTTPException(status_code=404, detail="知识库不存在")
+    _kb_or_404(db, kb_id, ctx)
     summary = import_task_service.get_batch_summary(db, kb_id, batch_id)
     if summary["created_at"] is None:
         raise HTTPException(status_code=404, detail="导入批次不存在")
@@ -793,6 +969,7 @@ def list_knowledge_import_tasks(
     kb_id: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=10, ge=1, le=100, description="每页数量"),
     batch_id: Optional[str] = Query(default=None, max_length=32),
@@ -800,12 +977,16 @@ def list_knowledge_import_tasks(
     task_status: Optional[str] = Query(default=None, alias="status"),
     include_parent: bool = Query(default=True),
 ) -> ImportTaskListResponse:
-    kb = knowledge_service.get_by_id(db, kb_id)
-    if not kb:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="知识库不存在",
-        )
+    """任务列表的可见性 = 知识库可见（钥匙包判定）；另允许「我上传的」始终可见。"""
+    kb = _kb_or_404(db, kb_id, ctx)
+    kb_visible = ctx.can_read_row(
+        tenant_id=kb.tenant_id, visibility=kb.visibility,
+        scope_id=kb.scope_id, owner_id=kb.owner_id,
+    )
+    extra = None
+    if not kb_visible:
+        # 库不可见（SCOPE/PRIVATE 挡住了）：仍放行「我自己上传的文档」
+        extra = [KnowledgeImportTask.owner_id == ctx.user_id]
 
     items, total = import_task_service.list_by_kb(
         db,
@@ -816,6 +997,7 @@ def list_knowledge_import_tasks(
         url_source_id=url_source_id,
         status=task_status,
         include_parent=include_parent,
+        extra_conditions=extra,
     )
     return ImportTaskListResponse(
         items=[ImportTask.model_validate(t) for t in items],
@@ -835,16 +1017,10 @@ def get_import_task_result(
     task_id: str,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> ImportTaskResultDetail:
     """任务结束后的产物清单：分块/向量数量、使用的模型、图片列表与配图 OCR 内容。"""
-    task = db.scalar(
-        select(KnowledgeImportTask).where(
-            KnowledgeImportTask.task_id == task_id,
-            KnowledgeImportTask.kb_id == kb_id,
-        )
-    )
-    if task is None:
-        raise HTTPException(status_code=404, detail="导入任务不存在")
+    task = _task_or_404(db, kb_id, task_id, ctx)
 
     result = task.result or {}
     # 旧数据/脏数据兜底：数量取不到留空，模型条目逐个校验形状
@@ -855,6 +1031,8 @@ def get_import_task_result(
         for item in result.get("models") or []
         if isinstance(item, dict)
     ]
+    # 内容总结后置任务的状态摘要（旧任务没有这个键，按 None 处理）
+    summary_info = result.get("summary") if isinstance(result.get("summary"), dict) else None
 
     markdown_file = import_task_service.task_markdown_file(task)
     markdown_text = ""
@@ -864,9 +1042,11 @@ def get_import_task_result(
         except (OSError, UnicodeDecodeError):
             log.warning("结果详情读取 Markdown 失败：%s", markdown_file, exc_info=True)
 
+    warning = result.get("warning")
     return ImportTaskResultDetail(
         task_id=task.task_id,
         task_type=task.task_type,
+        warning=str(warning) if warning else None,
         chunk_count=int(chunk_count) if isinstance(chunk_count, (int, float)) else None,
         vector_count=int(vector_count) if isinstance(vector_count, (int, float)) else None,
         models=models,
@@ -876,7 +1056,459 @@ def get_import_task_result(
         is_transcript=document_formats.is_audio(task.filename)
         or document_formats.is_video(task.filename),
         ocr_items=import_task_service.extract_picture_texts(markdown_text),
+        # 知识概览：列本体 + 状态摘要（弹窗打开时实时取，避开列表缓存）
+        summary=task.summary,
+        summary_status=str(summary_info.get("status")) if summary_info else None,
+        summary_error=(
+            str(summary_info.get("error"))
+            if summary_info and summary_info.get("error")
+            else None
+        ),
+        # 按需生成的三种产物（知识总结 / 知识图解 / 思维导图）：
+        # 只有生成成功过的才带 content，没生成过的键不存在，前端据此显示生成入口
+        artifacts=artifact_service.read_artifacts(task),
     )
+
+
+@router.post(
+    "/{kb_id}/import-tasks/{task_id}/artifacts/{kind}",
+    response_model=ImportTaskArtifact,
+    summary="按需生成知识总结 / 知识图解 / 思维导图",
+)
+def generate_import_task_artifact(
+    kb_id: int,
+    task_id: str,
+    kind: str,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> ImportTaskArtifact:
+    """生成一种后置产物。**只生成一次**：已有成功缓存就直接返回，不再调用大模型。
+
+    这三种产物体积大、耗 Token，所以不放在解析阶段自动跑，改由用户在结果详情里
+    手动触发。同步执行（与图谱构建端点同一套做法）——一次调用几十秒，前端给加载态。
+
+    失败与跳过**不写缓存**，用户可以直接重试；只有生成成功的才落库。
+    """
+    if kind not in artifact_service.ARTIFACT_KINDS:
+        raise HTTPException(status_code=400, detail=f"未知的产物类型：{kind}")
+    task = _task_or_404(db, kb_id, task_id, ctx)
+
+    # 幂等：生成过就直接回缓存。重复点、多端同时点，都只花一次 Token
+    cached = artifact_service.read_cached(task, kind)
+    if cached is not None:
+        return ImportTaskArtifact(**cached)
+
+    markdown_text = ""
+    markdown_file = import_task_service.task_markdown_file(task)
+    if markdown_file is not None:
+        try:
+            markdown_text = markdown_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            log.warning("产物生成读取 Markdown 失败：%s", markdown_file, exc_info=True)
+
+    outcome = artifact_service.generate_artifact(
+        db,
+        task_id=task.task_id,
+        filename=task.filename,
+        markdown=markdown_text,
+        kind=kind,
+    )
+    if outcome.status == summary_service.SUMMARY_STATUS_BUILT:
+        artifact_service.store_artifact(task, outcome)
+        db.commit()
+    return ImportTaskArtifact(**outcome.to_dict())
+
+
+class ArtifactGenerateRequest(BaseModel):
+    """按需生成的选项：用哪个深度思考模型、思考多深。两项都可选。"""
+
+    model_id: Optional[int] = Field(
+        default=None, ge=1, description="模型中心「深度思考」记录的 id；不传用默认记录"
+    )
+    thinking: Optional[str] = Field(
+        default=None, description="思考深度：off / fast / normal / deep；不传按 off"
+    )
+
+
+def _sse_event(event: str, data: dict) -> str:
+    """SSE 帧。与 chat.py 的同名工具保持一致，前端可用同一个解析器。"""
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post(
+    "/{kb_id}/import-tasks/{task_id}/artifacts/{kind}/stream",
+    summary="流式生成知识总结 / 知识图解 / 思维导图（SSE）",
+)
+async def stream_import_task_artifact(
+    kb_id: int,
+    task_id: str,
+    kind: str,
+    options: ArtifactGenerateRequest,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> StreamingResponse:
+    """流式产出一种后置产物。
+
+    事件：`delta`（增量文本）→ `done`（含最终清洗后的完整内容与 cached 标记）；
+    出错走 `error`。
+
+    **只生成一次**：命中缓存时不调模型，把已有内容一次性推完再发 done——
+    前端因此只需要一套消费逻辑，不用区分「首次生成」和「读缓存」。
+    落库在流结束后用新 Session 完成（依赖注入的 Session 生命周期到不了流内部）。
+    """
+    if kind not in artifact_service.ARTIFACT_KINDS:
+        raise HTTPException(status_code=400, detail=f"未知的产物类型：{kind}")
+    task = _task_or_404(db, kb_id, task_id, ctx)
+
+    cached = artifact_service.read_cached(task, kind)
+    log.info(
+        "[产物] 收到流式生成请求 task_id=%s kind=%s 文件=%s 命中缓存=%s",
+        task.task_id, kind, task.filename, cached is not None,
+    )
+    if cached is not None:
+        content = str(cached.get("content") or "")
+
+        async def cached_stream() -> AsyncIterator[str]:
+            yield _sse_event("delta", {"text": content})
+            yield _sse_event("done", {"cached": True, "content": content,
+                                      "model": cached.get("model")})
+
+        return StreamingResponse(
+            cached_stream(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ── 进入流之前把所有 DB 读取做完 ──
+    markdown_text = ""
+    markdown_file = import_task_service.task_markdown_file(task)
+    if markdown_file is not None:
+        try:
+            markdown_text = markdown_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            log.warning("产物流式生成读取 Markdown 失败：%s", markdown_file, exc_info=True)
+
+    filename = task.filename
+    task_key = task.task_id
+    log.info(
+        "[产物] 正文就绪 task_id=%s kind=%s 路径=%s 字符数=%d",
+        task_key, kind, markdown_file, len(markdown_text),
+    )
+
+    if not markdown_text.strip():
+        async def empty_stream() -> AsyncIterator[str]:
+            yield _sse_event("error", {"message": "这个任务找不到可用的正文：解析产物已不在磁盘上，无法生成。请重新导入该文档。"})
+
+        return StreamingResponse(
+            empty_stream(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    try:
+        llm = artifact_service.resolve_llm(db, options.model_id)
+    except Exception as exc:  # noqa: BLE001 - 模型未配置属环境未就绪
+        message = f"未生成：{exc}"
+
+        async def no_llm_stream() -> AsyncIterator[str]:
+            yield _sse_event("error", {"message": message})
+
+        return StreamingResponse(
+            no_llm_stream(), media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    extra_body = artifact_service.thinking_body(options.thinking)
+    log.info(
+        "[产物] 模型已解析 task_id=%s kind=%s model=%s api_base=%s "
+        "思考深度=%s 生成参数=%s 提示词输入字符数=%d",
+        task_key, kind, llm.model, llm.api_base,
+        options.thinking or artifact_service.THINKING_DEFAULT, extra_body,
+        len(markdown_text),
+    )
+    messages = artifact_service.build_messages(filename, markdown_text, kind)
+
+    # 延迟导入：与 chat.py 同一套做法，避开模块级循环依赖
+    from app.core.workflow_engine.executors.llm import chat_completion
+
+    async def persist(raw: str) -> Optional[str]:
+        """清洗 + 落库，返回最终内容；清洗后为空返回 None。
+
+        流内不能用依赖注入的 Session（它的生命周期到不了这里），另开一个写库。
+        """
+        content = artifact_service.clean_output(kind, raw)
+        if not content:
+            return None
+        from app.db.session import SessionLocal
+
+        with SessionLocal() as write_db:  # type: ignore[call-arg]
+            row = write_db.get(KnowledgeImportTask, task.id)
+            if row is not None:
+                artifact_service.store_artifact(row, artifact_service.ArtifactOutcome(
+                    kind=kind,
+                    status=summary_service.SUMMARY_STATUS_BUILT,
+                    content=content,
+                    model=llm.model,
+                    generated_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                ))
+                write_db.commit()
+        return content
+
+    async def event_stream() -> AsyncIterator[str]:
+        queue: asyncio.Queue[str] = asyncio.Queue()
+        chunks: list[str] = []
+        producer: Optional[asyncio.Task] = None
+        raw = ""
+        started = time.monotonic()
+        first_delta_at: Optional[float] = None
+        logged_at = 0
+        logged_wait = False
+
+        def emit(delta: str) -> None:
+            queue.put_nowait(delta)
+
+        log.info("[产物] 开始流式调用 task_id=%s kind=%s", task_key, kind)
+        try:
+            try:
+                producer = asyncio.create_task(chat_completion(
+                    llm, messages,
+                    temperature=summary_service.SUMMARY_TEMPERATURE,
+                    timeout=float(settings.SUMMARY_TIMEOUT),
+                    stream=True,
+                    emit_delta=emit,
+                    extra_body=extra_body,
+                ))
+                while True:
+                    if producer.done() and queue.empty():
+                        break
+                    try:
+                        delta = await asyncio.wait_for(queue.get(), timeout=15)
+                    except asyncio.TimeoutError:
+                        waited = time.monotonic() - started
+                        # 等了很久还一个字都没有：大概率是模型在输出思考过程
+                        # （reasoning_content 被 _absorb 记了日志），不是链路卡死。
+                        # 这条 warning 让「前端一直转圈」在日志里有对应记录。
+                        if first_delta_at is None and waited >= 60 and not logged_wait:
+                            logged_wait = True
+                            log.warning(
+                                "[产物] 已等待 %.0fs 仍未收到任何增量 task_id=%s kind=%s"
+                                "（模型可能还在思考，或上游被网关缓冲）",
+                                waited, task_key, kind,
+                            )
+                        yield ": ping\n\n"   # 心跳，防中间层掐连接
+                        continue
+                    if delta:
+                        if first_delta_at is None:
+                            first_delta_at = time.monotonic()
+                            log.info(
+                                "[产物] 收到首个增量 task_id=%s kind=%s 首字耗时=%.1fs",
+                                task_key, kind, first_delta_at - started,
+                            )
+                        chunks.append(delta)
+                        # 每攒够 2000 字记一条进度，方便判断「在动」还是「卡死」
+                        total = sum(len(c) for c in chunks)
+                        if total - logged_at >= 2000:
+                            logged_at = total
+                            log.info(
+                                "[产物] 生成中 task_id=%s kind=%s 已收到=%d 字 耗时=%.1fs",
+                                task_key, kind, total, time.monotonic() - started,
+                            )
+                        yield _sse_event("delta", {"text": delta})
+
+                _text, _usage, _finish = await producer
+                producer = None
+                raw = "".join(chunks)
+            except asyncio.CancelledError:
+                raise
+            except Exception as stream_exc:  # noqa: BLE001
+                # 流式被掐断是常见故障：网关/代理对长连接不友好、上游抖动，
+                # httpx 报 ReadError 就是这一类。此时**退回一次性请求**再试一把——
+                # 拿不到逐字效果，但至少能把结果给出来，比直接报错强。
+                log.warning(
+                    "产物流式生成失败，退回一次性请求：task_id=%s kind=%s 已收到=%d 字 耗时=%.1fs 原因=%s",
+                    task_key, kind, sum(len(c) for c in chunks),
+                    time.monotonic() - started, stream_exc,
+                )
+                if producer is not None and not producer.done():
+                    producer.cancel()
+                producer = None
+                try:
+                    raw, _usage2, _finish2 = await chat_completion(
+                        llm, messages,
+                        temperature=summary_service.SUMMARY_TEMPERATURE,
+                        timeout=float(settings.SUMMARY_TIMEOUT),
+                        stream=False,
+                        extra_body=extra_body,
+                    )
+                except Exception as param_exc:  # noqa: BLE001
+                    # 兜底第三把：某些模型（如阿里云直供的 glm-5.3 / kimi-k3）
+                    # 不接受 enable_thinking=false，会直接 400。这时把生成参数摘掉
+                    # 再试一次 —— 拿不到用户要的思考档位，但至少能出结果。
+                    if not extra_body:
+                        log.exception(
+                            "产物生成中断（已重试）：task_id=%s kind=%s 耗时=%.1fs",
+                            task_key, kind, time.monotonic() - started,
+                        )
+                        yield _sse_event("error", {
+                            "message": "生成中断，请重试", "detail": str(param_exc)})
+                        return
+                    log.warning(
+                        "带生成参数调用失败，摘掉参数再试一次：task_id=%s kind=%s 原因=%s",
+                        task_key, kind, param_exc,
+                    )
+                    try:
+                        raw, _usage2, _finish2 = await chat_completion(
+                            llm, messages,
+                            temperature=summary_service.SUMMARY_TEMPERATURE,
+                            timeout=float(settings.SUMMARY_TIMEOUT),
+                            stream=False,
+                        )
+                    except Exception as retry_exc:  # noqa: BLE001
+                        log.exception(
+                            "产物生成中断（已重试）：task_id=%s kind=%s 耗时=%.1fs",
+                            task_key, kind, time.monotonic() - started,
+                        )
+                        yield _sse_event("error", {
+                            "message": "生成中断，请重试", "detail": str(retry_exc)})
+                        return
+                # 一次性补齐增量，前端不用为降级路径写第二套逻辑
+                yield _sse_event("delta", {"text": raw})
+
+            content = await persist(raw)
+            if content is None:
+                yield _sse_event("error", {"message": "生成结果为空，请重试"})
+                return
+
+            log.info(
+                "[产物] 生成完成 %s task_id=%s kind=%s 原始=%d 字 清洗后=%d 字 总耗时=%.1fs",
+                filename, task_key, kind, len(raw), len(content),
+                time.monotonic() - started,
+            )
+            yield _sse_event("done", {"cached": False, "content": content, "model": llm.model})
+        except asyncio.CancelledError:
+            # 客户端断开：取消上游请求，静默收尾
+            log.warning(
+                "[产物] 客户端断开，生成中止 task_id=%s kind=%s 已收到=%d 字 耗时=%.1fs",
+                task_key, kind, sum(len(c) for c in chunks),
+                time.monotonic() - started,
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 - 流内异常降级成 error 事件
+            log.exception(
+                "[产物] 生成中断 task_id=%s kind=%s 已收到=%d 字 耗时=%.1fs",
+                task_key, kind, sum(len(c) for c in chunks),
+                time.monotonic() - started,
+            )
+            yield _sse_event("error", {"message": "生成中断，请重试", "detail": str(exc)})
+        finally:
+            if producer is not None and not producer.done():
+                producer.cancel()
+
+    return StreamingResponse(
+        event_stream(), media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get(
+    "/{kb_id}/import-tasks/{task_id}/graph",
+    response_model=TaskGraphResponse,
+    summary="获取任务抽取的知识图谱",
+)
+def get_import_task_graph(
+    kb_id: int,
+    task_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> TaskGraphResponse:
+    """一份文档抽取出的实体与关系，供前端可视化预览。
+
+    未开启图谱构建或还没抽完的任务返回空图（nodes/edges 为空数组），
+    kg 字段带任务结果里的图谱摘要（状态/数量/失败原因）。
+    """
+    task = _task_or_404(db, kb_id, task_id, ctx)
+
+    from app.services.knowledge_graph.store import GraphError, get_graph
+
+    try:
+        graph = get_graph()
+        # 只返回该任务 provenance 引入的节点与关系（props.task_id 标记）
+        nodes = [
+            GraphNodeOut(uid=f"{n['label']}:{n['id']}", label=n["label"],
+                         name=str(n.get("name") or n["id"]),
+                         properties={k: v for k, v in n.items()
+                                     if k not in ("label", "id", "embedding")})
+            for n in graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
+            if n.get("task_id") == task.task_id
+        ]
+        node_uids = {f"{n['label']}:{n['id']}" for n in
+                     graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
+                     if n.get("task_id") == task.task_id}
+        edges = [
+            GraphEdgeOut(source=e["source"], target=e["target"], type=e["type"],
+                         properties={k: v for k, v in e.items()
+                                     if k not in ("source", "target", "type")})
+            for e in graph.all_rels(tenant_id=ctx.tenant_id, limit=2000)
+            if e.get("task_id") == task.task_id
+            or (e["source"] in node_uids and e["target"] in node_uids)
+        ]
+    except GraphError as exc:
+        raise HTTPException(status_code=503, detail=f"图存储暂不可用：{exc}") from exc
+
+    result = task.result or {}
+    kg = result.get("kg") if isinstance(result.get("kg"), dict) else None
+    return TaskGraphResponse(
+        task_id=task.task_id,
+        kb_id=task.kb_id,
+        filename=task.filename,
+        nodes=nodes,
+        edges=edges,
+        kg=kg,
+    )
+
+
+@router.get(
+    "/{kb_id}/graph",
+    response_model=KbGraphResponse,
+    summary="获取知识库的知识图谱",
+)
+def get_knowledge_base_graph(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    limit: int = Query(default=500, ge=1, le=2000, description="最多返回的关系数"),
+) -> KbGraphResponse:
+    """整个知识库抽取出的图谱子图（按关系数截断）。"""
+    if not knowledge_service.get_by_id(db, kb_id):
+        raise HTTPException(status_code=404, detail="知识库不存在")
+
+    from app.services.knowledge_graph.store import GraphError, get_graph
+
+    try:
+        graph = get_graph()
+        prefix = f"kb{kb_id}:"
+        nodes = [
+            GraphNodeOut(uid=f"{n['label']}:{n['id']}", label=n["label"],
+                         name=str(n.get("name") or n["id"]),
+                         properties={k: v for k, v in n.items()
+                                     if k not in ("label", "id", "embedding")})
+            for n in graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
+            if str(n["id"]).startswith(prefix) or n["label"] == "IndustrySkillConcept"
+        ][:limit]
+        edges = [
+            GraphEdgeOut(source=e["source"], target=e["target"], type=e["type"],
+                         properties={k: v for k, v in e.items()
+                                     if k not in ("source", "target", "type")})
+            for e in graph.all_rels(tenant_id=ctx.tenant_id, limit=2000)
+            if e["source"].split(":", 1)[-1].startswith(prefix)
+            or e["target"].split(":", 1)[-1].startswith(prefix)
+        ][:limit]
+    except GraphError as exc:
+        raise HTTPException(status_code=503, detail=f"图存储暂不可用：{exc}") from exc
+
+    return KbGraphResponse(kb_id=kb_id, nodes=nodes, edges=edges)
 
 
 @router.get(
@@ -888,15 +1520,9 @@ def get_import_task_markdown(
     task_id: str,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> FileResponse:
-    task = db.scalar(
-        select(KnowledgeImportTask).where(
-            KnowledgeImportTask.task_id == task_id,
-            KnowledgeImportTask.kb_id == kb_id,
-        )
-    )
-    if task is None:
-        raise HTTPException(status_code=404, detail="导入任务不存在")
+    task = _task_or_404(db, kb_id, task_id, ctx)
     path = import_task_service.task_markdown_file(task)
     if path is None:
         raise HTTPException(status_code=404, detail="该任务没有解析出的 Markdown")
@@ -913,15 +1539,9 @@ def get_import_task_image(
     index: int,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> FileResponse:
-    task = db.scalar(
-        select(KnowledgeImportTask).where(
-            KnowledgeImportTask.task_id == task_id,
-            KnowledgeImportTask.kb_id == kb_id,
-        )
-    )
-    if task is None:
-        raise HTTPException(status_code=404, detail="导入任务不存在")
+    task = _task_or_404(db, kb_id, task_id, ctx)
     path = import_task_service.task_image_file(task, index)
     if path is None:
         raise HTTPException(status_code=404, detail="图片不存在")
@@ -937,16 +1557,10 @@ def get_import_task_source(
     task_id: str,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> FileResponse:
     """原始上传件（或 URL 页面/附件的落盘文件），按附件下载、保留原文件名。"""
-    task = db.scalar(
-        select(KnowledgeImportTask).where(
-            KnowledgeImportTask.task_id == task_id,
-            KnowledgeImportTask.kb_id == kb_id,
-        )
-    )
-    if task is None:
-        raise HTTPException(status_code=404, detail="导入任务不存在")
+    task = _task_or_404(db, kb_id, task_id, ctx)
     path = import_task_service.task_source_file(task)
     if path is None:
         raise HTTPException(status_code=404, detail="原始文件不存在")
@@ -963,14 +1577,15 @@ def delete_knowledge_import_task(
     task_id: str,
     db: Annotated[Session, Depends(get_db)],
     _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
 ) -> None:
-    """删除一条导入记录，同时清掉它落盘的上传文件与解析产物。不可恢复。"""
-    kb = knowledge_service.get_by_id(db, kb_id)
-    if not kb:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="知识库不存在",
-        )
+    """删除一条导入记录，同时清掉它落盘的上传文件与解析产物。不可恢复。
+
+    **删记录是同步的、清理是异步的**：Milvus 向量、图谱数据、对象存储的删除
+    都是网络调用，同步做会让这个接口卡好几秒。这里先把任务行删掉（列表立刻
+    少一条，用户马上看到结果），再把清理投给 Celery 后台做。
+    """
+    kb = _kb_or_404(db, kb_id, ctx)
 
     task = import_task_service.get_by_task_id(db, task_id)
     # 校验归属：不能拿 A 知识库的 id 去删 B 知识库的任务
@@ -978,6 +1593,14 @@ def delete_knowledge_import_task(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="导入任务不存在",
+        )
+    # 删除是管理动作：本人上传的或库的管理员（owner / 超级管理员）
+    if not (
+        ctx.can_manage_row(owner_id=kb.owner_id)
+        or getattr(task, "owner_id", None) == ctx.user_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="没有删除该记录的权限"
         )
 
     # worker 正在读这些文件，删了会让解析中途炸掉
@@ -987,4 +1610,126 @@ def delete_knowledge_import_task(
             detail="该文档正在解析中，请等待解析结束后再删除",
         )
 
-    import_task_service.delete_task(db, task)
+    # 先删行（快）——列表立刻少一条；清理信息在删行前抓下来
+    payload = import_task_service.delete_task_record(db, task)
+    try:
+        cleanup_deleted_task.delay(payload.to_dict())
+        log.info("[删除] 已投递后台清理 task_id=%s", payload.task_id)
+    except Exception:  # noqa: BLE001 - broker 不可用时不能让清理一起丢掉
+        # 退回同步清理：慢，但至少把文件 / 向量 / 图谱清干净，
+        # 否则会留下「记录没了、向量还在」的幽灵数据，检索还能命中
+        log.warning(
+            "删除任务后台清理投递失败，改为同步清理：task_id=%s",
+            payload.task_id, exc_info=True,
+        )
+        import_task_service.cleanup_task_artifacts(payload)
+
+
+# ── 知识库成员与角色（owner / 超管可管理；editor 可上传，viewer 只读）─────
+
+
+class KbMemberOut(BaseModel):
+    user_id: int
+    username: Optional[str] = None
+    role: str
+
+
+class KbMemberAdd(BaseModel):
+    user_id: int = Field(..., ge=1)
+    role: str = Field(default="viewer", description="editor / viewer")
+
+
+@router.get(
+    "/{kb_id}/members",
+    response_model=list[KbMemberOut],
+    summary="知识库成员列表",
+)
+def list_kb_members(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> list[KbMemberOut]:
+    """成员名单只有管理者能看（含用户名，属租户内信息）。"""
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_manage_kb(db, kb, ctx):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
+    from app.models.tenant import KbMember
+
+    rows = db.scalars(
+        select(KbMember).where(KbMember.kb_id == kb_id).order_by(KbMember.id.asc())
+    ).all()
+    users = {
+        u.id: u.username
+        for u in db.scalars(select(User).where(User.id.in_([r.user_id for r in rows]))).all()
+    } if rows else {}
+    return [
+        KbMemberOut(user_id=row.user_id, username=users.get(row.user_id), role=row.role)
+        for row in rows
+    ]
+
+
+@router.post(
+    "/{kb_id}/members",
+    response_model=KbMemberOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="添加/更新知识库成员角色",
+)
+def add_kb_member(
+    kb_id: int,
+    body: KbMemberAdd,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> KbMemberOut:
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_manage_kb(db, kb, ctx):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
+    from app.models.tenant import KB_ROLE_VALUES, KbMember
+
+    if body.role not in KB_ROLE_VALUES:
+        raise HTTPException(
+            status_code=400, detail=f"角色必须是 {'/'.join(KB_ROLE_VALUES)}"
+        )
+    if db.get(User, body.user_id) is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    # 跨租户防线：成员必须与本库同租户
+    member = db.get(User, body.user_id)
+    member_tenant = getattr(member, "tenant_id", None) or 1
+    if member_tenant != (kb.tenant_id or 1):
+        raise HTTPException(status_code=400, detail="不能添加其他租户的用户为成员")
+    row = db.scalar(
+        select(KbMember).where(KbMember.kb_id == kb_id, KbMember.user_id == body.user_id)
+    )
+    if row is None:
+        row = KbMember(kb_id=kb_id, user_id=body.user_id, role=body.role)
+        db.add(row)
+    else:
+        row.role = body.role
+    db.commit()
+    return KbMemberOut(user_id=body.user_id, username=member.username, role=row.role)
+
+
+@router.delete(
+    "/{kb_id}/members/{user_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="移除知识库成员",
+)
+def remove_kb_member(
+    kb_id: int,
+    user_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> None:
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_manage_kb(db, kb, ctx):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
+    from app.models.tenant import KbMember
+
+    row = db.scalar(
+        select(KbMember).where(KbMember.kb_id == kb_id, KbMember.user_id == user_id)
+    )
+    if row is not None:
+        db.delete(row)
+        db.commit()

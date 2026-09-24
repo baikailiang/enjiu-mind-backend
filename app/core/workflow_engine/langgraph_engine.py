@@ -17,8 +17,6 @@ import asyncio
 import time
 from typing import Annotated, Any, Callable, Optional, TypedDict
 
-import operator
-
 from langgraph.graph import END, START, StateGraph
 
 from app.core.workflow_engine.dsl import GraphSpec, NodeSpec
@@ -439,7 +437,9 @@ class LangGraphEngine:
             rt.result.status = "stopped"
             rt._skip_pending("stopped")
             rt._finalize()
-            rt._emit(WorkflowEventType.WORKFLOW_STOPPED, {"run_id": rt.run_id})
+            rt._emit(WorkflowEventType.WORKFLOW_STOPPED, {
+                "run_id": rt.run_id, **rt.result.to_payload(),
+            })
             return rt.result
         except _NodeFailed as exc:
             rt.result.status = "failed"
@@ -448,11 +448,10 @@ class LangGraphEngine:
             rt.result.error_code = exc.info.code
             rt._skip_pending("run_failed")
             rt._finalize()
+            # 与 GraphEngine 同口径：失败事件也带 elapsed_time / total_tokens，
+            # 否则运行历史里失败记录的耗时与 Token 永远是 0。
             rt._emit(WorkflowEventType.WORKFLOW_FAILED, {
-                "run_id": rt.run_id,
-                "error": exc.message,
-                "error_node_id": exc.node_id,
-                "error_code": exc.info.code,
+                "run_id": rt.run_id, **rt.result.to_payload(),
             })
             return rt.result
         else:

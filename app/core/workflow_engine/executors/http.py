@@ -2,6 +2,8 @@
 HTTP 请求节点执行器。
 
 - URL/Header/Params/Body 均支持变量插值；
+- headers / params 同时接受 `{名字: 值}` 与前端面板的 `[{key, value}]` 两种形状；
+- URL 里已带的查询串与配置的 params 合并（不覆盖丢弃）；
 - 内置私网地址（SSRF）防护，遵循项目 URL_ALLOW_PRIVATE_HOSTS 配置约定（只读）；
 - 响应体超过 10MB 截断。
 """
@@ -10,7 +12,7 @@ import ipaddress
 import json
 import socket
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse, urlsplit, urlunsplit
 
 import httpx
 
@@ -24,6 +26,49 @@ from app.core.workflow_engine.executors.base import (
 _MAX_BODY_BYTES = 10 * 1024 * 1024
 _DEFAULT_TIMEOUT = 30.0
 _MAX_TIMEOUT = 300.0
+
+
+def normalize_key_values(raw: Any) -> dict[str, str]:
+    """把节点配置里的 headers / params 规整成 `{名字: 值}`。
+
+    前端面板存的是 `[{key, value}]` 数组（见 components/workflow/panels.tsx 的
+    HttpPanel / ToolPanel 与 types/workflow.ts 的 `KeyValueItem[]`），而后端早先
+    只认 dict，直接 `.items()` —— 于是「加了任意一个 Header 或查询参数」的 HTTP /
+    工具节点一运行就抛 `AttributeError: 'list' object has no attribute 'items'`，
+    整条链路失败。这里两种形状都收：dict 原样规整（存量 DSL / 导入的 YAML 走这条），
+    数组按 key/value 取，key 为空的项跳过。
+    """
+    if not raw:
+        return {}
+    items: list[tuple[Any, Any]] = []
+    if isinstance(raw, dict):
+        items = list(raw.items())
+    elif isinstance(raw, (list, tuple)):
+        for item in raw:
+            if isinstance(item, dict):
+                items.append((item.get("key"), item.get("value")))
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                items.append((item[0], item[1]))
+    return {str(k): _to_text(v) for k, v in items if k}
+
+
+def merge_url_params(url: str, params: dict[str, str]) -> tuple[str, dict[str, str]]:
+    """把 URL 里已经写好的查询串与节点配置的 params 合并。
+
+    httpx 的 `params=` 是**替换**整段查询串而不是追加，所以「URL 里写了
+    `?fixed=1`、面板里又配了 `page=2`」时 `fixed=1` 会被静默丢掉。这里先把 URL
+    自身的查询串解析出来，与配置项合并（同名以配置的为准），再把 URL 上的查询串
+    摘掉，交给 httpx 统一拼。顺序保持「URL 原有的在前、配置的在后」。
+    """
+    if not params:
+        return url, params
+    parts = urlsplit(url)
+    if not parts.query:
+        return url, params
+    existing = dict(parse_qsl(parts.query, keep_blank_values=True))
+    merged = {**existing, **params}
+    stripped = urlunsplit((parts.scheme, parts.netloc, parts.path, "", parts.fragment))
+    return stripped, merged
 
 
 class HttpExecutor(NodeExecutor):
@@ -50,8 +95,9 @@ class HttpExecutor(NodeExecutor):
         if method in ("GET", "HEAD") and body_type != "none":
             raise ValueError(f"HTTP 节点 {ctx.node.id}：{method} 请求不支持 Body")
 
-        headers = {str(k): _to_text(v) for k, v in (resolved.get("headers") or {}).items() if k}
-        params = {str(k): _to_text(v) for k, v in (resolved.get("params") or {}).items() if k}
+        headers = normalize_key_values(resolved.get("headers"))
+        params = normalize_key_values(resolved.get("params"))
+        request_url, params = merge_url_params(url, params)
 
         data: Any = None
         content: bytes | None = None
@@ -70,7 +116,7 @@ class HttpExecutor(NodeExecutor):
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects) as client:
             resp = await client.request(
                 method,
-                url,
+                request_url,
                 headers=headers,
                 params=params or None,
                 json=data if body_type == "json" else None,

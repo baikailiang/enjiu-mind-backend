@@ -10,6 +10,7 @@ wf_node_executions），并向上提供 SSE 订阅句柄与单节点沙箱试跑
 """
 import asyncio
 import json
+import logging
 import time
 from datetime import datetime
 from typing import Any, Optional
@@ -31,6 +32,8 @@ from app.core.workflow_engine.executors.base import NodeExecutionContext
 from app.core.workflow_engine.variables import VariablePool
 from app.db.session import SessionLocal
 from app.models.workflow import WfNodeExecution, WfNodeExecutionLog, WfWorkflowRun
+
+log = logging.getLogger(__name__)
 
 _TERMINAL_EVENTS = {
     "workflow.completed",
@@ -210,7 +213,9 @@ async def _drive_run(
     engine: GraphEngine,
     tenant_id: int,
 ) -> None:
-    persist_queue: asyncio.Queue[WorkflowEvent] = asyncio.Queue()
+    persist_queue: asyncio.Queue[Any] = asyncio.Queue()
+    # 队列关闭哨兵：消费者收到它就退出（不能用 None 之外的普通值，事件是对象）
+    _sentinel = object()
 
     def on_event(event: WorkflowEvent) -> None:
         # 给持久化事件补 tenant_id（node 事件里没有）
@@ -220,7 +225,26 @@ async def _drive_run(
         if event.type != "node.delta":
             persist_queue.put_nowait(event)
 
+    async def _consume_persist_queue() -> None:
+        """单消费者：事件一到就落库，而不是等整次运行结束后再一次性排空。
+
+        之前是「run() 返回后在 finally 里 drain」，于是运行期间数据库里看不到任何
+        节点记录，进程若中途崩溃则这次运行连一条节点执行明细都不会留下。改成并发
+        消费者后，节点状态随执行进度增量落库（顺序仍由单消费者 FIFO 保证，终止事件
+        一定排在所有节点事件之后）。
+        """
+        while True:
+            item = await persist_queue.get()
+            if item is _sentinel:
+                return
+            try:
+                await _persist_one(item)
+            except Exception:  # noqa: BLE001
+                # 落库失败不能打断事件流（SSE 与引擎都还在跑），记日志继续
+                log.exception("工作流事件落库失败：%s", getattr(item, "type", "?"))
+
     engine._on_event = on_event
+    consumer = asyncio.create_task(_consume_persist_queue())
     try:
         result = await engine.run()
         # 兜底落库最终状态（stop 场景 engine.run 内部也发 stopped 事件）
@@ -232,10 +256,12 @@ async def _drive_run(
                 })
             )
     finally:
-        # 串行消费者：逐条 to_thread 写库
-        while not persist_queue.empty():
-            event = persist_queue.get_nowait()
-            await _persist_one(event)
+        persist_queue.put_nowait(_sentinel)
+        try:
+            # 等消费者把队列排空再放行 finished：阻塞式 /run 返回时数据必须已经落库
+            await consumer
+        except BaseException:  # noqa: BLE001  含 CancelledError（进程收尾场景）
+            consumer.cancel()
         _ACTIVE_RUNS.pop(handle.run_id, None)
         handle.finished.set()
 

@@ -3,15 +3,21 @@
 
 知识库（或模型中心默认）解析出的 EmbeddingConfig 里带着厂商地址，据此分流：
 
-- 智谱（open.bigmodel.cn）：走 zhipu_embedding_client，调用时把登记维度通过
-  dimensions 传给服务端（embedding-3 支持自定义档位），返回向量与登记值一致；
-- 阿里云百炼（aliyuncs.com）：走 dashscope_embedding_client（DashScope SDK），
-  同理对支持自定义维度的模型传 dimension；
+- 智谱（open.bigmodel.cn）：走 zhipu_embedding_client；
+- 阿里云百炼（aliyuncs.com）：走 dashscope_embedding_client（DashScope SDK）；
+- 火山引擎 (ark.cn-beijing.volces.com)：走 volces_embedding_client（Ark SDK，
+  doubao-embedding-vision 多模态向量）；
+- 百度千帆 (qianfan.baidubce.com)：走 baidu_embedding_client；
 - 其余（本地部署、别家厂商）：走 embedding_client 的通用 OpenAI 兼容接口。
 
-不路由的话智谱 / 阿里云也都能调通（它们的接口兼容 OpenAI 协议），但通用链路
-不带维度参数：手填的非默认档会拿到默认档的向量，与登记维度对不上，在维度
-校验那一步报错——知识库选了模型却导不进去。
+各家之所以要单独接，是把「模型中心的登记值」真正作用到调用上，否则会拿到
+与登记维度不一致的向量：
+
+- 智谱 embedding-3 用 dimensions 对齐 256/512/1024/2048；
+- 阿里云 qwen3.7 / v4 / v3 用 dimension 对齐自定义档位；
+- 火山 doubao-embedding-vision 只走 Ark 的 multimodal_embeddings，不走通用
+  OpenAI /embeddings（视觉向量模型没有标准文本端点）；
+- 百度千帆 v2 本身是 OpenAI 兼容端，但带「单批 16 条上限」的厂商限制，单独走。
 
 入库（document_indexer 等各索引器）与检索（Haystack 的查询向量组件）都必须
 走这同一条路由：查询向量和库里的向量必须出自同一个模型、同一个向量空间，
@@ -22,8 +28,10 @@ from typing import Optional
 
 from app.core.config import settings
 from app.services import (
+    baidu_embedding_client,
     dashscope_embedding_client,
     embedding_client,
+    volces_embedding_client,
     zhipu_embedding_client,
 )
 from app.services.embedding_client import EmbeddingConfig
@@ -45,4 +53,8 @@ def embed_texts(
         return zhipu_embedding_client.embed_texts(texts, config)
     if dashscope_embedding_client.is_dashscope_base(api_base):
         return dashscope_embedding_client.embed_texts(texts, config)
+    if volces_embedding_client.is_volces_base(api_base):
+        return volces_embedding_client.embed_texts(texts, config)
+    if baidu_embedding_client.is_baidu_base(api_base):
+        return baidu_embedding_client.embed_texts(texts, config)
     return embedding_client.embed_texts(texts, config)

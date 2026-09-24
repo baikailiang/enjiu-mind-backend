@@ -17,6 +17,8 @@ ImportTaskStage = Literal[
     "chunking",
     "embedding",
     "indexing",
+    "summarizing",
+    "graph_building",
     "success",
     "failed",
 ]
@@ -41,6 +43,8 @@ class ImportTask(BaseModel):
     image_paths: list[str]
     # 任务结果详情（分块/向量数量、使用的模型）；未跑完或旧数据为 None
     result: Optional[dict]
+    # LLM 生成的知识概览（后置任务产物）。可空：未生成 / 失败 / 历史旧数据为 None
+    summary: Optional[str] = None
     url_source_id: Optional[int]
     source_url: Optional[str]
     canonical_url: Optional[str]
@@ -204,6 +208,20 @@ class ImportTaskPictureText(BaseModel):
     text: str
 
 
+class ImportTaskArtifact(BaseModel):
+    """按需生成的后置产物：知识总结 / 知识图解 / 思维导图。
+
+    这几种产物不在解析阶段生成，由用户在结果详情里手动触发，生成一次后落库缓存。
+    content 为 Markdown（知识总结）或 Mermaid 源码（知识图解 / 思维导图）。
+    """
+
+    status: str
+    content: Optional[str] = None
+    model: Optional[str] = None
+    generated_at: Optional[str] = None
+    error: Optional[str] = None
+
+
 class ImportTaskResultDetail(BaseModel):
     """导入任务的结果详情，任务结束后供前端展示。"""
 
@@ -220,6 +238,17 @@ class ImportTaskResultDetail(BaseModel):
     # 音视频任务的 Markdown 就是转写文本，前端据此选择展示标题
     is_transcript: bool = False
     ocr_items: list[ImportTaskPictureText] = []
+    # 解析成功但没能写进向量库时的提示语（正常进库为 None）：
+    # 前端据此不要只显示「成功」，要说清「没进向量库、检索不到」
+    warning: Optional[str] = None
+    # 知识概览（后置任务产物）。可空：历史旧任务 / 未开启 / 生成失败
+    summary: Optional[str] = None
+    # built / failed / skipped；None 表示还没跑过概览逻辑的旧任务
+    summary_status: Optional[str] = None
+    summary_error: Optional[str] = None
+    # 按需生成的三种产物，键为 summary / diagram / mindmap。
+    # 不存在该键 = 还没生成过；前端据此显示「生成」入口
+    artifacts: dict[str, ImportTaskArtifact] = {}
 
 
 class ImportBatchSummary(BaseModel):

@@ -4,6 +4,10 @@
 走 OpenAI 兼容的 `POST {base}/embeddings` 接口，Xinference / TEI / vLLM /
 one-api / 硅基流动这些都认这套协议。
 
+阿里云百炼（aliyuncs.com）是唯一的例外：它的向量模型只保留 DashScope SDK
+一种调用方式，`embed_texts` 会把这类地址转交 `dashscope_embedding_client`，
+不会落在这里的 OpenAI 兼容接口上。
+
 用哪套服务由调用方决定：知识库（或模型中心的默认）解析出的模型配置通过
 `EmbeddingConfig` 传进来；不传时沿用 settings 里的 EMBEDDING_* 环境配置。
 只在 worker 里被用到（经各索引器），API 进程不碰。
@@ -145,12 +149,25 @@ def embed_texts(
     config 是知识库（或模型中心默认）解析出的模型配置；不传时沿用 settings
     的 EMBEDDING_* 环境配置。分批发送：一次塞太多既容易超时，也可能超过
     服务端的单请求上限。
+
+    阿里云百炼的地址不在这里处理：一律转交 dashscope_embedding_client 走
+    DashScope SDK（见下方注释）。
     """
     if not texts:
         return []
     active = _active_config(config)
     if not active.api_base:
         raise RuntimeError("未配置向量服务地址，无法做向量化")
+
+    # 阿里云百炼的向量模型只保留 DashScope SDK 一种调用方式：拦在这里转交
+    # dashscope_embedding_client（它会把登记的 compatible-mode 地址换算成
+    # `.../api/v1`，并按模型决定是否传 dimension），不会落到下面的 OpenAI
+    # 兼容接口。函数内导入：dashscope_embedding_client 反向依赖本模块的
+    # EmbeddingConfig / config_from_model，顶层导入会成环。
+    from app.services import dashscope_embedding_client
+
+    if dashscope_embedding_client.is_dashscope_base(active.api_base):
+        return dashscope_embedding_client.embed_texts(texts, active)
 
     batch_size = max(1, settings.EMBEDDING_BATCH_SIZE)
     vectors: list[list[float]] = []

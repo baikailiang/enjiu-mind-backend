@@ -1,0 +1,131 @@
+"""
+智谱（BigModel / ZhipuAI）对话与视觉模型封装：chat.completions。
+
+跟阿里云百炼（dashscope_client）同一种接法：按模型地址路由到对应 SDK，作为
+深度思考（llm）与视觉模型（vlm）两条调用链上的一个「厂商分支」。官方文档
+《对话补全》给的端点本身是 OpenAI 兼容的：
+
+    POST https://open.bigmodel.cn/api/paas/v4/chat/completions
+    Authorization: Bearer <api_key>
+
+智谱官方 SDK `zhipuai` 的 `ZhipuAI(api_key, base_url).chat.completions.create`
+就是对这个端点的封装，且 `ZhipuAI` 构造支持 `base_url`，无需像 DashScope 那样
+切全局地址。响应与 OpenAI 同构（choices[0].message.content / usage）。
+
+- 文本（深度思考/对话）：`chat.completions` 传标准 messages 即可
+- 视觉（GLM-4V 画面理解）：content 里混排 `{"type":"text"}` 与
+  `{"type":"image_url","image_url":{"url": "data:...;base64,..."}}`
+
+其他模块的使用方式（llm.py / vlm_client.py 已按此接线）：
+
+    if zhipu_client.is_zhipu_base(cfg.api_base):
+        text, usage = zhipu_client.text_generation(
+            messages, model=..., api_key=..., api_base=...)
+    ...
+    if zhipu_client.is_zhipu_base(config.api_base):
+        text = zhipu_client.multimodal_describe(
+            frame_paths, prompt, model=..., api_key=..., api_base=...)
+"""
+import base64
+import logging
+from pathlib import Path
+from typing import Optional
+
+log = logging.getLogger(__name__)
+
+
+def is_zhipu_base(api_base: Optional[str]) -> bool:
+    """这段地址是不是智谱（BigModel）服务。
+
+    智谱只有一套 OpenAI 兼容端点（open.bigmodel.cn/api/paas/v4），所以这里按
+    域名判断即可；不是 open.bigmodel.cn 的地址不受影响。
+    """
+    return bool(api_base) and "open.bigmodel.cn" in api_base
+
+
+def _client(api_key: str, api_base: str):
+    try:
+        from zhipuai import ZhipuAI  # 惰性导入：只在真走智谱端点时才拉起
+    except ImportError as exc:
+        raise RuntimeError("未安装 zhipuai SDK，无法调用智谱模型") from exc
+    return ZhipuAI(api_key=api_key, base_url=api_base.rstrip("/"))
+
+
+def _usage_dict(resp) -> dict:
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return {}
+    if isinstance(usage, dict):
+        return dict(usage)
+    return {
+        k: getattr(usage, k, None)
+        for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+    }
+
+
+def text_generation(
+    messages: list[dict],
+    *,
+    model: str,
+    api_key: str,
+    api_base: str,
+    temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+) -> tuple[str, dict]:
+    """文本生成（深度思考 / 对话）：一次性非流式，返回 (text, usage)。
+
+    messages 直接沿用 OpenAI 兼容的 `[{role, content}]`，智谱端点与 SDK 都认。
+    """
+    kwargs: dict = {"model": model, "messages": messages, "stream": False}
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    if max_tokens:
+        kwargs["max_tokens"] = int(max_tokens)
+    resp = _client(api_key, api_base).chat.completions.create(**kwargs)
+
+    choices = getattr(resp, "choices", None)
+    if not choices:
+        raise RuntimeError("智谱对话补全没有返回 choices")
+    message = getattr(choices[0], "message", None)
+    text = (getattr(message, "content", "") or "") if message is not None else ""
+    return text, _usage_dict(resp)
+
+
+def multimodal_describe(
+    frame_paths: list[Path],
+    prompt: str,
+    *,
+    model: str,
+    api_key: str,
+    api_base: str,
+    max_tokens: Optional[int] = None,
+) -> str:
+    """把若干本地帧交给视觉模型（GLM-4V），换回一段文字描述。
+
+    与 vlm_client 的 OpenAI 兼容路径同一套 content 形态（text + image_url），
+    智谱 SDK 对这套 messages 原生支持，图片用 base64 data URL。
+    """
+    content: list[dict] = [{"type": "text", "text": prompt}]
+    for frame in frame_paths:
+        data = frame.read_bytes()
+        mime = "image/png" if frame.suffix.lower() == ".png" else "image/jpeg"
+        content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"},
+            }
+        )
+    messages = [{"role": "user", "content": content}]
+    kwargs: dict = {"model": model, "messages": messages, "stream": False}
+    if max_tokens:
+        kwargs["max_tokens"] = int(max_tokens)
+    resp = _client(api_key, api_base).chat.completions.create(**kwargs)
+
+    choices = getattr(resp, "choices", None)
+    if not choices:
+        raise RuntimeError("智谱多模态对话没有返回 choices")
+    message = getattr(choices[0], "message", None)
+    text = (getattr(message, "content", "") or "").strip() if message is not None else ""
+    if not text:
+        raise RuntimeError("智谱多模态对话返回了空描述")
+    return text

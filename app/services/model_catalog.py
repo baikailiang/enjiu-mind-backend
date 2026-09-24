@@ -127,28 +127,15 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
             ModelChoice("doubao-embedding-vision", "doubao-embedding-vision", 2048),
         ],
     },
-    "openai": {
-        # 深度思考、视觉理解两类里都不再列 OpenAI，所以这两个键都不写。
-        # 向量那一类没提，键保留——不过前端另有一层把它从向量里也摘了
-        # （见 model-catalog-supplement.ts 的 VENDOR_REMOVALS）
-        MODEL_TYPE_EMBEDDING: [
-            ModelChoice("text-embedding-3-large", "text-embedding-3-large", 3072),
-            ModelChoice("text-embedding-3-small", "text-embedding-3-small", 1536),
-        ],
-    },
     "deepseek": {
         MODEL_TYPE_LLM: [
-            ModelChoice("deepseek-v4-flash", "deepseek-v4-flash（快、便宜）"),
+            ModelChoice("deepseek-flash", "deepseek-flash（快、便宜）"),
             ModelChoice("deepseek-v4-pro", "deepseek-v4-pro（效果最好）"),
-            ModelChoice(
-                "deepseek-v4-flash-vision-exp",
-                "deepseek-v4-flash-vision-exp（实验版，支持图片输入）",
-            ),
         ],
+        # 视觉理解：flash 一个模型同时吃文字和图片（官方文档里视觉模型只有
+        # flash 接图片输入），所以视觉这一类只列 flash
         MODEL_TYPE_VLM: [
-            ModelChoice(
-                "deepseek-v4-flash-vision-exp", "deepseek-v4-flash-vision-exp（实验版）"
-            ),
+            ModelChoice("deepseek-flash", "deepseek-flash（支持图片输入）"),
         ],
         # 官方没有 embedding 接口，不写 MODEL_TYPE_EMBEDDING
     },
@@ -157,6 +144,7 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
             ModelChoice("kimi-k3", "kimi-k3（旗舰，1M 上下文）"),
             ModelChoice("kimi-k2.6", "kimi-k2.6"),
             ModelChoice("kimi-k2.7-code", "kimi-k2.7-code（代码强化）"),
+            ModelChoice("kimi-k2.7-code-highspeed", "kimi-k2.7-code-highspeed（代码高速版）"),
         ],
         # k 系列一个模型同时吃文字和图片，视觉这一类指向同一批
         MODEL_TYPE_VLM: [
@@ -171,10 +159,12 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
         ],
         MODEL_TYPE_VLM: [
             ModelChoice("hy-vision-2.0-instruct", "hy-vision-2.0-instruct（推荐）"),
-            ModelChoice("hunyuan-t1-vision", "hunyuan-t1-vision（深度推理）"),
+            # t1-vision 与 turbos-vision-video 用带日期的版本号：TokenHub 上的调用示例
+            # 给的就是这两个（对应官方文档的版本化 ID），不带日期的短名不保证能解析
+            ModelChoice("hunyuan-t1-vision-20250916", "hunyuan-t1-vision-20250916（深度推理）"),
             ModelChoice(
-                "hunyuan-turbos-vision-video",
-                "hunyuan-turbos-vision-video（支持视频）",
+                "hunyuan-turbos-vision-video-20250728",
+                "hunyuan-turbos-vision-video-20250728（支持视频）",
             ),
         ],
         MODEL_TYPE_EMBEDDING: [
@@ -193,7 +183,17 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
             ),
         ],
         MODEL_TYPE_VLM: [
-            ModelChoice("Qwen/Qwen3.6-35B-A3B", "Qwen/Qwen3.6-35B-A3B"),
+            # 这里必须是**多模态**模型：硅基流动把文本模型和多模态模型混在同一个
+            # /chat/completions 上，区别只在 messages[].content——文本模型传字符串，
+            # 多模态模型要传 [{type:"text"},{type:"image_url",image_url:{url}}] 数组
+            # （见官方「多模态输入」文档）。所以视觉这一类只能列 VL / VLM 系列，
+            # 之前这里填的 Qwen/Qwen3.6-35B-A3B 是纯文本 MoE 模型，传图它是不认的。
+            ModelChoice("Qwen/Qwen3-VL-32B-Instruct", "Qwen/Qwen3-VL-32B-Instruct（推荐）"),
+            ModelChoice("Qwen/Qwen3-VL-8B-Instruct", "Qwen/Qwen3-VL-8B-Instruct（快、便宜）"),
+            ModelChoice(
+                "Qwen/Qwen3-VL-30B-A3B-Instruct",
+                "Qwen/Qwen3-VL-30B-A3B-Instruct（性价比）",
+            ),
         ],
         MODEL_TYPE_EMBEDDING: [
             ModelChoice("BAAI/bge-m3", "BAAI/bge-m3（多语言，与本地默认同款）", 1024),
@@ -216,11 +216,17 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
         MODEL_TYPE_LLM: [
             ModelChoice("ernie-5.1", "ernie-5.1（效果最好）"),
             ModelChoice("ernie-5.0", "ernie-5.0"),
-            ModelChoice("ernie-4.5-turbo", "ernie-4.5-turbo（快、便宜）"),
+            # 千帆文本生成里没有裸的 ernie-4.5-turbo：官方模型列表只有
+            # -32k / -128k / -20260402 这三个后缀版，所以用 -128k
+            ModelChoice("ernie-4.5-turbo-128k", "ernie-4.5-turbo-128k（快、便宜）"),
         ],
-        # 千帆 v2 推理接口兼容 OpenAI 规范，向量端点复用 vlm_client 里的公共 base
+        # 千帆 v2 推理接口兼容 OpenAI 规范，向量端点复用 vlm_client 里的公共 base。
+        # embedding-v1 固定 384 维；bge-large-zh / bge-large-en 固定 1024 维
+        # （均来自千帆官方向量模型表）
         MODEL_TYPE_EMBEDDING: [
             ModelChoice("embedding-v1", "embedding-v1", 384),
+            ModelChoice("bge-large-zh", "bge-large-zh", 1024),
+            ModelChoice("bge-large-en", "bge-large-en", 1024),
         ],
     },
 }
@@ -240,30 +246,49 @@ VENDOR_MODEL_HINTS: dict[str, str] = {
 # 公共地址不是一回事。这种情况只覆盖那一类，别动厂商级的值。
 #
 # 地址里可以带 `{占位符}`，占位符声明在 VENDOR_API_BASE_VARS 里，由用户填。
-# 注意末尾不带 /embeddings：调用方按 OpenAI 协议自己拼 `{base}/embeddings`，
-# 这里写上去会变成 /embeddings/embeddings。
+#
+# 走 OpenAI 兼容接口的厂商注意末尾不带 /embeddings：调用方按该协议自己拼
+# `{base}/embeddings`，这里写上去会变成 /embeddings/embeddings。百炼不在此列——
+# 阿里云的模型一律走 DashScope SDK，SDK 自己带端点路径，所以下面给的是 SDK 原生
+# 端点 `.../api/v1`，让界面上展示的地址与实际调用协议一致（老的
+# `.../compatible-mode/v1` 由 dashscope_client / dashscope_embedding_client 的
+# 换算层兜住，用户已经填了那种也能落到 SDK）。
 VENDOR_TYPE_API_BASE: dict[str, dict[str, str]] = {
     "qwen": {
+        # 三类用途统一走百炼的工作空间专属地址（WorkspaceId 由用户填）。
+        # 阿里云一律走 DashScope SDK，这里给 SDK 原生端点 `.../api/v1`
+        MODEL_TYPE_LLM: (
+            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
+        ),
+        MODEL_TYPE_VLM: (
+            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
+        ),
         MODEL_TYPE_EMBEDDING: (
-            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
         ),
     },
 }
 
 # 上面那些模板里的占位符要怎么填
+def _bailian_workspace_var() -> list[ApiBaseVar]:
+    return [
+        ApiBaseVar(
+            name="WorkspaceId",
+            label="百炼业务空间 ID",
+            hint="形如 llm-xxxxxxxxxxxx，在百炼控制台的业务空间详情里",
+            doc_url=(
+                "https://bailian.console.aliyun.com/cn-beijing?tab=api#/api/"
+                "?type=app&url=2782167"
+            ),
+        )
+    ]
+
+
 VENDOR_API_BASE_VARS: dict[str, dict[str, list[ApiBaseVar]]] = {
     "qwen": {
-        MODEL_TYPE_EMBEDDING: [
-            ApiBaseVar(
-                name="WorkspaceId",
-                label="百炼业务空间 ID",
-                hint="形如 llm-xxxxxxxxxxxx，在百炼控制台的业务空间详情里",
-                doc_url=(
-                    "https://bailian.console.aliyun.com/cn-beijing?tab=api#/api/"
-                    "?type=app&url=2782167"
-                ),
-            ),
-        ],
+        MODEL_TYPE_LLM: _bailian_workspace_var(),
+        MODEL_TYPE_VLM: _bailian_workspace_var(),
+        MODEL_TYPE_EMBEDDING: _bailian_workspace_var(),
     },
 }
 

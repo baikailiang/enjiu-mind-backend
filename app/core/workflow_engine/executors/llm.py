@@ -1,17 +1,21 @@
 """
 LLM 节点执行器 + 共享调用层。
 
-密钥解析优先级：节点配置 api_key > 环境变量 VLM_{PROVIDER}_API_KEY（与项目
-vlm_client 同一套配置约定，本模块只读 settings，不修改其值）。
-`resolve_llm_config` / `chat_completion` 供问题分类器、参数提取器等节点复用。
+密钥解析优先级：节点配置 api_key > 模型中心登记记录（仅「从模型中心选模型」的
+LLM 节点带 model_type 字段，按 用途+厂商+模型名 严格匹配一条启用记录）> 环境变量
+VLM_{PROVIDER}_API_KEY（与项目 vlm_client 同一套配置约定，本模块只读 settings，
+不修改其值）。`resolve_llm_config` / `chat_completion` 供问题分类器、参数提取器
+等节点复用（后两者不传 model_type，走原来的链路，行为不变）。
 """
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 import httpx
 
 from app.core.config import settings
+from app.services import dashscope_client, volces_client, zhipu_client
 from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
 from app.core.workflow_engine.executors.base import (
     NodeExecutionContext,
@@ -19,6 +23,8 @@ from app.core.workflow_engine.executors.base import (
     NodeExecutor,
     TokenUsage,
 )
+
+log = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 120.0
 _MAX_TIMEOUT = 600.0
@@ -31,7 +37,18 @@ VENDOR_DEFAULT_BASES = {
     "moonshot": "https://api.moonshot.cn/v1",
     "doubao": "https://ark.cn-beijing.volces.com/api/v3",
     "siliconflow": "https://api.siliconflow.cn/v1",
-    "openai": "https://api.openai.com/v1",
+    # 腾讯混元：走 TokenHub（MaaS 统一网关）的 OpenAI 兼容端点，鉴权用 Bearer API Key，
+    # 请求/响应结构与 OpenAI 一致，所以和上面几家共用同一条通用链路
+    "hunyuan": "https://tokenhub.tencentmaas.com/v1",
+    # MiniMax：官方同时提供 Anthropic 兼容与 OpenAI 兼容两套协议，这里走 OpenAI 兼容
+    # （POST {base}/chat/completions，Authorization: Bearer <MINIMAX_API_KEY>）。
+    # 地址与 vlm_client.VENDORS 里的厂商级配置保持一致（国内站；国际站 api.minimax.io/v1）
+    "minimax": "https://api.minimaxi.com/v1",
+    # 百度千帆 v2 版推理接口兼容 OpenAI 规范：对话端点是
+    # POST https://qianfan.baidubce.com/v2/chat/completions，鉴权用千帆 API Key
+    # （Authorization: Bearer <API Key>），请求体与响应体结构与 OpenAI 一致，
+    # 所以走下面同一条通用链路，不需要单独的 SDK 分支
+    "baidu": "https://qianfan.baidubce.com/v2",
 }
 
 
@@ -49,17 +66,37 @@ def resolve_llm_config(
     model: str = "",
     api_base: str = "",
     api_key: str = "",
+    model_type: str = "",
     node_id: str = "",
 ) -> LlmConfig:
-    """解析 LLM 连接配置并快速失败（错误码 LLM_CONFIG_ERROR）。"""
+    """解析 LLM 连接配置并快速失败（错误码 LLM_CONFIG_ERROR）。
+
+    api_base / api_key 各自独立解析，优先级一致：节点显式配置 > 模型中心登记
+    记录（仅当调用方传入 model_type，即「从模型中心选模型」的 LLM 节点）>
+    环境变量 > 厂商默认地址。分类器 / 提取器不传 model_type，走原来的链路。
+    """
     provider = str(provider or "custom").strip().lower()
     model = str(model or "").strip() or _env(f"VLM_{provider.upper()}_MODEL", provider)
+    api_base = str(api_base or "").strip()
+    api_key = str(api_key or "").strip()
+
+    # 模型中心：用户是在模型中心把 API Key / 接口地址填进去的（见
+    # ai_model_service.resolve_registered_model 的说明），从中心选模型的节点
+    # 执行时就该用那份配置。严格按「用途 + 厂商 + 模型名」匹配一条启用记录，
+    # 匹配不上就回落环境变量，不做模糊兜底 —— 拿别家厂商的密钥调别家的端点，
+    # 只会产出更难懂的报错。
+    if model_type and (not api_key or not api_base):
+        center = _center_model_config(provider, model, model_type.strip().lower())
+        if center:
+            api_base = api_base or center[0]
+            api_key = api_key or center[1]
+
     api_base = (
-        str(api_base or "").strip()
+        api_base
         or _env(f"VLM_{provider.upper()}_API_BASE", provider)
         or VENDOR_DEFAULT_BASES.get(provider, "")
     )
-    api_key = str(api_key or "").strip() or _env(f"VLM_{provider.upper()}_API_KEY", provider)
+    api_key = api_key or _env(f"VLM_{provider.upper()}_API_KEY", provider)
     if not model:
         raise ClassifiedError(
             ErrorCode.LLM_CONFIG_ERROR,
@@ -78,6 +115,37 @@ def resolve_llm_config(
     return LlmConfig(provider=provider, model=model, api_base=api_base, api_key=api_key)
 
 
+def _center_model_config(provider: str, model: str, model_type: str) -> Optional[tuple[str, str]]:
+    """从模型中心（ai_models 表）按「用途 + 厂商 + 模型名」严格匹配一条启用记录。
+
+    返回 (api_base, api_key)；查无记录 / 数据库不可用一律返回 None，由调用方
+    回落到环境变量兜底。DB 依赖惰性导入，保持本模块与引擎其余部分一样轻
+    （与 knowledge.py 执行器里的 SessionLocal 用法同一套约定）。
+    """
+    try:
+        from sqlalchemy import select
+
+        from app.db.session import SessionLocal
+        from app.models.ai_model import AiModel
+    except Exception:  # noqa: BLE001 - 依赖缺失时与查无记录同样处理
+        return None
+    try:
+        with SessionLocal() as db:  # type: ignore[call-arg]
+            record = db.scalar(
+                select(AiModel).where(
+                    AiModel.model_type == model_type,
+                    AiModel.vendor == provider,
+                    AiModel.model_name == model,
+                    AiModel.enabled.is_(True),
+                )
+            )
+    except Exception:  # noqa: BLE001 - 查询失败回落环境变量，不打断执行链路
+        return None
+    if record is None or not str(getattr(record, "api_key", "") or "").strip():
+        return None
+    return str(record.api_base or ""), str(record.api_key)
+
+
 async def chat_completion(
     cfg: LlmConfig,
     messages: list[dict[str, str]],
@@ -88,11 +156,81 @@ async def chat_completion(
     stream: bool = False,
     emit_delta: Callable[[str], None] = lambda _t: None,
     client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
+    extra_body: Optional[dict[str, Any]] = None,
 ) -> tuple[str, TokenUsage, Optional[str]]:
     """调用 OpenAI 兼容 chat/completions。返回 (text, usage, finish_reason)。
 
     非默认传输（测试）可通过 client_factory 注入。
+
+    阿里云百炼（aliyuncs.com —— 登记成 `.../api/v1` 或 `.../compatible-mode/v1`
+    都一样）一律走 DashScope SDK（Generation.call），不再落到下面的兼容接口；
+    智谱端点（open.bigmodel.cn）走智谱 SDK（chat.completions.create）；
+    火山端点（ark.cn-beijing.volces.com）走 Ark SDK（responses.create）。
+    三家 SDK 都由各自封装一次性拿到结果（阿里云内部按流式收全，见
+    dashscope_client）；其余 OpenAI 兼容端点保持走下面的 chat/completions
+    流程。按地址判断，不硬编码厂商。
     """
+    if dashscope_client.is_dashscope_base(cfg.api_base):
+        _text, _usage = dashscope_client.text_generation(
+            messages,
+            model=cfg.model,
+            api_key=cfg.api_key,
+            api_base=cfg.api_base,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            stream=stream,
+            emit_delta=emit_delta if stream else None,
+            extra_body=extra_body,
+        )
+        # 流式时增量已在 SDK 侧逐块回调过；非流式时在这里补一次全文，
+        # 与下面 OpenAI 兼容路径 _absorb 的收尾行为保持一致（不重复发）
+        if _text and not stream:
+            emit_delta(_text)
+        _tu = TokenUsage()
+        # DashScope 用量键名是 input/output/total_tokens，与 OpenAI 不同
+        if _usage.get("input_tokens") is not None:
+            _tu.prompt_tokens = int(_usage["input_tokens"])
+        if _usage.get("output_tokens") is not None:
+            _tu.completion_tokens = int(_usage["output_tokens"])
+        return _text, _tu, None
+
+    if zhipu_client.is_zhipu_base(cfg.api_base):
+        _text, _usage = zhipu_client.text_generation(
+            messages,
+            model=cfg.model,
+            api_key=cfg.api_key,
+            api_base=cfg.api_base,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if _text:
+            emit_delta(_text)
+        _tu = TokenUsage()
+        if _usage.get("prompt_tokens") is not None:
+            _tu.prompt_tokens = int(_usage["prompt_tokens"])
+        if _usage.get("completion_tokens") is not None:
+            _tu.completion_tokens = int(_usage["completion_tokens"])
+        return _text, _tu, None
+
+    if volces_client.is_volces_base(cfg.api_base):
+        _text, _usage = volces_client.text_generation(
+            messages,
+            model=cfg.model,
+            api_key=cfg.api_key,
+            api_base=cfg.api_base,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        if _text:
+            emit_delta(_text)
+        _tu = TokenUsage()
+        # Ark responses 用量键名是 input/output_tokens，与 OpenAI 不同
+        if _usage.get("input_tokens") is not None:
+            _tu.prompt_tokens = int(_usage["input_tokens"])
+        if _usage.get("output_tokens") is not None:
+            _tu.completion_tokens = int(_usage["output_tokens"])
+        return _text, _tu, None
+
     body: dict[str, Any] = {
         "model": cfg.model,
         "messages": messages,
@@ -103,6 +241,11 @@ async def chat_completion(
         body["max_tokens"] = int(max_tokens)
     if stream:
         body["stream_options"] = {"include_usage": True}
+    if extra_body:
+        # 厂商特有的生成控制参数（如阿里云的 enable_thinking / thinking_budget）
+        # 直接并进请求体：OpenAI 兼容端点不认的键会被忽略，不会因此报错。
+        # 放在最后合并，避免被上面的默认值覆盖。
+        body.update(extra_body)
 
     url = cfg.api_base.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {cfg.api_key}", "Content-Type": "application/json"}
@@ -110,14 +253,32 @@ async def chat_completion(
     text_parts: list[str] = []
     usage = TokenUsage()
     finish_reason: Optional[str] = None
+    reasoning_chars = 0
+    logged_reasoning = False
 
     def _absorb(chunk: dict[str, Any]) -> None:
-        nonlocal finish_reason
+        nonlocal finish_reason, reasoning_chars, logged_reasoning
+        # 部分网关会推 `data: []` / `data: null` 这类非对象负载；不是对象就跳过，
+        # 否则下面的 .get 会抛 AttributeError，把可读的接口错误变成 INTERNAL_ERROR
+        if not isinstance(chunk, dict):
+            return
         choices = chunk.get("choices") or []
         delta = ""
         if choices:
             delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
             delta = delta_obj.get("content") or ""
+            # 推理型模型（qwen-max / o 系列等）会先推一大段 reasoning_content，
+            # 这段时间 content 恒为空。**不透传**（思考过程不是产物正文），
+            # 但必须记下来 —— 否则现象就是「点了生成，前端一直转圈，日志一行没有」，
+            # 完全看不出是模型在思考而不是链路卡死。
+            reasoning = delta_obj.get("reasoning_content") or ""
+            if reasoning:
+                reasoning_chars += len(reasoning)
+                if not logged_reasoning:
+                    logged_reasoning = True
+                    log.info(
+                        "LLM 正在输出思考过程（reasoning_content），正文要等思考结束才开始"
+                    )
         if delta:
             text_parts.append(delta)
             emit_delta(delta)
@@ -170,8 +331,33 @@ async def chat_completion(
         else:
             resp = await client.post(url, json=body, headers=headers)
             _raise(resp)
-            _absorb(resp.json())
+            # 2xx 也可能不是 JSON（网关/反代的 HTML 错误页、代理拦截页）。原来直接
+            # resp.json()，JSONDecodeError 会一路冒到 classify 变成 INTERNAL_ERROR，
+            # 用户看不到「上游返回了非 JSON」这个真正原因，也无法据此排错。
+            try:
+                payload = resp.json()
+            except ValueError as exc:
+                raise ClassifiedError(
+                    ErrorCode.LLM_API_ERROR,
+                    f"LLM 接口返回的不是 JSON（HTTP {resp.status_code}）：{resp.text[:200]}",
+                    suggestion=(
+                        "确认 api_base 指向 OpenAI 兼容的 /chat/completions 端点"
+                        "（不少网关出错时返回 HTML 错误页或空响应）。"
+                    ),
+                    detail={"status": resp.status_code, "body_preview": resp.text[:500]},
+                ) from exc
+            if not isinstance(payload, dict):
+                raise ClassifiedError(
+                    ErrorCode.LLM_API_ERROR,
+                    f"LLM 接口返回的 JSON 不是对象：{type(payload).__name__}",
+                    suggestion="确认 api_base 是 OpenAI 兼容端点；本平台按 chat/completions 的响应结构解析。",
+                    detail={"status": resp.status_code},
+                )
+            _absorb(payload)
 
+    if reasoning_chars:
+        log.info("LLM 思考过程共 %d 字，正文 %d 字",
+                 reasoning_chars, sum(len(t) for t in text_parts))
     return "".join(text_parts), usage, finish_reason
 
 
@@ -185,6 +371,7 @@ class LlmExecutor(NodeExecutor):
             model=str(ctx.get("model") or ""),
             api_base=str(ctx.get("api_base") or ""),
             api_key=str(ctx.get("api_key") or ""),
+            model_type=str(ctx.get("model_type") or ""),
             node_id=ctx.node.id,
         )
         # 2. 解析提示词中的变量引用

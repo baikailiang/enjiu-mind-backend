@@ -21,8 +21,12 @@ import re
 from typing import Any, Optional, Sequence
 
 from app.core.config import settings
+from app.models.tenant import DEFAULT_TENANT_ID, VISIBILITY_VALUES
 
 log = logging.getLogger(__name__)
+
+# 权限字段是否已落到集合 schema 的进程内缓存（describe_collection 一次）
+_collection_fields_cache: dict[str, frozenset[str]] = {}
 
 # 文本字段的上限，建表时写进 schema。单位是 UTF-8 字节数（Milvus 的 max_length
 # 按字节算，一个中文字 3 字节），超长文本在写入前按字节截断
@@ -88,14 +92,31 @@ def build_row(
     text: str,
     speakers: str = "",
     section: str = "",
+    tenant_id: int = DEFAULT_TENANT_ID,
+    owner_id: int = 0,
+    scope_id: int = 0,
+    visibility: str = "PUBLIC_TENANT",
+    scope_type: str = "tenant",
 ) -> dict:
     """拼一条待写入的记录，字段与 `_build_schema` 一一对应（vector 由调用方补上）。
 
     音频、视频、文档、图片都从这里拼行，保证各路写进去的字段名、截断口径完全一致。
     用不到的字段留默认值：文档没有时间点（start_ms / end_ms 是 0），
     音视频没有章节标题（section 为空）。
+
+    权限四件套（tenant/owner/scope/visibility）默认值等价于旧语义
+    （默认租户 / 系统导入 / 全校公开），老调用方不传也能写新 schema。
+
+    scope_type 只为权限标签 dict 的整体透传兼容（chunk_permission_from
+    返回五元组、索引侧 **permission 展开）：Milvus schema 不落这个字段——
+    范围组织由 scope_id 唯一承载，图谱侧（DocumentGraph.permission）
+    才消费类型名。
     """
     return {
+        "tenant_id": int(tenant_id),
+        "owner_id": int(owner_id),
+        "scope_id": int(scope_id),
+        "visibility": truncate(str(visibility), 16),
         "kb_id": int(kb_id),
         "task_id": task_id,
         "filename": truncate(filename, FILENAME_MAX_LENGTH),
@@ -117,6 +138,36 @@ def build_row(
 def is_configured() -> bool:
     """没配 MILVUS_URI 就当没接向量库，上层跳过整个索引步骤。"""
     return bool(settings.MILVUS_URI.strip())
+
+
+# 权限四件套字段名（新旧 schema 的判定依据）
+_PERMISSION_FIELDS = ("tenant_id", "owner_id", "scope_id", "visibility")
+
+
+def collection_fields(name: str) -> frozenset[str]:
+    """集合的字段名集合（进程内缓存）。
+
+    用于新旧 schema 的双模式兼容：旧集合（迁移前）没有权限字段，写入剥离、
+    检索不注入过滤，行为与升级前完全一致；跑完迁移脚本后自动切换到强隔离。
+    """
+    cached = _collection_fields_cache.get(name)
+    if cached is not None:
+        return cached
+    try:
+        client = _get_client()
+        fields = frozenset(
+            item["name"] for item in client.describe_collection(name).get("fields", [])
+        )
+    except Exception:  # noqa: BLE001 - 描述失败按旧 schema 处理（保守兼容）
+        log.warning("描述集合字段失败，按旧 schema 兼容处理：%s", name, exc_info=True)
+        fields = frozenset()
+    if fields:
+        _collection_fields_cache[name] = fields
+    return fields
+
+
+def _collection_has_permission_fields(name: str) -> bool:
+    return all(field in collection_fields(name) for field in _PERMISSION_FIELDS)
 
 
 def _get_client() -> Any:
@@ -195,6 +246,13 @@ def _build_schema(client: Any, dim: Optional[int] = None) -> Any:
     schema.add_field("chunk_index", DataType.INT64)
     schema.add_field("start_ms", DataType.INT64)
     schema.add_field("end_ms", DataType.INT64)
+    # 多租户权限标签：检索前置过滤的依据（tenant 恒定过滤，visibility 三档 OR）
+    schema.add_field("tenant_id", DataType.INT64)
+    schema.add_field("owner_id", DataType.INT64)
+    schema.add_field("scope_id", DataType.INT64)
+    schema.add_field(
+        "visibility", DataType.VARCHAR, max_length=16
+    )
     schema.add_field("speakers", DataType.VARCHAR, max_length=SPEAKERS_MAX_LENGTH)
     schema.add_field("section", DataType.VARCHAR, max_length=SECTION_MAX_LENGTH)
     schema.add_field("text", DataType.VARCHAR, max_length=TEXT_MAX_LENGTH)
@@ -271,6 +329,18 @@ def insert_rows(rows: list[dict]) -> int:
     client = _get_client()
     name = collection_name_for(dim)
     batch_size = max(1, settings.MILVUS_INSERT_BATCH_SIZE)
+    # 旧 schema 集合装不下权限字段：剥离后写入（行为等同升级前），迁移完成
+    # 后这里自动恢复完整打标
+    if not _collection_has_permission_fields(name):
+        log.warning(
+            "集合 %s 尚未迁移到权限 schema，本批写入不带权限标签"
+            "（请运行 scripts/migrate_milvus_permissions.py）",
+            name,
+        )
+        rows = [
+            {k: v for k, v in row.items() if k not in _PERMISSION_FIELDS}
+            for row in rows
+        ]
     inserted = 0
     for start in range(0, len(rows), batch_size):
         batch = rows[start : start + batch_size]
@@ -284,6 +354,10 @@ def insert_rows(rows: list[dict]) -> int:
 SEARCH_OUTPUT_FIELDS = (
     "kb_id",
     "task_id",
+    "tenant_id",
+    "owner_id",
+    "scope_id",
+    "visibility",
     "filename",
     "media_type",
     "content_kind",
@@ -325,6 +399,7 @@ def build_filter(
     media_types: Optional[Sequence[str]] = None,
     content_kinds: Optional[Sequence[str]] = None,
     task_ids: Optional[Sequence[str]] = None,
+    permission: Optional[str] = None,
 ) -> str:
     """拼检索用的过滤表达式。
 
@@ -345,7 +420,24 @@ def build_filter(
             raise RuntimeError(f"task_id 不是合法标识，拒绝拼过滤表达式：{bad}")
         quoted = ", ".join(f'"{t}"' for t in picked)
         parts.append(f"task_id in [{quoted}]")
+    # 权限前置过滤：permission_service.milvus_prefilter() 拼好的表达式片段，
+    # 取值全部来自 int()/白名单，这里只做非空拼接（防泄露的关键闸门，Pre-filtering）
+    if permission:
+        parts.append(str(permission))
     return " and ".join(parts)
+
+
+def _hit_get(hit: Any, key: str, default: Any = None) -> Any:
+    """从 dict 或 pymilvus 的 Hit 对象里取值（两种形态共用一套读取）。"""
+    if isinstance(hit, dict):
+        return hit.get(key, default)
+    getter = getattr(hit, "get", None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except (TypeError, KeyError):
+            pass
+    return getattr(hit, key, default)
 
 
 def search(
@@ -356,6 +448,7 @@ def search(
     media_types: Optional[Sequence[str]] = None,
     content_kinds: Optional[Sequence[str]] = None,
     task_ids: Optional[Sequence[str]] = None,
+    permission: Optional[str] = None,
 ) -> list[dict]:
     """按向量做相似检索，返回命中的记录（含相似度 score）。
 
@@ -375,23 +468,46 @@ def search(
         media_types=media_types,
         content_kinds=content_kinds,
         task_ids=task_ids,
+        permission=permission,
     )
+    # 旧 schema 集合没有权限字段：注入过滤会让 Milvus 报字段不存在。此时
+    # 降级为不过滤（保持升级前的检索行为），并记 warning 提示跑迁移脚本——
+    # 兼容优先（存量数据不可查比隔离缺口更伤），迁移完成即恢复强制隔离
+    output_fields = list(SEARCH_OUTPUT_FIELDS)
+    if permission and not _collection_has_permission_fields(name):
+        log.warning(
+            "集合 %s 尚未迁移到权限 schema，本次检索未注入租户过滤"
+            "（请运行 scripts/migrate_milvus_permissions.py）",
+            name,
+        )
+        permission = None
+    if not _collection_has_permission_fields(name):
+        output_fields = [
+            f for f in output_fields if f not in _PERMISSION_FIELDS
+        ]
+
     hits = client.search(
         collection_name=name,
         data=[list(vector)],
         limit=max(1, int(top_k)),
         filter=expression,
-        output_fields=list(SEARCH_OUTPUT_FIELDS),
+        output_fields=output_fields,
     )
     results: list[dict] = []
     for hit in (hits[0] if hits else []):
-        # pymilvus 把字段值放在 entity 里，个别版本是平铺的，两种都认
-        entity = hit.get("entity") if isinstance(hit, dict) else None
-        record = dict(entity) if isinstance(entity, dict) else {
-            k: v for k, v in hit.items() if k in SEARCH_OUTPUT_FIELDS
-        }
-        record["id"] = hit.get("id")
-        record["score"] = hit.get("distance", hit.get("score"))
+        # pymilvus 各版本返回形态不一：新版本是 Hit 对象（支持 .get），旧版本
+        # 是 dict；字段值在 entity 里或平铺。三种形态统一在这里收口，否则
+        # isinstance(hit, dict) 判 False 会把全部输出字段丢掉（生产 RAG 检索
+        # 只剩 id/score，真实 Milvus 集成测试暴露的存量 bug）
+        record = dict(_hit_get(hit, "entity") or {})
+        if not record:
+            record = {
+                field: value
+                for field in SEARCH_OUTPUT_FIELDS
+                if (value := _hit_get(hit, field)) is not None
+            }
+        record["id"] = _hit_get(hit, "id")
+        record["score"] = _hit_get(hit, "distance", _hit_get(hit, "score"))
         results.append(record)
 
     log.info(

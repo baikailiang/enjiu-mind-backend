@@ -154,3 +154,35 @@ def test_upstream_variables_visibility():
     assert upstream == {"s", "a", "b", "t"}
     upstream_t = {item["node_id"] for item in upstream_variables(graph, "t")}
     assert upstream_t == {"s", "a"}
+
+
+# ---------------- 开始节点触发方式（trigger）----------------
+
+def _start_trigger_dsl() -> dict:
+    """开始节点处于「还没选触发方式」状态（trigger=null）的线性图。"""
+    return make_dsl(
+        [make_node("s", "start", {"trigger": None, "variables": []}), make_node("e", "end")],
+        [make_edge("s", "e")],
+    )
+
+
+def test_start_trigger_not_selected_blocked_on_full_validation():
+    """trigger=null（新建工作流的初始态）：发布/运行的完整校验要拦下。"""
+    with pytest.raises(WorkflowDSLError, match="尚未选择触发方式"):
+        parse_graph(_start_trigger_dsl())
+
+
+def test_start_trigger_none_allowed_for_draft():
+    """保存草稿（require_node_config=False）放行未选触发方式的开始节点。"""
+    graph = parse_graph(_start_trigger_dsl(), require_node_config=False)
+    assert graph.start_id == "s"
+
+
+def test_start_trigger_missing_defaults_to_user_input():
+    """老工作流没有 trigger 字段：按「用户输入」处理，完整校验照常通过。"""
+    dsl = make_dsl(
+        [make_node("s", "start", {"variables": [{"name": "q", "type": "string", "required": True}]}), make_node("e", "end")],
+        [make_edge("s", "e")],
+    )
+    graph = parse_graph(dsl)
+    assert graph.start_id == "s"

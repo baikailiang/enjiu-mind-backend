@@ -54,8 +54,13 @@ def list_knowledge_bases(
     keyword: Optional[str] = None,
     page: int = 1,
     page_size: int = 20,
+    extra_conditions: Optional[list] = None,
 ) -> tuple[list[KnowledgeBase], int]:
+    """extra_conditions 是权限过滤条件（permission_context.kb_read_conditions）；
+    None 时不过滤（内部维护场景），保持旧调用兼容。"""
     stmt = select(KnowledgeBase).where(KnowledgeBase.is_deleted == False)
+    for condition in extra_conditions or []:
+        stmt = stmt.where(condition)
     if keyword:
         pattern = f"%{keyword}%"
         stmt = stmt.where(
@@ -128,25 +133,33 @@ def _zero_filled_trend(
     ]
 
 
-def get_stats(db: Session, *, trend_days: int = TREND_DAYS) -> KnowledgeStats:
+def get_stats(
+    db: Session,
+    *,
+    trend_days: int = TREND_DAYS,
+    extra_conditions: Optional[list] = None,
+) -> KnowledgeStats:
     """知识库概览统计，覆盖全量数据（不受列表分页影响）。
+
+    extra_conditions 是权限过滤条件（钥匙包）：传入时统计范围与列表同口径，
+    不传时为全平台口径（内部维护场景），保持旧调用兼容。
 
     文档相关的口径统一为「成功入库」：pending/processing/failed 的导入任务
     还没有真正进库，不计入总数，否则概览会比知识库里实际能检索到的内容更多。
     """
-    live_kb_ids = select(KnowledgeBase.id).where(KnowledgeBase.is_deleted == False)
+    live_filters = [KnowledgeBase.is_deleted == False, *(extra_conditions or [])]
+    live_kb_ids = select(KnowledgeBase.id).where(*live_filters)
 
     kb_total: int = db.scalar(
-        select(func.count()).select_from(KnowledgeBase).where(
-            KnowledgeBase.is_deleted == False
-        )
+        select(func.count()).select_from(KnowledgeBase).where(*live_filters)
     ) or 0
     # 故意不过滤 is_deleted：删除是软删，那一行的 updated_at 会被 onupdate 刷成删除时刻，
     # 所以「最近更新」把新建、编辑、删除都算进去。若只看未删除的行，删掉最新的那个库
     # 反而会让这个时间往回跳。
-    last_updated_at: Optional[datetime] = db.scalar(
-        select(func.max(KnowledgeBase.updated_at))
-    )
+    last_updated_stmt = select(func.max(KnowledgeBase.updated_at))
+    if extra_conditions:
+        last_updated_stmt = last_updated_stmt.where(*extra_conditions)
+    last_updated_at: Optional[datetime] = db.scalar(last_updated_stmt)
 
     # 已删除知识库下的文档不该出现在概览里
     document_task = or_(

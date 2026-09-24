@@ -236,7 +236,7 @@ def _picture_texts(image_paths: list[Path], config: dict) -> dict[str, str]:
     modes, vendor, vlm_model = picture_understanding.options_from_config(config)
     if modes:
         outcome = picture_understanding.understand_pictures(
-            image_paths, modes=modes, vendor=vendor, model=vlm_model
+            image_paths, modes=modes, vendor=vendor, model=vlm_model, record=vlm_record
         )
         for item in outcome.items:
             add(item.image_path, item.label, item.text)
@@ -279,6 +279,7 @@ def parse_document(
     output_dir: Path,
     config: Optional[dict] = None,
     progress: Optional[Callable[[str, int, str], None]] = None,
+    vlm_record: object = None,
 ) -> ParseResult:
     """把 PDF / Word / PPT / Excel / 图片 / HTML / Markdown / 纯文本 / 音频 / 视频
     转成 Markdown。
@@ -286,10 +287,14 @@ def parse_document(
     config 是导入向导传下来的解析配置：视频分支用它区分极速（纯文案）/ 深度
     （文案 + 画面）模式以及画面理解用哪家多模态厂商，音视频分支还用它取
     ASR 精度与说话人识别（向导「媒体处理」那几项）。
+
+    vlm_record 是向导选的那个视觉模型在**模型中心登记的那条记录**：画面理解要用它的
+    接口地址与密钥（用户是在模型中心填的，不该要求用户改 .env）。不传则回落服务端
+    `VLM_<厂商>_*` 配置。
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     if progress:
-        progress("parsing", 10, "正在解析文件")
+        progress("parsing", 10, "正在初始化解析引擎")
 
     # 问答对文档：向导里明确选了「问答对文档」才走这条，跟扩展名无关——
     # 同一份 .txt 当普通文档还是当问答对，取决于用户的意思，不能靠猜
@@ -351,6 +356,7 @@ def parse_document(
             source_path,
             output_dir,
             options=video_options,
+            vlm_record=vlm_record,
             asr_options=asr_options,
             progress=progress,
         )
@@ -361,13 +367,15 @@ def parse_document(
         if spk_model:
             models_used.append({"purpose": "说话人识别", "model": spk_model})
         if video_options.visual and vlm_client.is_configured(
-            video_options.vlm_vendor, model=video_options.vlm_model
+            video_options.vlm_vendor, model=video_options.vlm_model, record=vlm_record
         ):
             models_used.append(
                 {
                     "purpose": "画面理解",
                     "model": vlm_client.resolve_vendor(
-                        video_options.vlm_vendor, model=video_options.vlm_model
+                        video_options.vlm_vendor,
+                        model=video_options.vlm_model,
+                        record=vlm_record,
                     ).model,
                 }
             )
@@ -380,10 +388,14 @@ def parse_document(
             models_used=models_used,
         )
 
+    if progress:
+        progress("parsing", 15, "正在解析文档正文")
     result = _get_converter().convert(str(source_path))
     doc = result.document
+    if progress:
+        progress("parsing", 35, "文档正文解析完成")
     if progress and is_image(source_path.name):
-        progress("ocr", 30, "图片文字识别完成")
+        progress("ocr", 38, "图片文字识别完成")
 
     # 只有真正落盘成功的图片才进列表，后面的占位符替换按这个顺序消费
     image_names: list[str] = []
@@ -408,9 +420,11 @@ def parse_document(
     # 配图的文字：OCR 认字（恒开）+ 向导勾选的深度理解。
     # docling 不会把文档内部插图里的字放进正文（PDF 的会被版面后处理吸进 PICTURE，
     # Word/PPT 那条管道压根没有 OCR），所以这一步是补上「图里的信息」
+    if progress and image_paths and not is_image(source_path.name):
+        progress("ocr", 40, f"正在识别配图文字（{len(image_paths)} 张）")
     picture_texts = _picture_texts(image_paths, config or {})
     if progress and image_paths and not is_image(source_path.name):
-        progress("ocr", 30, "图片文字识别完成")
+        progress("ocr", 43, "配图文字识别完成")
 
     # 逐个把 <!-- image --> 换成真实文件名，并把这张图认出 / 理解出的文字
     # 紧跟在图片后面。放在原位而不是文末，是为了让它落在正确的章节里——
@@ -440,11 +454,13 @@ def parse_document(
     if image_paths and picture_ocr.is_enabled():
         models_used.append({"purpose": "图片文字识别", "model": "RapidOCR"})
     modes, vendor, vlm_model = picture_understanding.options_from_config(config or {})
-    if modes and vlm_client.is_configured(vendor, model=vlm_model):
+    if modes and vlm_client.is_configured(vendor, model=vlm_model, record=vlm_record):
         models_used.append(
             {
                 "purpose": "配图理解",
-                "model": vlm_client.resolve_vendor(vendor, model=vlm_model).model,
+                "model": vlm_client.resolve_vendor(
+                    vendor, model=vlm_model, record=vlm_record
+                ).model,
             }
         )
 

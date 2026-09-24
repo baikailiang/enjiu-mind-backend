@@ -29,6 +29,10 @@ IMPORT_STAGE_UNDERSTANDING_IMAGES = "understanding_images"
 IMPORT_STAGE_CHUNKING = "chunking"
 IMPORT_STAGE_EMBEDDING = "embedding"
 IMPORT_STAGE_INDEXING = "indexing"
+# 内容总结与知识点提炼：向量化之后的可选后置阶段（服务端开关控制）
+IMPORT_STAGE_SUMMARIZING = "summarizing"
+# 知识图谱抽取：向量化之后的可选后置阶段（enable_kg 开启才有）
+IMPORT_STAGE_GRAPH_BUILDING = "graph_building"
 IMPORT_STAGE_SUCCESS = "success"
 IMPORT_STAGE_FAILED = "failed"
 
@@ -122,6 +126,47 @@ class KnowledgeImportTask(Base):
         nullable=True,
         comment="任务结果详情（JSON）：分块/向量数量、各阶段使用的模型",
     )
+    # LLM 生成的内容摘要与核心知识点（可选后置任务产物）。Nullable：
+    # 生成失败 / 未开启 / 历史旧数据都为 NULL，读取方一律按「未生成」处理
+    summary: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+        comment="LLM 生成的内容摘要（Markdown，可空）",
+    )
+    key_points_json: Mapped[Optional[str]] = mapped_column(
+        "key_points",
+        Text,
+        nullable=True,
+        comment="LLM 提炼的核心知识点（JSON 字符串数组，可空）",
+    )
+    # ── 多租户权限标签（可空，回填脚本补默认）。任务的可见性跟随所属知识库，
+    # 这里冗余两列是为了文档管理与向量 / 图谱打标不需要回表 join
+    tenant_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="所属租户；空表示默认租户"
+    )
+    owner_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="上传人（个人私有标记）"
+    )
+    # 原文档存储适配器标签（可空 = 存量旧数据，读取侧回落 source_path 绝对路径）。
+    # storage_key 是统一对象键（tenants/{tid}/knowledge_bases/{kb}/documents/...），
+    # local 与 minio 驱动共用同一套 key
+    storage_key: Mapped[Optional[str]] = mapped_column(
+        String(512), nullable=True, comment="存储对象键；空表示存量本地路径数据"
+    )
+    storage_driver: Mapped[Optional[str]] = mapped_column(
+        String(16), nullable=True, comment="写入时的存储驱动：local/minio"
+    )
+    # 上传时选择的范围与可见性（可空：未选时跟随所属知识库的设置）
+    scope_type: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True, comment="范围类型；空表示跟随知识库"
+    )
+    scope_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, comment="范围组织 ID"
+    )
+    visibility: Mapped[Optional[str]] = mapped_column(
+        String(16), nullable=True, comment="可见性；空表示跟随知识库"
+    )
+
     started_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime, nullable=True, comment="开始处理时间"
     )

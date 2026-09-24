@@ -186,7 +186,8 @@ def create_workflow(
     graph_dsl: Optional[dict[str, Any]] = None,
 ) -> WfWorkflow:
     if graph_dsl is not None:
-        parse_graph(graph_dsl)  # 早期校验
+        # 写草稿：不要求每个节点都配置完整（理由见 update_workflow 里的说明）
+        parse_graph(graph_dsl, require_node_config=False)
     wf = WfWorkflow(
         tenant_id=tenant_id,
         name=name,
@@ -219,7 +220,12 @@ def update_workflow(
     if icon is not None:
         wf.icon = icon
     if graph_dsl is not None:
-        parse_graph(graph_dsl)
+        # 保存草稿：**不要求每个节点都配置完整**。
+        # 编辑中的图必然有「刚拖进来还没配好」的节点（知识库检索、迭代、变量赋值、文档提取…），
+        # 用严格校验会让自动保存每次都失败、草稿永远落不了库 —— 用户刷新页面就丢工作。
+        # 结构性规则（开始节点数量、连线方向、分支端点、成环）依然照常校验，
+        # 所以存进库的草稿始终是合法结构；配置完整性由**发布**与**运行**把关。
+        parse_graph(graph_dsl, require_node_config=False)
         wf.graph_dsl = graph_dsl
         wf.is_published = False  # 草稿与发布图分叉
     db.commit()
@@ -229,10 +235,22 @@ def update_workflow(
 
 def delete_workflow(db: Session, tenant_id: int, workflow_id: int) -> None:
     wf = get_workflow(db, tenant_id, workflow_id)
-    # 级联清理本租户的运行数据
-    db.query(WfNodeExecution).filter(WfNodeExecution.tenant_id == tenant_id, WfNodeExecution.run_id.in_(
-        select(WfWorkflowRun.id).where(WfWorkflowRun.workflow_id == workflow_id)
-    )).delete(synchronize_session=False)
+    # 级联清理本租户的运行数据。
+    # 注意 wf_node_execution_logs 是后加的诊断明细表（0018），三张表都要清：
+    # 漏掉它会让每次删除工作流都在库里留下孤儿行——那些行里带着 inputs / outputs
+    # 快照与完整堆栈，是这批表里最大的一类，只增不减。
+    run_ids = select(WfWorkflowRun.id).where(
+        WfWorkflowRun.tenant_id == tenant_id,
+        WfWorkflowRun.workflow_id == workflow_id,
+    )
+    db.query(WfNodeExecutionLog).filter(
+        WfNodeExecutionLog.tenant_id == tenant_id,
+        WfNodeExecutionLog.run_id.in_(run_ids),
+    ).delete(synchronize_session=False)
+    db.query(WfNodeExecution).filter(
+        WfNodeExecution.tenant_id == tenant_id,
+        WfNodeExecution.run_id.in_(run_ids),
+    ).delete(synchronize_session=False)
     db.query(WfWorkflowRun).filter(WfWorkflowRun.tenant_id == tenant_id, WfWorkflowRun.workflow_id == workflow_id).delete(synchronize_session=False)
     db.query(WfWorkflowVersion).filter(WfWorkflowVersion.tenant_id == tenant_id, WfWorkflowVersion.workflow_id == workflow_id).delete(synchronize_session=False)
     db.delete(wf)

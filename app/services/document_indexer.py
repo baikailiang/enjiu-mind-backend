@@ -97,7 +97,7 @@ def _semantic_embedder(
     def embed(texts: list[str]) -> list[list[float]]:
         # 这一轮快慢取决于向量服务的往返，进度条不能一直停在「内容切分」之前
         if progress:
-            progress("chunking", 45, "正在分析语义边界")
+            progress("chunking", 45, f"正在分析语义边界（{len(texts)} 个单元）")
         # 与入库那轮走同一条路由：语义边界算相似度用的向量也必须和库里同源
         return embedding_router.embed_texts(texts, embedding_config)
 
@@ -114,6 +114,7 @@ def index_markdown(
     progress: Optional[Callable[[str, int, str], None]] = None,
     embedding_config: Optional[EmbeddingConfig] = None,
     qa_pairs: Optional[list] = None,
+    permission: Optional[dict] = None,
 ) -> DocumentIndexResult:
     """把一份文档（或图片 OCR 结果）的正文向量化入库，返回写入的块数。
 
@@ -158,6 +159,8 @@ def index_markdown(
             end_ms=0,
             text=chunk.text,
             section=chunk.section,
+            # 权限标签与任务行同源：检索前置过滤按它剪掉无权数据
+            **(permission or {}),
         )
         for chunk in chunks
     ]
