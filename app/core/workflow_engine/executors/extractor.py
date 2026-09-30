@@ -78,6 +78,9 @@ class ParameterExtractorExecutor(NodeExecutor):
             model=str(ctx.get("model") or ""),
             api_base=str(ctx.get("api_base") or ""),
             api_key=str(ctx.get("api_key") or ""),
+            # 与 LLM 节点同一套链路：带 model_type 时优先去模型中心解析凭据，
+            # 只在模型中心配了密钥的部署里提取器也能直接跑
+            model_type=str(ctx.get("model_type") or ""),
             node_id=ctx.node.id,
         )
         raw, usage, _ = await chat_completion(

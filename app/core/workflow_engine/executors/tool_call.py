@@ -36,10 +36,13 @@ class ToolCallExecutor(NodeExecutor):
     async def execute(self, ctx: NodeExecutionContext) -> NodeExecutionResult:
         from app.core.workflow_engine.executors.http import (
             _guard_private_host,
+            _guard_redirect_hop,
             _to_text,
             merge_url_params,
             normalize_key_values,
+            reject_non_ascii_headers,
         )
+        from app.core.workflow_engine.redaction import redact_url
 
         resolved = ctx.resolve_config(
             {
@@ -65,8 +68,10 @@ class ToolCallExecutor(NodeExecutor):
         timeout = max(1.0, min(timeout, 300.0))
         body_type = str(ctx.get("body_type") or "none")
 
-        # 与 HTTP 节点同一口径：前端面板存的是 [{key, value}] 数组，两种形状都收
+        # 与 HTTP 节点同一口径：前端面板存的是 [{key, value}] 数组，两种形状都收；
+        # 中文头在发请求前拦下，换成人能看懂的提示（与 HTTP 节点共用同一套校验）
         headers = normalize_key_values(resolved.get("headers"))
+        reject_non_ascii_headers(ctx.node.id, headers)
         params = normalize_key_values(resolved.get("params"))
         request_url, params = merge_url_params(url, params)
 
@@ -116,7 +121,12 @@ class ToolCallExecutor(NodeExecutor):
                 suggestion="确认工具地址是公网可访问的；内网工具需设置环境变量 URL_ALLOW_PRIVATE_HOSTS=true。",
                 detail={"url": url[:200]},
             ) from exc
-        client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+        # 同 http 节点：重定向的每一跳都要重新做 SSRF 校验（安全审计 F-004）
+        client = httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            event_hooks={"request": [_guard_redirect_hop]},
+        )
         async with client:
             try:
                 resp = await client.request(
@@ -178,9 +188,12 @@ class ToolCallExecutor(NodeExecutor):
             outputs={"status_code": resp.status_code, "data": data_out, "body": body_text,
                      "headers": dict(resp.headers.items())},
             metadata={
-                "inputs": {"method": method, "url": url, "auth_type": auth_type, "body_type": body_type,
-                           "response_key": response_key or None},
-                "actual_url": str(resp.url),
+                # 工具节点支持把令牌放进查询参数（auth_type=api_key_query），
+                # 拼接后的地址会带 ?apikey=... —— 这份 metadata 会落库给同租户
+                # 所有成员读，先把敏感参数掩掉（安全审计 #10）。
+                "inputs": {"method": method, "url": redact_url(url), "auth_type": auth_type,
+                           "body_type": body_type, "response_key": response_key or None},
+                "actual_url": redact_url(str(resp.url)),
             },
         )
 

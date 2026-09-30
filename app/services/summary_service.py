@@ -42,11 +42,14 @@ SUMMARY_TEMPERATURE = 0.2
 # 概览长度上限（字符）：防模型把概览写成全文
 MAX_SUMMARY_CHARS = 1200
 
-_SYSTEM_PROMPT = """你是顶级企业知识库（对标腾讯乐享 / Work Buddy）的内容策展专家。阅读给定正文（可能是文档解析、音视频转写或图片 OCR 文本），产出一段「高密度知识概览」。
+_SYSTEM_PROMPT = """你是顶级企业知识库（对标腾讯乐享 / Work Buddy）的内容策展专家。阅读给定正文（可能是文档解析、音视频转写或图片 OCR 文本），产出「一段高密度概览 + 结构化核心知识点」。
 
 只输出一个 JSON 对象，不要任何解释文字，不要 Markdown 代码块标记：
 {
-  "overview": "知识概览正文"
+  "overview": "知识概览正文",
+  "knowledge_points": [
+    {"topic": "知识点主题", "core_concept": "一句话核心概念", "details": ["论据或细节", "论据或细节"]}
+  ]
 }
 全部内容用简体中文书写；正文里的专有名词、代码、公式、型号保留原文。
 
@@ -69,7 +72,13 @@ _SYSTEM_PROMPT = """你是顶级企业知识库（对标腾讯乐享 / Work Budd
 反面例子（出现这种写法即判定不合格）：
 「本文介绍了一些内容，主要包含几个方面。第一部分讲了一些概念，第二部分讲了一些方法，整体比较全面，值得大家学习。」
 
-【兜底】正文太短或没有实质内容时：overview 写「该资料内容较少，」+ 一句概括。"""
+【兜底】正文太短或没有实质内容时：overview 写「该资料内容较少，」+ 一句概括。
+
+【knowledge_points】3-6 条（正文再长也不超过 8 条），按正文自身的逻辑顺序排列，每条：
+- topic：8-15 字的主题短语（名词性，不带标点），是这一部分内容「叫什么」；
+- core_concept：1-2 句说清这个主题「是什么 / 干什么用」，必须能脱离正文独立读懂；
+- details：1-3 条具体论据（数字、功能名、步骤、结论），直接来自正文，不编造；
+- 各条之间不重复、不互相包含；正文的边角内容宁可舍弃，只留主干。"""
 
 
 @dataclass
@@ -90,6 +99,33 @@ class SummaryOutcome:
         return data
 
 
+@dataclass
+class KnowledgePoint:
+    """一条结构化知识点：主题 + 核心概念 + 论据。存储与展示都围绕这三层。"""
+
+    topic: str = ""
+    core_concept: str = ""
+    details: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"topic": self.topic, "core_concept": self.core_concept, "details": self.details}
+
+    def display_line(self) -> str:
+        """拍平成一行（旧接口 / 简单列表展示用）：主题：概念——首条论据。"""
+        parts = [f"{self.topic}：{self.core_concept}".rstrip("：")]
+        if self.details:
+            parts.append(self.details[0])
+        return "——".join(parts)
+
+
+@dataclass
+class ParsedSummary:
+    """parse_summary_json 的返回：概览段落 + 结构化知识点（可能为空）。"""
+
+    overview: str = ""
+    knowledge_points: list[KnowledgePoint] = field(default_factory=list)
+
+
 def _clean_str(raw: Any, limit: int) -> str:
     """单字符串清洗：去空白、限长（截断加省略号）。"""
     text = str(raw or "").strip()
@@ -98,11 +134,43 @@ def _clean_str(raw: Any, limit: int) -> str:
     return text
 
 
-def parse_summary_json(text: str) -> str:
-    """从模型回复里取出知识概览正文。
+def _parse_knowledge_points(raw: Any) -> list[KnowledgePoint]:
+    """把模型输出的 knowledge_points 数组洗成 KnowledgePoint 列表。
+
+    容错点：不是列表 / 元素不是字典 / 字段为空，都跳过或降级，绝不让一条
+    脏数据把整个概览打挂。兼容旧格式（纯字符串数组）。
+    """
+    points: list[KnowledgePoint] = []
+    if not isinstance(raw, list):
+        return points
+    for item in raw:
+        if isinstance(item, str):
+            text = _clean_str(item, 200)
+            if text:
+                points.append(KnowledgePoint(topic=text))
+            continue
+        if not isinstance(item, dict):
+            continue
+        topic = _clean_str(item.get("topic") or item.get("name"), 60)
+        core = _clean_str(item.get("core_concept") or item.get("concept"), 400)
+        details_raw = item.get("details")
+        details = [
+            _clean_str(d, 300) for d in (details_raw if isinstance(details_raw, list) else [])
+        ]
+        details = [d for d in details if d][:3]
+        # topic 与 core 都空算无效条目；只有 topic 时保留（展示层仍可用）
+        if topic or core:
+            points.append(KnowledgePoint(topic=topic, core_concept=core, details=details))
+    return points[:8]
+
+
+def parse_summary_json(text: str) -> ParsedSummary:
+    """从模型回复里取出概览段落与结构化知识点。
 
     容错顺序：整体 JSON -> 剥 Markdown 代码块 -> 截取首 '{' 到末 '}'。
-    同时兼容旧字段名 summary。解析不出 JSON 抛 ValueError 由调用方重试。
+    兼容旧格式：{summary} / {overview, key_points:[str]}。overview 解析不出
+    JSON 时抛 ValueError 由调用方重试；knowledge_points 尽力而为，坏数组
+    只丢条目不报错。
     """
     raw = text.strip()
     candidates = [raw]
@@ -119,8 +187,11 @@ def parse_summary_json(text: str) -> str:
         except (TypeError, ValueError):
             continue
         if isinstance(data, dict):
-            return _clean_str(
+            overview = _clean_str(
                 data.get("overview") or data.get("summary"), MAX_SUMMARY_CHARS)
+            points = _parse_knowledge_points(
+                data.get("knowledge_points") or data.get("key_points"))
+            return ParsedSummary(overview=overview, knowledge_points=points)
     raise ValueError(f"概览输出不是合法 JSON：{raw[:200]}")
 
 
@@ -129,7 +200,7 @@ def parse_summary_json(text: str) -> str:
 
 def chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str) -> str:
     """一次同步对话调用，按地址路由（DashScope/智谱/火山 SDK 或 OpenAI 兼容）。"""
-    if dashscope_client.is_dashscope_base(api_base):
+    if dashscope_client.is_dashscope_native_base(api_base):
         text, _ = dashscope_client.text_generation(
             messages, model=model, api_key=api_key, api_base=api_base,
             temperature=SUMMARY_TEMPERATURE
@@ -194,7 +265,8 @@ def chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str) 
 
 _JSON_REPAIR_HINT = (
     "上面的回复不符合要求。请只输出一个 JSON 对象，形如 "
-    '{"overview": "200-350 字的紧凑知识概览"}。'
+    '{"overview": "200-350 字的紧凑知识概览", "knowledge_points": '
+    '[{"topic": "主题短语", "core_concept": "核心概念", "details": ["论据"]}]}。'
     "要求：overview 不能为空；不要任何解释文字；不要 Markdown 代码块标记。"
 )
 
@@ -219,16 +291,20 @@ def summarize_document(
     task_id: str,
     filename: str,
     markdown: str,
-) -> tuple[SummaryOutcome, str]:
-    """生成知识概览，返回 (结果, 概览文本)。
+    model_id: Optional[int] = None,
+) -> tuple[SummaryOutcome, str, str]:
+    """生成知识概览与结构化知识点，返回 (结果, 概览文本, 知识点 JSON)。
 
-    调用方（import_task_service）负责把概览文本写进任务行、把 to_result()
-    合进 result_json。本函数对「环境未就绪」返回 skipped（不出错），对生成
-    失败返回 failed；都不抛异常。
+    调用方（import_task_service）负责把概览写进任务行 summary 列、把知识点
+    JSON 写进 key_points 列、把 to_result() 合进 result_json。本函数对「环境
+    未就绪」返回 skipped（不出错），对生成失败返回 failed；都不抛异常。
+
+    `model_id` 是导入向导里用户指定的深度思考模型；不给就用全局默认记录。
     """
     if not settings.SUMMARY_ENABLED:
         return (
             SummaryOutcome(status=SUMMARY_STATUS_SKIPPED, error="服务端未开启知识概览"),
+            "",
             "",
         )
     body = (markdown or "").strip()
@@ -236,12 +312,13 @@ def summarize_document(
         return (
             SummaryOutcome(status=SUMMARY_STATUS_SKIPPED, error="没有可概览的正文"),
             "",
+            "",
         )
 
     from app.services.rag_chat_service import resolve_chat_llm
 
     try:
-        llm = resolve_chat_llm(db)
+        llm = resolve_chat_llm(db, model_id)
     except Exception as exc:  # noqa: BLE001 - 模型未配置属环境未就绪，跳过而非失败
         log.info("知识概览跳过（无可用大模型）：%s task_id=%s", exc, task_id)
         return (
@@ -249,6 +326,7 @@ def summarize_document(
                 status=SUMMARY_STATUS_SKIPPED,
                 error=f"未生成：{exc}",
             ),
+            "",
             "",
         )
 
@@ -272,10 +350,10 @@ def summarize_document(
             reply = chat_text(
                 messages, api_base=llm.api_base, api_key=llm.api_key, model=llm.model
             )
-            overview = parse_summary_json(reply)
-            # overview 是这份产物的全部内容，缺了等于没交作业。当成可重试的失败，
+            parsed = parse_summary_json(reply)
+            # overview 是这份产物的主体，缺了等于没交作业。当成可重试的失败，
             # 让下一轮带着纠正提示再要一次，而不是默默返回一份空概览。
-            if not overview:
+            if not parsed.overview:
                 raise ValueError("模型没有返回 overview 字段")
         except (RuntimeError, ValueError) as exc:
             last_error = exc
@@ -287,19 +365,28 @@ def summarize_document(
             continue
 
         log.info(
-            "知识概览完成%s：%s task_id=%s 字数=%d",
+            "知识概览完成%s：%s task_id=%s 字数=%d 知识点=%d",
             "（正文超长已截断）" if truncated else "",
             filename,
             task_id,
-            len(overview),
+            len(parsed.overview),
+            len(parsed.knowledge_points),
+        )
+        key_points_json = (
+            json.dumps(
+                [kp.to_dict() for kp in parsed.knowledge_points], ensure_ascii=False
+            )
+            if parsed.knowledge_points
+            else ""
         )
         return (
             SummaryOutcome(
                 status=SUMMARY_STATUS_BUILT,
-                summary=overview,
+                summary=parsed.overview,
                 model=llm.model,
             ),
-            overview,
+            parsed.overview,
+            key_points_json,
         )
 
     log.warning("知识概览失败：task_id=%s 原因=%s", task_id, last_error)
@@ -308,5 +395,6 @@ def summarize_document(
             status=SUMMARY_STATUS_FAILED,
             error=f"{type(last_error).__name__}: {last_error}" if last_error else "未知错误",
         ),
+        "",
         "",
     )

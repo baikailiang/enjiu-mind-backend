@@ -236,3 +236,47 @@ async def test_llm_streaming_delta_parity(monkeypatch):
     assert rl.outputs == rn.outputs == {"text": "你好"}
     assert rl.total_tokens == rn.total_tokens == 4
     assert dl == dn == ["你", "好"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_branch_edges_into_same_target():
+    """回归：同一来源的多条分支边汇入同一节点（如两条 case 线接同一个下游）。
+
+    旧实现的 gate 计数按边数（2），而 tick 广播按目标去重（只发 1 个）——
+    gate 永远等不齐，汇合节点既不执行也不跳过，运行「成功」但结果为空。
+    """
+    dsl = make_dsl(
+        [
+            make_node("start_1", "start", {"variables": [{"name": "q", "type": "string"}]}),
+            make_node("branch_1", "if_else", {"cases": [
+                {"id": "big", "title": "长文本", "conditions": [
+                    {"left": "{{#start_1.q#}}", "operator": "gt", "right": "2"}]},
+                {"id": "huge", "title": "超长文本", "conditions": [
+                    {"left": "{{#start_1.q#}}", "operator": "gt", "right": "8"}]},
+            ]}),
+            # 两个 case 都指向同一个下游（共享汇合点），else 指向另一个
+            make_node("shared_1", "template", {"template": "共享分支", "variables": []}),
+            make_node("other_1", "template", {"template": "else分支", "variables": []}),
+            make_node("end_1", "end", {"outputs": [{"name": "r", "value": "{{#shared_1.output#}}"}]}),
+        ],
+        [
+            make_edge("start_1", "branch_1"),
+            make_edge("branch_1", "shared_1", handle="case-big"),
+            make_edge("branch_1", "shared_1", handle="case-huge"),
+            make_edge("branch_1", "other_1", handle="else"),
+            make_edge("shared_1", "end_1"),
+            make_edge("other_1", "end_1"),
+        ],
+    )
+
+    async def run(engine_cls):
+        return await engine_cls(parse_graph(dsl), {"q": "hello"}).run()
+
+    # 两个引擎行为一致：命中 big → shared 执行一次、other 跳过、end 有输出
+    for engine in (GraphEngine, LangGraphEngine):
+        result = await run(engine)
+        assert result.status == "succeeded", f"{engine.__name__}: {result.error_code}"
+        assert result.outputs == {"r": "共享分支"}, f"{engine.__name__}: {result.outputs}"
+        # 内部状态机用 completed（对外事件才映射成 succeeded）
+        assert result.node_states["shared_1"].status == "completed"
+        assert result.node_states["other_1"].status == "skipped"

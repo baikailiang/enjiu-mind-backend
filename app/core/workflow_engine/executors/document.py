@@ -7,6 +7,8 @@
 """
 import asyncio
 import json
+import logging
+import os
 from pathlib import PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
@@ -19,6 +21,8 @@ from app.core.workflow_engine.executors.base import (
     NodeExecutionResult,
     NodeExecutor,
 )
+
+log = logging.getLogger(__name__)
 
 _MAX_BYTES = 50 * 1024 * 1024
 _TEXT_EXTS = {".txt", ".md", ".markdown", ".csv", ".json", ".log"}
@@ -39,16 +43,28 @@ def _do_extract(file_bytes: bytes, ext: str) -> str:
     with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp:
         tmp.write(file_bytes)
         tmp_path = tmp.name
-    converter = DocumentConverter()
-    result = converter.convert(tmp_path)
-    return result.document.export_to_markdown()
+    try:
+        converter = DocumentConverter()
+        result = converter.convert(tmp_path)
+        return result.document.export_to_markdown()
+    finally:
+        # delete=False 拿到的临时文件不会被自动回收：每解析一个 PDF/DOCX 都会在
+        # 系统临时目录留下完整原文件，长期运行必然把磁盘占满（审计 #17）。
+        # 无论解析成功还是抛错，都在这里删干净；删不掉只记日志，不能盖住真正的失败原因。
+        try:
+            os.unlink(tmp_path)
+        except OSError as exc:
+            log.warning("文档解析临时文件删除失败（%s）：%s", tmp_path, exc)
 
 
 class DocumentExtractorExecutor(NodeExecutor):
     node_type = "document_extractor"
 
     async def execute(self, ctx: NodeExecutionContext) -> NodeExecutionResult:
-        from app.core.workflow_engine.executors.http import _guard_private_host
+        from app.core.workflow_engine.executors.http import (
+            _guard_private_host,
+            _guard_redirect_hop,
+        )
 
         url = str(ctx.resolve(ctx.get("url") or "")).strip()
         if not url.startswith(("http://", "https://")):
@@ -76,7 +92,12 @@ class DocumentExtractorExecutor(NodeExecutor):
             )
 
         await _guard_private_host(url)
-        client = httpx.AsyncClient(timeout=timeout, follow_redirects=True)
+        # 同 http 节点：重定向的每一跳都要重新做 SSRF 校验（安全审计 F-004）
+        client = httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            event_hooks={"request": [_guard_redirect_hop]},
+        )
         async with client:
             try:
                 resp = await client.get(url)

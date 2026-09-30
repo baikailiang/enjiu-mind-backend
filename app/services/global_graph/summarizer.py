@@ -70,7 +70,7 @@ def _chat_text(messages: list[dict], *, api_base: str, api_key: str,
     from app.services import dashscope_client, volces_client, zhipu_client
 
     for probe, module in (
-        (dashscope_client.is_dashscope_base, dashscope_client),
+        (dashscope_client.is_dashscope_native_base, dashscope_client),
         (zhipu_client.is_zhipu_base, zhipu_client),
         (volces_client.is_volces_base, volces_client),
     ):

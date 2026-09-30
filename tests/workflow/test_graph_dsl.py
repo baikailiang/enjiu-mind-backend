@@ -138,6 +138,27 @@ def test_node_output_schema():
     assert node_output_schema(code.node("c"))[0]["name"] == "v"
 
 
+def test_extractor_schema_expands_fields():
+    """提取器输出按 fields 平铺（旧实现返回字面量 "*"，插出的引用运行时必挂）。"""
+    dsl = parse_graph(make_dsl(
+        [
+            make_node("s", "start"),
+            make_node("p", "parameter_extractor", {
+                "input": "{{#s.q#}}",
+                "fields": [
+                    {"name": "order_id", "type": "string"},
+                    {"name": "amount", "type": "number"},
+                ],
+            }),
+            make_node("e", "end"),
+        ],
+        [make_edge("s", "p"), make_edge("p", "e")],
+    ))
+    names = [v["name"] for v in node_output_schema(dsl.node("p"))]
+    assert names == ["order_id", "amount"]
+    assert "*" not in names
+
+
 def test_upstream_variables_visibility():
     dsl = make_dsl(
         [

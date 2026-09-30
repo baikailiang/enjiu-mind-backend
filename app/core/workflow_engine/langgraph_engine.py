@@ -345,7 +345,11 @@ def _compile(runtime: _Runtime) -> Any:
         builder.add_node(f"skip__{nid}", _skip_node_factory(runtime, nid))
         builder.add_conditional_edges(
             f"gate__{nid}",
-            _gate_router(runtime, nid, len(incoming)),
+            # gate 等的是「每个来源节点各广播一次」（来源的 exec 与 skip 只会运行其一，
+            # 广播的 ticks 字典又按目标去重）——所以计数要按**去重后的来源数**，
+            # 不能按边数。同一来源的多条分支边（如两条 case 线汇入同一节点）
+            # 只会贡献 1 个 tick，按边数等就会永远等不齐，节点既不执行也不跳过
+            _gate_router(runtime, nid, len({e.source for e in incoming})),
             {"run": f"exec__{nid}", "skip": f"skip__{nid}", "wait": END},
         )
 

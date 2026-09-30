@@ -367,7 +367,9 @@ class VendorChatGenerator:
     才交给 Haystack 自带的 `OpenAIGenerator`。
 
     路由判据与 `summary_service.chat_text`、各 executors 完全一致——按地址判断，
-    不硬编码厂商（见 `dashscope_client.is_dashscope_base` 等三个 probe）。
+    不硬编码厂商（见 `dashscope_client.is_dashscope_native_base` 等三个 probe）。
+    注意阿里云用的是「原生端点」判定而不是「是不是阿里云」：兼容端点
+    （`.../compatible-mode/v1`）走 OpenAI 兼容协议，见 llm.py 的说明。
     """
 
     def __init__(
@@ -392,7 +394,7 @@ class VendorChatGenerator:
 
         messages = [{"role": "user", "content": prompt}]
         for probe, module in (
-            (dashscope_client.is_dashscope_base, dashscope_client),
+            (dashscope_client.is_dashscope_native_base, dashscope_client),
             (zhipu_client.is_zhipu_base, zhipu_client),
             (volces_client.is_volces_base, volces_client),
         ):

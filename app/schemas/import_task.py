@@ -243,6 +243,9 @@ class ImportTaskResultDetail(BaseModel):
     warning: Optional[str] = None
     # 知识概览（后置任务产物）。可空：历史旧任务 / 未开启 / 生成失败
     summary: Optional[str] = None
+    # 结构化核心知识点：[{topic, core_concept, details}]。空列表 = 没有知识点
+    # （旧任务 / 模型没给出 / 生成失败），前端只展示概览段落
+    key_points_structured: list[dict] = []
     # built / failed / skipped；None 表示还没跑过概览逻辑的旧任务
     summary_status: Optional[str] = None
     summary_error: Optional[str] = None

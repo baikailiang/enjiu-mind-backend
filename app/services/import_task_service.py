@@ -1045,20 +1045,37 @@ def _summarize_document(
             db, task, stage=IMPORT_STAGE_SUMMARIZING, progress=88,
             message="正在生成知识概览",
         )
-        outcome, summary_text = summary_service.summarize_document(
+        # 向导里用户可以指定一个「深度思考模型」来做知识概览（不指定就用全局
+        # 默认记录）。取值放在 config 的 overview_model_id 上，和 enable_kg 同一处。
+        config = _parse_config(task)
+        # 只有**显式传 false** 才跳过。不传（老任务 / 旧前端）按开启处理 ——
+        # 概览原本是恒开的，默认值改成关会把既有行为改掉
+        if config.get("enable_overview") is False:
+            log.info("知识概览按用户配置跳过：task_id=%s", task.task_id)
+            return None
+        raw_model_id = config.get("overview_model_id")
+        try:
+            overview_model_id = int(raw_model_id) if raw_model_id is not None else None
+        except (TypeError, ValueError):
+            # 值不合法就当没指定：概览走默认记录，比整条导入失败划算
+            overview_model_id = None
+        outcome, summary_text, key_points_json = summary_service.summarize_document(
             db,
             task_id=task.task_id,
             filename=task.filename,
             markdown=result.markdown,
+            model_id=overview_model_id,
         )
         if outcome.status == summary_service.SUMMARY_STATUS_BUILT:
             task.summary = summary_text
+            # 结构化知识点（[{topic, core_concept, details}] 的 JSON 数组）与概览
+            # 一起落库；模型没给出时列里写 NULL，展示层按「只有段落」处理
+            task.key_points_json = key_points_json or None
         else:
             # 旧任务可能带着上一次运行的概览：重跑没生成（跳过/失败）时清掉，
             # 避免「新导入的内容」配着「上一次的概览」
             task.summary = None
-        # 知识点已下线：新任务不再写这一列，旧任务的历史数据也一并清空
-        task.key_points_json = None
+            task.key_points_json = None
         return outcome.to_result()
     except Exception as exc:  # noqa: BLE001 - 总结绝不拖垮主流程，这是最后保险
         log.exception("内容总结后置任务异常：task_id=%s", task.task_id)

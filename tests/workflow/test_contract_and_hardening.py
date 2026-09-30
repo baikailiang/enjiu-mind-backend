@@ -151,6 +151,36 @@ async def test_tool_node_accepts_frontend_key_value_lists(no_private_guard, monk
 
 
 # ============================================================
+# 2b. 请求头含中文：发请求前拦下，报人话而不是 ascii codec 崩溃
+# ============================================================
+@pytest.mark.asyncio
+async def test_http_node_rejects_chinese_header_with_readable_error(no_private_guard):
+    """中文头在 httpx 构建请求时才炸出 'ascii' codec...，这里提前拦成可读提示。"""
+    node = build_node("h", "http_request", {
+        "method": "GET",
+        "url": "http://mock.local/api",
+        "headers": [{"key": "X-Trace", "value": "什么是产教融合"}],
+        "body_type": "none",
+    })
+    with pytest.raises(ValueError, match="非 ASCII"):
+        await HttpExecutor().execute(build_ctx(node))
+
+
+@pytest.mark.asyncio
+async def test_tool_node_rejects_chinese_header_with_readable_error(no_private_guard):
+    node = build_node("tool", "tool_call", {
+        "name": "工具",
+        "method": "GET",
+        "url": "http://mock.local/api",
+        "headers": [{"key": "X-标签", "value": "ok"}],
+        "body_type": "none",
+        "auth": {"type": "none"},
+    })
+    with pytest.raises(ValueError, match="非 ASCII"):
+        await ToolCallExecutor().execute(build_ctx(node))
+
+
+# ============================================================
 # 3. URL 已有查询串 + 配置的 params：合并而不是替换
 # ============================================================
 def test_merge_url_params_keeps_existing_query():

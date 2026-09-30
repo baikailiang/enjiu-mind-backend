@@ -20,6 +20,7 @@ DSL 结构（graph_dsl JSON）：
 - 每张图必须恰好 1 个 start 节点。
 """
 import re
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -47,6 +48,18 @@ NODE_TYPES = {
 
 # 保留节点 ID（全局变量命名空间）
 RESERVED_NODE_IDS = {"_global"}
+
+# ---- 图规模上限（DoS 防护，审计 #11）----
+# DSL 会整份落库、整份解析，调度器还要为每个节点反复查询邻接关系；
+# 迭代节点的子图又会在校验时递归展开。没有上限时，一份超大 DSL 就能让
+# 「保存 / 导入 / 发布 / 运行」全链路卡死，且成本全部落在服务端。
+# 上限取「正常编排够用、异常输入立刻拒绝」的量级，超限时给出可读的中文错误。
+MAX_GRAPH_NODES = 300
+MAX_GRAPH_EDGES = 1000
+# 迭代子图嵌套层数上限。校验是递归的（parse_graph -> validate_graph ->
+# _validate_node_config -> parse_graph），不设限时深嵌套子图会把递归栈打爆。
+# 语义：顶层图为第 0 层，子图最深可到第 MAX_ITERATION_DEPTH 层。
+MAX_ITERATION_DEPTH = 3
 
 _NODE_ID_RE = re.compile(r"^[A-Za-z0-9_\-]{1,64}$")
 
@@ -89,11 +102,29 @@ class GraphSpec:
     end_ids: list[str]
     features: dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # 邻接索引：outgoing / incoming 原先每次调用都要线性扫过**整张图的全部边**。
+        # 而它们处在热路径上——原生引擎的调度循环每一轮都为每个节点问一遍后继、
+        # 拓扑排序与环检测的内层循环也在问——节点一多就是 O(N·E) 的重复扫描。
+        # 图在 parse_graph 之后不再变更（全仓没有就地改 edges / nodes 的代码，见
+        # GraphSpec 构造点），所以在构造时建一次 节点 -> 边 的索引即可。
+        out_index: dict[str, list[EdgeSpec]] = {nid: [] for nid in self.nodes}
+        in_index: dict[str, list[EdgeSpec]] = {nid: [] for nid in self.nodes}
+        for edge in self.edges:
+            # 用 setdefault 兜底：边上引用了 nodes 之外的节点时（非法 DSL，parse_graph
+            # 会在更早的步骤拒绝）也不会在这里抛 KeyError。
+            out_index.setdefault(edge.source, []).append(edge)
+            in_index.setdefault(edge.target, []).append(edge)
+        self._out_index = out_index
+        self._in_index = in_index
+
     def outgoing(self, node_id: str) -> list[EdgeSpec]:
-        return [e for e in self.edges if e.source == node_id]
+        """该节点的出边。返回内部索引本身，**调用方不得就地修改**（next_nodes 会另建列表）。"""
+        return self._out_index.get(node_id, [])
 
     def incoming(self, node_id: str) -> list[EdgeSpec]:
-        return [e for e in self.edges if e.target == node_id]
+        """该节点的入边。返回内部索引本身，**调用方不得就地修改**。"""
+        return self._in_index.get(node_id, [])
 
     def next_nodes(self, node_id: str, branch: Optional[str] = None) -> list[str]:
         """给定节点执行后（branch = if_else 选中的 sourceHandle）应激活的后继节点。"""
@@ -128,15 +159,27 @@ class GraphSpec:
         }
 
 
-def parse_graph(dsl: Optional[dict[str, Any]], *, require_node_config: bool = True) -> GraphSpec:
+def parse_graph(
+    dsl: Optional[dict[str, Any]],
+    *,
+    require_node_config: bool = True,
+    _depth: int = 0,
+) -> GraphSpec:
     """把原始 DSL dict 解析为 GraphSpec，失败抛 WorkflowDSLError。
 
     require_node_config=False 时**只跳过逐节点的配置完整性检查**（如「LLM 未配置模型」），
     结构校验、开始节点数量、连线方向/分支端点、成环检测全部照常执行。
     这个开关只给「写草稿」用，详见 validate_graph 的说明。
+
+    _depth 是迭代子图的递归层数（顶层图 0），由 validate_graph 内部透传，
+    调用方不需要传。超过 MAX_ITERATION_DEPTH 时直接拒绝。
     """
     if not isinstance(dsl, dict):
         raise WorkflowDSLError("图 DSL 必须是对象")
+    if _depth > MAX_ITERATION_DEPTH:
+        raise WorkflowDSLError(
+            f"迭代子图嵌套层数超过上限 {MAX_ITERATION_DEPTH} 层，请拆分成多个工作流"
+        )
 
     raw_nodes = dsl.get("nodes")
     raw_edges = dsl.get("edges", [])
@@ -144,6 +187,15 @@ def parse_graph(dsl: Optional[dict[str, Any]], *, require_node_config: bool = Tr
         raise WorkflowDSLError("图 DSL 缺少 nodes 或 nodes 为空")
     if not isinstance(raw_edges, list):
         raise WorkflowDSLError("图 DSL 的 edges 必须是数组")
+    # 规模上限放在逐项遍历之前：拒绝一份超大 DSL 的成本必须远低于解析它的成本
+    if len(raw_nodes) > MAX_GRAPH_NODES:
+        raise WorkflowDSLError(
+            f"图规模超限：节点数 {len(raw_nodes)} 超过上限 {MAX_GRAPH_NODES}"
+        )
+    if len(raw_edges) > MAX_GRAPH_EDGES:
+        raise WorkflowDSLError(
+            f"图规模超限：连线数 {len(raw_edges)} 超过上限 {MAX_GRAPH_EDGES}"
+        )
 
     nodes: dict[str, NodeSpec] = {}
     start_ids: list[str] = []
@@ -202,11 +254,13 @@ def parse_graph(dsl: Optional[dict[str, Any]], *, require_node_config: bool = Tr
         end_ids=end_ids,
         features=dsl.get("features") or {},
     )
-    validate_graph(graph, require_node_config=require_node_config)
+    validate_graph(graph, require_node_config=require_node_config, _depth=_depth)
     return graph
 
 
-def validate_graph(graph: GraphSpec, *, require_node_config: bool = True) -> None:
+def validate_graph(
+    graph: GraphSpec, *, require_node_config: bool = True, _depth: int = 0
+) -> None:
     """结构之外的语义校验：方向、sourceHandle 合法性、节点配置完整性、环。
 
     require_node_config=False 只用于**保存草稿**：编辑中的图必然存在「刚拖进来还没配好」
@@ -241,14 +295,14 @@ def validate_graph(graph: GraphSpec, *, require_node_config: bool = True) -> Non
 
     if require_node_config:
         for node in graph.nodes.values():
-            _validate_node_config(node)
+            _validate_node_config(node, _depth=_depth)
 
     cycle = detect_cycle(graph)
     if cycle:
         raise WorkflowDSLError("图中存在循环依赖：" + " -> ".join(cycle))
 
 
-def _validate_node_config(node: NodeSpec) -> None:
+def _validate_node_config(node: NodeSpec, *, _depth: int = 0) -> None:
     """节点配置的最小校验（执行前的早期失败）。"""
     data = node.data
     if node.type == "start":
@@ -295,7 +349,8 @@ def _validate_node_config(node: NodeSpec) -> None:
         sub = data.get("subgraph")
         if not isinstance(sub, dict) or not sub.get("nodes"):
             raise WorkflowDSLError(f"迭代节点 {node.id} 未配置子图（subgraph.nodes）")
-        parse_graph(sub)  # 子图本身也要通过完整校验
+        # 子图本身也要通过完整校验；带上层数，防止无限深嵌套（审计 #11）
+        parse_graph(sub, _depth=_depth + 1)
         policy = data.get("error_policy")
         if policy is not None and policy not in ("terminate", "skip"):
             raise WorkflowDSLError(f"迭代节点 {node.id} 的 error_policy 只能为 terminate/skip")
@@ -364,20 +419,24 @@ def detect_cycle(graph: GraphSpec) -> Optional[list[str]]:
             continue
         color[root] = GRAY
         parent[root] = None
-        stack: list[tuple[str, list[str]]] = [(root, graph.next_nodes(root))]
+        # 后继用 deque 而不是 list.pop(0)：后者每次都要把整个列表前移，出度大的
+        # 节点（如分类节点接十几个分支）在这里会退化。
+        stack: list[tuple[str, deque]] = [
+            (root, deque(graph.next_nodes(root)))
+        ]
         while stack:
             node_id, successors = stack[-1]
             if not successors:
                 color[node_id] = BLACK
                 stack.pop()
                 continue
-            nxt = successors.pop(0)
+            nxt = successors.popleft()
             if color[nxt] == GRAY:
                 return build_path(nxt, node_id)
             if color[nxt] == WHITE:
                 color[nxt] = GRAY
                 parent[nxt] = node_id
-                stack.append((nxt, graph.next_nodes(nxt)))
+                stack.append((nxt, deque(graph.next_nodes(nxt))))
     return None
 
 
@@ -385,9 +444,10 @@ def topological_order(graph: GraphSpec) -> list[str]:
     """拓扑序（用于变量可见性计算），存在环时抛 WorkflowDSLError。"""
     order: list[str] = []
     indegree = {nid: len(graph.incoming(nid)) for nid in graph.nodes}
-    queue = [nid for nid, d in indegree.items() if d == 0]
+    # 队列必须用 deque.popleft()：list.pop(0) 每次 O(n)，整体退化到 O(n²)
+    queue = deque(nid for nid, d in indegree.items() if d == 0)
     while queue:
-        nid = queue.pop(0)
+        nid = queue.popleft()
         order.append(nid)
         for e in graph.outgoing(nid):
             indegree[e.target] -= 1
@@ -450,7 +510,14 @@ def node_output_schema(node: NodeSpec) -> list[dict[str, str]]:
             {"name": "category_id", "type": "string", "description": "命中的分类 ID"},
         ]
     if t == "parameter_extractor":
-        return [{"name": "*", "type": "any", "description": "按配置的字段名平铺输出"}]
+        # 按 fields 平铺输出（每个字段一个可引用变量），与执行器实际写进
+        # 黑板的输出键一致。此前这里返回字面量 "*"，前端变量选择器照单全收，
+        # 插出的 {{#node.*#}} 运行时必然 VARIABLE_NOT_FOUND
+        out = []
+        for v in node.get("fields") or []:
+            if isinstance(v, dict) and v.get("name"):
+                out.append({"name": v["name"], "type": v.get("type", "string"), "description": v.get("description", "")})
+        return out
     if t == "variable_assigner":
         return [{"name": "value", "type": "any", "description": "赋值后的最新值"}]
     if t == "document_extractor":

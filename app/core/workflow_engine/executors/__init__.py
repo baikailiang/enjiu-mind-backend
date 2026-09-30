@@ -69,19 +69,33 @@ def supported_node_types() -> list[str]:
 
 
 __all__ = [
+    # 执行器：必须与上面 _REGISTRY 注册的清单一一对应。
+    # 早先这里漏了 8 个已注册的执行器（answer / document_extractor / iteration /
+    # list_operator / parameter_extractor / question_classifier / tool_call /
+    # variable_assigner）——`from ...executors import *` 拿不到它们，IDE 与静态检查
+    # 也识别不到，虽然不影响运行却会持续误导排查（审计 #18）。
+    "AnswerExecutor",
     "CodeExecutor",
+    "DocumentExtractorExecutor",
     "EndExecutor",
     "HttpExecutor",
     "IfElseExecutor",
+    "IterationExecutor",
     "KnowledgeRetrievalExecutor",
+    "ListOperatorExecutor",
     "LlmExecutor",
+    "ParameterExtractorExecutor",
+    "QuestionClassifierExecutor",
+    "StartExecutor",
+    "TemplateExecutor",
+    "ToolCallExecutor",
+    "VariableAggregatorExecutor",
+    "VariableAssignerExecutor",
+    # 基类与工具函数
     "NodeExecutionContext",
     "NodeExecutionResult",
     "NodeExecutor",
-    "StartExecutor",
-    "TemplateExecutor",
     "TokenUsage",
-    "VariableAggregatorExecutor",
     "get_executor",
     "supported_node_types",
 ]

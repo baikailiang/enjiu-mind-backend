@@ -6,6 +6,9 @@
 - suggestion: 针对性的排错建议（前端诊断 Tab 直接展示）
 - stack_trace: 完整后端异常堆栈（排错用）
 - detail:     结构化上下文（如缺失的变量引用、HTTP 状态码、模型名等）
+
+stack_trace **会落库并对同租户成员可见**，所以统一经 redaction 掩码凭据、
+截断超长内容后再交给上层（见 redaction 模块与安全审计 #10）。
 """
 import re
 import traceback
@@ -14,6 +17,7 @@ from typing import Any, Optional
 
 import httpx
 
+from app.core.workflow_engine.redaction import redact_stack
 from app.core.workflow_engine.variables import VariableResolutionError
 
 
@@ -60,6 +64,8 @@ class ErrorCode:
     TOOL_RESPONSE_PARSE_ERROR = "TOOL_RESPONSE_PARSE_ERROR"
     VARIABLE_ASSIGN_TARGET_NOT_DECLARED = "VARIABLE_ASSIGN_TARGET_NOT_DECLARED"
     LIST_OPERATOR_INPUT_NOT_LIST = "LIST_OPERATOR_INPUT_NOT_LIST"
+    #: 节点被管理员停用（如安全敏感的 code 节点，见 WORKFLOW_CODE_NODE_ENABLED）
+    NODE_DISABLED = "NODE_DISABLED"
 
 
 class ClassifiedError(Exception):
@@ -94,7 +100,14 @@ class ErrorInfo:
 
 
 def capture_stack(exc: BaseException) -> str:
-    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    """异常 -> 可落库的堆栈文本。
+
+    这里是**唯一**的堆栈出口（classify 与 runner.test_node 都用它），所以脱敏
+    只做一次：掩码凭据样式片段并限制长度，避免把明文密钥写进所有人都能读的
+    运行记录（安全审计 #10）。服务端自己的 `log.exception` 不受影响，排错时
+    仍能在日志里看到原始堆栈。
+    """
+    return redact_stack("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
 
 
 def classify(exc: BaseException, node_type: str = "") -> ErrorInfo:

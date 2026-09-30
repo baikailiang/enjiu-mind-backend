@@ -11,6 +11,7 @@ from app import __version__
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.errors import install_error_handling
+from app.core.request_limits import BodySizeLimitMiddleware
 
 # 让本项目的 log.info 真的打出来。
 #
@@ -49,6 +50,12 @@ app = FastAPI(
 # 否则数据库报错会以「No 'Access-Control-Allow-Origin' header」的面目出现，
 # 真正的原因被盖掉。详见 app/core/errors.py 顶部的说明。
 install_error_handling(app)
+
+# 工作流请求体上限（审计 #11）：按**实际收到的字节数**兜底。
+# 位置很关键 —— 必须加在 CORSMiddleware 之前，这样它才落在 CORS 内侧，
+# 返回的 413 才会带 CORS 头（否则浏览器把它显示成跨域错误，真正原因被盖掉）。
+# 它只作用于 /api/v1/workflows 前缀，不碰知识库文档上传。
+app.add_middleware(BodySizeLimitMiddleware)
 
 # CORS
 app.add_middleware(

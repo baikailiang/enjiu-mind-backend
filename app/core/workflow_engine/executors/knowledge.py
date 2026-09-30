@@ -32,7 +32,9 @@ _MAX_TOP_K = 20
 _DEFAULT_MAX_CHARS = 10000
 
 
-def _do_search(query: str, kb_id: int, top_k: int) -> list[dict[str, Any]]:
+def _do_search(
+    query: str, kb_id: int, top_k: int, tenant_id: Optional[int] = None
+) -> list[dict[str, Any]]:
     """实际检索（可注入替换以便测试）。haystack 未安装时抛出可分类错误。
 
     查询向量用该知识库实际使用的向量模型（显式配置优先，其次模型中心默认，
@@ -46,31 +48,40 @@ def _do_search(query: str, kb_id: int, top_k: int) -> list[dict[str, Any]]:
             "向量检索组件不可用（haystack/milvus 未安装或配置缺失），无法执行知识库检索"
         ) from exc
     embedding_config = _resolve_kb_embedding_config(kb_id)
-    # 租户隔离：按库归属租户做前置过滤（执行上下文里没有终端用户，按库
-    # 剪枝是可用的最强隔离），杜绝 workflow 路径的跨租户向量召回
-    permission = _kb_tenant_filter(kb_id)
+    permission = _kb_tenant_filter(kb_id, tenant_id)
     return haystack_search(
         query, top_k=top_k, kb_id=kb_id, embedding_config=embedding_config,
         permission=permission,
     )
 
 
-def _kb_tenant_filter(kb_id: int) -> Optional[str]:
-    """库所属租户的 Milvus 前置过滤片段。
+def _kb_tenant_filter(kb_id: int, tenant_id: Optional[int] = None) -> Optional[str]:
+    """Milvus 前置过滤片段。
 
-    查不到租户（存量 NULL / 旧集合未迁移）返回 None：milvus_client 的双模式
-    会兜底，检索不因权限解析失败而中断。
+    **必须用「调用方租户」过滤，而不是「库自身租户」。** 用库自身租户拼出来的
+    条件对任何调用方都恒成立（库当然属于它自己），等于这条路径上租户隔离完全失效；
+    配合 `_check_kb` 只校验「存在」，租户 A 就能在 DSL 里填租户 B 的 kb_id 读到 B 的
+    库全文（安全审计 F-005）。
+
+    这里与主 RAG 路径（`permission_service.milvus_prefilter`）对齐：都以
+    `tenant_id == 调用方租户` 为前提过滤。
+
+    拿不到调用方租户时（如单节点试跑 `/nodes/test`）退回库自身租户 —— 那是
+    单节点调试场景，没有真实租户上下文，保持原有的兜底行为。
     """
+    if tenant_id is not None:
+        return f"tenant_id == {int(tenant_id)}"
+
     from app.db.session import SessionLocal
     from app.models.knowledge import KnowledgeBase
 
     try:
         with SessionLocal() as db:  # type: ignore[call-arg]
             kb = db.get(KnowledgeBase, kb_id)
-            tenant_id = getattr(kb, "tenant_id", None) if kb is not None else None
-        if tenant_id is None:
+            kb_tenant = getattr(kb, "tenant_id", None) if kb is not None else None
+        if kb_tenant is None:
             return None
-        return f"tenant_id == {int(tenant_id)}"
+        return f"tenant_id == {int(kb_tenant)}"
     except Exception:  # noqa: BLE001 - 解析失败交由双模式兜底，不拦检索
         return None
 
@@ -86,16 +97,30 @@ def _resolve_kb_embedding_config(kb_id: int):
         return config_from_model(record) if record is not None else None
 
 
-def _check_kb(kb_id: int) -> None:
-    """校验知识库存在且未删除（KB 为项目级全局资源，见交付文档边界说明）。"""
-    from sqlalchemy.orm import Session
+def _check_kb(kb_id: int, tenant_id: Optional[int] = None) -> None:
+    """校验知识库存在、未删除，**且属于调用方租户**。
 
+    知识库是租户隔离资源 —— 主 RAG 路径的可见性规则
+    （`permission_service.kb_read_conditions`）就是
+    `tenant_id == 本租户 OR tenant_id IS NULL`。工作流这条路径原先只校验
+    「存在且未删除」，于是租户 A 在 DSL 里填租户 B 的 kb_id 就能读到 B 的库
+    全文；kb_id 是自增整数，可直接枚举（安全审计 F-005）。
+
+    `tenant_id IS NULL` 的存量库放行，与主路径的兜底口径保持一致。
+    调用方没有租户上下文时（单节点试跑）只校验存在性。
+
+    报错刻意与「不存在」同款文案：不额外确认「这个 id 是有效的、只是不属于你」，
+    避免把接口变成租户间知识库 id 的探测工具。
+    """
     from app.db.session import SessionLocal
     from app.models.knowledge import KnowledgeBase
 
     with SessionLocal() as db:  # type: ignore[call-arg]
         kb = db.get(KnowledgeBase, kb_id)
         if kb is None or kb.is_deleted:
+            raise ValueError(f"知识库 {kb_id} 不存在或已删除")
+        kb_tenant = getattr(kb, "tenant_id", None)
+        if tenant_id is not None and kb_tenant is not None and int(kb_tenant) != int(tenant_id):
             raise ValueError(f"知识库 {kb_id} 不存在或已删除")
 
 
@@ -132,8 +157,8 @@ class KnowledgeRetrievalExecutor(NodeExecutor):
         except (TypeError, ValueError):
             max_chars = _DEFAULT_MAX_CHARS
 
-        await asyncio.to_thread(_check_kb, kb_id)
-        raw_hits = await asyncio.to_thread(_do_search, query, kb_id, top_k)
+        await asyncio.to_thread(_check_kb, kb_id, ctx.tenant_id)
+        raw_hits = await asyncio.to_thread(_do_search, query, kb_id, top_k, ctx.tenant_id)
 
         hits: list[dict[str, Any]] = []
         for hit in raw_hits:

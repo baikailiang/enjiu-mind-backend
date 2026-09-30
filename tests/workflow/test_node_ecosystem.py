@@ -273,11 +273,43 @@ async def test_classifier_fuzzy_match(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_classifier_no_match(monkeypatch):
+async def test_classifier_no_match_routes_else(monkeypatch):
+    """未命中不再让整次运行失败：branch=else，下游按分支未命中自然跳过。"""
     _mock_llm_text(monkeypatch, "完全无关的输出")
     result, _ = await run_graph(_classifier_graph(), {"q": "x"})
-    assert result.status == "failed"
-    assert result.error_code == ErrorCode.NO_MATCHED_CATEGORY
+    assert result.status == "succeeded"
+    assert result.outputs == {}
+    assert result.node_states["tpl_o"].status == "skipped"
+    assert result.node_states["tpl_c"].status == "skipped"
+    assert result.node_states["cls_1"].metadata["branch"] == "else"
+    assert result.node_states["cls_1"].outputs == {"category": "", "category_id": ""}
+
+
+@pytest.mark.asyncio
+async def test_classifier_else_edge_activates(monkeypatch):
+    """接了 else 线的图：未命中时 else 下游被激活并产出结果。"""
+    _mock_llm_text(monkeypatch, "完全无关的输出")
+    dsl = make_dsl(
+        [
+            make_node("start_1", "start", {"variables": [{"name": "q", "type": "string"}]}),
+            make_node("cls_1", "question_classifier", {
+                "query": "{{#start_1.q#}}", "provider": "custom", "model": "m",
+                "api_base": "http://mock.local/v1", "api_key": "k",
+                "classes": [{"id": "order", "name": "查订单", "description": "订单相关"}],
+            }),
+            make_node("tpl_e", "template", {"template": "兜底处理", "variables": []}),
+            make_node("end_1", "end", {"outputs": [{"name": "routed", "value": "{{#tpl_e.output#}}"}]}),
+        ],
+        [
+            make_edge("start_1", "cls_1"),
+            make_edge("cls_1", "tpl_e", handle="else"),
+            make_edge("tpl_e", "end_1"),
+        ],
+    )
+    result, _ = await run_graph(dsl, {"q": "x"})
+    assert result.status == "succeeded"
+    assert result.outputs == {"routed": "兜底处理"}
+    assert result.node_states["cls_1"].metadata["branch"] == "else"
 
 
 @pytest.mark.asyncio

@@ -202,6 +202,54 @@ class KnowledgeImportTask(Base):
             return None
         return data if isinstance(data, dict) else None
 
+    @property
+    def key_points_structured(self) -> list[dict]:
+        """结构化知识点列表：[{topic, core_concept, details}]。
+
+        列里存的是新格式的对象数组；历史数据可能是旧格式（纯字符串数组），
+        映射成 {topic: 原文} 兜底，展示层不至于空屏。脏数据一律当没有。
+        """
+        try:
+            data = json.loads(self.key_points_json or "[]")
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(data, list):
+            return []
+        points: list[dict] = []
+        for item in data:
+            if isinstance(item, dict):
+                topic = str(item.get("topic") or "").strip()
+                core = str(item.get("core_concept") or "").strip()
+                details_raw = item.get("details")
+                details = (
+                    [str(d).strip() for d in details_raw if str(d).strip()]
+                    if isinstance(details_raw, list)
+                    else []
+                )
+                if topic or core:
+                    points.append({"topic": topic, "core_concept": core, "details": details})
+            elif isinstance(item, str) and item.strip():
+                points.append({"topic": item.strip(), "core_concept": "", "details": []})
+        return points
+
+    @property
+    def key_points(self) -> list[str]:
+        """知识点的扁平字符串形式（简单列表展示用）。
+
+        新格式（对象数组）拍平成「主题：核心概念——首条论据」一行；
+        旧格式（字符串数组）原样返回。
+        """
+        lines: list[str] = []
+        for point in self.key_points_structured:
+            if not point["core_concept"]:
+                lines.append(point["topic"])
+                continue
+            line = f"{point['topic']}：{point['core_concept']}"
+            if point["details"]:
+                line = f"{line}——{point['details'][0]}"
+            lines.append(line)
+        return lines
+
     def __repr__(self) -> str:
         return (
             f"<KnowledgeImportTask task_id={self.task_id!r} "

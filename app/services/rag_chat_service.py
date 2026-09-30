@@ -240,17 +240,29 @@ def resolve_kb_embedding(db: Session, kb_id: Optional[int]) -> Any:
     return config_from_model(record)
 
 
-def resolve_chat_llm(db: Session):
+def resolve_chat_llm(db: Session, model_id: Optional[int] = None):
     """问答作答的大模型：模型中心「深度思考」记录 -> LlmConfig。
 
-    与 RAG_LLM_MODEL 的匹配规则一致（指定模型名优先，其次默认记录）。
+    默认与 RAG_LLM_MODEL 的匹配规则一致（指定模型名优先，其次默认记录）。
+    `model_id` 给定时**优先用那一条** —— 导入向导的知识概览会让用户自己挑
+    一个深度思考模型，不走全局默认。
     返回 workflow 引擎的 LlmConfig，直接喂给它的 chat_completion。
     """
     from app.core.workflow_engine.executors.llm import LlmConfig
 
-    record = ai_model_service.resolve_registered_model(
-        db, MODEL_TYPE_LLM, model_name=settings.RAG_LLM_MODEL.strip() or None
-    )
+    record = None
+    if model_id is not None:
+        record = ai_model_service.get_by_id(db, model_id)
+        # 指定的记录可能被删了/停用了：回落到默认记录，不让概览因此失败
+        if record is not None and (
+            record.model_type != MODEL_TYPE_LLM or not record.enabled
+        ):
+            log.info("知识概览指定的模型不可用（id=%s），回落到默认记录", model_id)
+            record = None
+    if record is None:
+        record = ai_model_service.resolve_registered_model(
+            db, MODEL_TYPE_LLM, model_name=settings.RAG_LLM_MODEL.strip() or None
+        )
     if record is None:
         raise RuntimeError(
             "模型中心里没有可用的大语言模型：请到「模型中心 → 深度思考」登记一个并设为默认"

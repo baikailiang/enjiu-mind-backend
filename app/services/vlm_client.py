@@ -44,8 +44,9 @@ VENDORS: dict[str, Vendor] = {
         "qwen", "阿里通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1"
     ),
     "zhipu": Vendor("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4"),
+    # label 是产品口径的显示名（厂商标识仍是 doubao，与 logo 文件名、目录键一致）
     "doubao": Vendor(
-        "doubao", "火山豆包", "https://ark.cn-beijing.volces.com/api/v3"
+        "doubao", "火山引擎", "https://ark.cn-beijing.volces.com/api/v3"
     ),
     "deepseek": Vendor("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
     # 国内站；国际站是 https://api.moonshot.ai/v1，两边的密钥不通用

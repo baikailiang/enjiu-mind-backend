@@ -95,10 +95,24 @@ class IterationExecutor(NodeExecutor):
                     on_event=lambda event, _idx=index: _forward(ctx, _idx, event),
                 )
                 sub_engines.append(sub_engine)
-                try:
-                    result = await asyncio.wait_for(sub_engine.run(), timeout=timeout)
-                except asyncio.TimeoutError:
+                # 为什么不用 asyncio.wait_for：子引擎的 run() 会把 CancelledError
+                # 当成「被停止」吞掉并正常返回（见 GraphEngine.run 的
+                # `except asyncio.CancelledError -> return self.result`）。而
+                # wait_for 到点后会 cancel 内部任务、**若该任务吞掉取消并正常返回
+                # 就把它的返回值当成结果返回**（Python 3.11+ 起的行为，3.12 已实测
+                # 复现）—— 于是这里的 `except asyncio.TimeoutError` 成了死代码，
+                # 超时项带着 status="stopped" 的结果被当成「成功」计入，error_count
+                # 永远是 0，用户看到的是「全部成功但结果不全」。
+                # 改成显式判「到点还没跑完」：asyncio.wait 只看完成与否，
+                # 与内部是否吞取消无关。
+                sub_task = asyncio.ensure_future(sub_engine.run())
+                done, _pending = await asyncio.wait({sub_task}, timeout=timeout)
+                if not done:
                     sub_engine.stop()
+                    sub_task.cancel()
+                    # 等它收尾（run() 吞掉取消后立刻返回，不会久等），
+                    # 避免留下幽灵任务继续发事件
+                    await asyncio.gather(sub_task, return_exceptions=True)
                     if policy == "skip":
                         ctx.emit_log("error", f"子项 {index + 1}/{total} 超时（{timeout:g}s），按策略跳过")
                         return {"__error__": f"子图执行超时（{timeout:g}s）"}
@@ -108,6 +122,7 @@ class IterationExecutor(NodeExecutor):
                         suggestion="增大迭代节点 timeout，或简化子图逻辑；也可把 error_policy 设为 skip 忽略超时项。",
                         detail={"index": index},
                     )
+                result = sub_task.result()
                 if result.status == "failed":
                     message = f"第 {index + 1} 项子图失败：{result.error}"
                     if policy == "skip":

@@ -62,6 +62,25 @@ def is_dashscope_base(api_base: Optional[str]) -> bool:
     return "aliyuncs.com" in str(api_base or "")
 
 
+def is_dashscope_native_base(api_base: Optional[str]) -> bool:
+    """是不是 DashScope **原生协议**端点（`.../api/v1`）。
+
+    与 `is_dashscope_base` 的分工：
+    - `is_dashscope_base` 回答「是不是阿里云」——向量 / 视觉链路用它，
+      它们走 SDK 没问题（向量用 TextEmbedding、画面理解用
+      MultiModalConversation，都是对的 SDK 方法）。
+    - 本函数回答「该不该走 SDK 的文本生成」——只有原生端点才走。
+
+    **为什么兼容端点不能换算成 /api/v1 走 SDK**：百炼的多模态模型
+    （qwen3.8-max / qwen3.8-flash / qwen3.7-plus / qwen3-vl-* —— 本项目
+    目录里可选的三个 LLM 恰好全是这类）用 `Generation.call` 调用会直接报
+    `InvalidParameter: url error, please check url`，官方要求改用
+    `MultiModalConversation.call`。而这些模型走 `/compatible-mode/v1`
+    正是官方文档给出的用法。所以按地址判定协议，别按厂商判定。
+    """
+    return "/api/v1" in str(api_base or "")
+
+
 def _dashscope_api_base(api_base: str) -> str:
     """把登记地址换算成 DashScope SDK 的原生端点（`.../api/v1`）。
 
@@ -194,7 +213,7 @@ def text_generation(
     （工作流节点做逐字显示用）；不需要时静默收成整段返回，对调用方等价于一次性请求。
 
     extra_body 是厂商特有的生成控制参数（`enable_thinking` / `thinking_budget`
-    这类，见 artifact_service.thinking_body），按 SDK 的生成参数原样透传。
+    这类，见 thinking_params.thinking_body），按 SDK 的生成参数原样透传。
     """
     dashscope = _import_sdk()
     params: dict = {

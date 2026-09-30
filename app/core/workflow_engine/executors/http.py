@@ -22,6 +22,7 @@ from app.core.workflow_engine.executors.base import (
     NodeExecutionResult,
     NodeExecutor,
 )
+from app.core.workflow_engine.redaction import redact_mapping, redact_url
 
 _MAX_BODY_BYTES = 10 * 1024 * 1024
 _DEFAULT_TIMEOUT = 30.0
@@ -71,6 +72,21 @@ def merge_url_params(url: str, params: dict[str, str]) -> tuple[str, dict[str, s
     return stripped, merged
 
 
+def reject_non_ascii_headers(node_id: str, headers: dict[str, str]) -> None:
+    """HTTP 头只允许 ASCII：中文头在 httpx 构建请求时才炸出
+    `'ascii' codec can't encode...` 这种没人看得懂的报错。
+
+    这里在发请求前就拦下，换成一句能照着改的中文提示（把中文放到
+    查询参数或请求体里传递）。http_request 与 tool_call 共用。
+    """
+    for key, value in headers.items():
+        if not key.isascii() or not value.isascii():
+            raise ValueError(
+                f"HTTP 节点 {node_id} 的请求头「{key}」包含非 ASCII 字符（如中文）："
+                f"请求头不支持中文，请把这段内容改放到查询参数或请求体里传递。"
+            )
+
+
 class HttpExecutor(NodeExecutor):
     node_type = "http_request"
 
@@ -97,6 +113,7 @@ class HttpExecutor(NodeExecutor):
 
         headers = normalize_key_values(resolved.get("headers"))
         params = normalize_key_values(resolved.get("params"))
+        reject_non_ascii_headers(ctx.node.id, headers)
         request_url, params = merge_url_params(url, params)
 
         data: Any = None
@@ -113,7 +130,15 @@ class HttpExecutor(NodeExecutor):
 
         await _guard_private_host(url)
 
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=follow_redirects) as client:
+        # follow_redirects=True 时，后续跳转由 httpx 内部完成，**不会再经过我们的
+        # 校验** —— 攻击者只要让首跳指向自己的公网地址、返回 302 到
+        # http://169.254.169.254/... 或内网服务，就能把内网响应回显给用户（安全审计 F-004）。
+        # 用请求钩子把校验挂到**每一跳**上，这样重定向目标也挡得住。
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=follow_redirects,
+            event_hooks={"request": [_guard_redirect_hop]},
+        ) as client:
             resp = await client.request(
                 method,
                 request_url,
@@ -150,16 +175,31 @@ class HttpExecutor(NodeExecutor):
             metadata={
                 "inputs": {
                     "method": method,
-                    "url": url,
-                    "headers": headers,
-                    "params": params,
+                    "url": redact_url(url),
+                    # 请求头里常放 Authorization / X-API-Key，而且值多半是
+                    # {{#...#}} 在运行时解析出来的 —— 这份 metadata 会落库给
+                    # 同租户所有成员看，凭据必须掩码（安全审计 #10）。
+                    # outputs.headers（响应头）是下游真正消费的数据，不改。
+                    "headers": redact_mapping(headers),
+                    "params": redact_mapping(params),
                     "body_type": body_type,
                     "body": resolved.get("body") if body_type != "none" else None,
                 },
-                "actual_url": str(resp.url),
+                "actual_url": redact_url(str(resp.url)),
                 "response_bytes": len(resp.content),
             },
         )
+
+
+async def _guard_redirect_hop(request: "httpx.Request") -> None:
+    """httpx 请求钩子：**每一跳**都重新做 SSRF 校验。
+
+    这是 F-004 的修复。只在发起前 guard 一次是不够的：`follow_redirects=True` 时
+    重定向由 httpx 内部跟随，不再经过业务代码 —— 公网首跳 302 到
+    `169.254.169.254`（云元数据）或内网地址即可绕过，并把内网响应体作为节点输出回显。
+    httpx 会对每个实际发出的请求（含重定向产生的）都调用这个钩子。
+    """
+    await _guard_private_host(str(request.url))
 
 
 async def _guard_private_host(url: str) -> None:

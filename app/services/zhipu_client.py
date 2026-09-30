@@ -71,16 +71,24 @@ def text_generation(
     api_base: str,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    extra_body: Optional[dict] = None,
 ) -> tuple[str, dict]:
     """文本生成（深度思考 / 对话）：一次性非流式，返回 (text, usage)。
 
     messages 直接沿用 OpenAI 兼容的 `[{role, content}]`，智谱端点与 SDK 都认。
+
+    extra_body 是厂商特有的生成控制参数，原样透传给 SDK 的
+    `chat.completions.create(**kwargs)` —— 思考深度就走这里
+    （`thinking` / `reasoning_effort`，见 thinking_params.thinking_body）。
     """
     kwargs: dict = {"model": model, "messages": messages, "stream": False}
     if temperature is not None:
         kwargs["temperature"] = temperature
     if max_tokens:
         kwargs["max_tokens"] = int(max_tokens)
+    if extra_body:
+        # 放最后合并：与其它厂商「extra_body 覆盖默认值」的语义保持一致
+        kwargs.update(extra_body)
     resp = _client(api_key, api_base).chat.completions.create(**kwargs)
 
     choices = getattr(resp, "choices", None)

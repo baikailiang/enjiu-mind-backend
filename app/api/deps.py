@@ -89,3 +89,24 @@ def get_permission_context(
 
 
 PermissionDep = Annotated[PermissionContext, Depends(get_permission_context)]
+
+
+def require_org_admin(ctx: PermissionDep) -> PermissionContext:
+    """组织管理类端点的统一守卫：平台超管 **或** 本组织的 owner / admin。
+
+    这是 SaaS 协作模型的落点：组织管理员在自己组织内管成员、组织架构、
+    角色和审计，不必事事找平台超管；跨组织操作（建组织、调归属、设超管）
+    仍然只有平台超管能做 —— 那些端点继续用 get_current_superuser。
+
+    注意各端点自身的**范围过滤**仍要按 ctx.tenant_id 收口：这个守卫只回答
+    「你是不是管理员」，不回答「这个目标归不归你管」。
+    """
+    if ctx.is_superuser or ctx.tenant_role in ("owner", "admin"):
+        return ctx
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="需要组织管理员权限",
+    )
+
+
+OrgAdminDep = Annotated[PermissionContext, Depends(require_org_admin)]

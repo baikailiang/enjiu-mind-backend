@@ -3,8 +3,8 @@
 LLM 与模型中心全部打桩，不发真实网络请求。
 
 契约要点：
-- `summary_service.parse_summary_json` 返回**知识概览字符串**（知识点已下线）
-- `summarize_document` 返回 `(outcome, 概览文本)` 二元组
+- `summary_service.parse_summary_json` 返回 `ParsedSummary`（概览段落 + 结构化知识点）
+- `summarize_document` 返回 `(outcome, 概览文本, 知识点 JSON)` 三元组
 - 三种按需产物由 `artifact_service` 负责，缓存在 `result_json.artifacts[kind]`
 """
 import json
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.core.config import settings
-from app.services import artifact_service, summary_service
+from app.services import artifact_service, summary_service, thinking_params
 
 
 # ═══════════════════════════ 知识概览：解析与清洗 ═══════════════════════════
@@ -34,7 +34,8 @@ from app.services import artifact_service, summary_service
     ],
 )
 def test_parse_summary_json_tolerates_noise(text, expected):
-    assert summary_service.parse_summary_json(text) == expected
+    parsed = summary_service.parse_summary_json(text)
+    assert parsed.overview == expected
 
 
 def test_parse_summary_json_raises_on_garbage():
@@ -42,35 +43,72 @@ def test_parse_summary_json_raises_on_garbage():
         summary_service.parse_summary_json("完全不是 JSON")
 
 
+def test_parse_knowledge_points_new_format():
+    parsed = summary_service.parse_summary_json(json.dumps({
+        "overview": "O",
+        "knowledge_points": [
+            {"topic": "RBAC 权限模型", "core_concept": "按角色聚合权限。",
+             "details": ["三个预置角色", "支持自定义"]},
+            {"topic": "审计日志", "core_concept": "全操作留痕。", "details": []},
+        ],
+    }, ensure_ascii=False))
+    assert len(parsed.knowledge_points) == 2
+    first = parsed.knowledge_points[0]
+    assert first.topic == "RBAC 权限模型"
+    assert first.core_concept == "按角色聚合权限。"
+    assert first.details == ["三个预置角色", "支持自定义"]
+    assert parsed.knowledge_points[1].details == []
+
+
+def test_parse_knowledge_points_legacy_and_dirty():
+    """旧字符串数组与脏数据都要容错：坏条目丢弃，不炸整体。"""
+    parsed = summary_service.parse_summary_json(json.dumps({
+        "overview": "O",
+        "knowledge_points": ["旧格式知识点", {"nope": 1}, 42, None,
+                             {"topic": "", "core_concept": "", "details": []}],
+    }, ensure_ascii=False))
+    # 只有旧字符串与无效对象：字符串保留，空对象剔除
+    assert [p.topic for p in parsed.knowledge_points] == ["旧格式知识点"]
+
+
+def test_parse_knowledge_points_caps_count_and_details():
+    """超过 8 条只留前 8 条，details 只留前 3 条（Prompt 约束的兜底）。"""
+    parsed = summary_service.parse_summary_json(json.dumps({
+        "overview": "O",
+        "knowledge_points": [
+            {"topic": f"点{i}", "details": [f"d{j}" for j in range(6)]}
+            for i in range(10)
+        ],
+    }, ensure_ascii=False))
+    assert len(parsed.knowledge_points) == 8
+    assert all(len(p.details) == 3 for p in parsed.knowledge_points)
+
+
+def test_knowledge_point_display_line():
+    point = summary_service.KnowledgePoint(
+        topic="T", core_concept="C", details=["D1", "D2"])
+    assert point.display_line() == "T：C——D1"
+    bare = summary_service.KnowledgePoint(topic="只 有 主 题")
+    assert bare.display_line() == "只 有 主 题"
+
+
 def test_clean_summary_truncates():
     raw = json.dumps({"overview": "长" * 5000}, ensure_ascii=False)
-    overview = summary_service.parse_summary_json(raw)
+    overview = summary_service.parse_summary_json(raw).overview
     assert len(overview) <= summary_service.MAX_SUMMARY_CHARS + 1
     assert overview.endswith("…")
 
 
-def test_summary_service_no_longer_exposes_knowledge_points():
-    """知识点抽取逻辑应已完全下线：模块里不该再留相关符号。"""
-    for gone in (
-        "KnowledgePoint",
-        "_clean_knowledge_points",
-        "_normalize_details",
-        "MAX_KEY_POINT_CHARS",
-    ):
-        assert not hasattr(summary_service, gone), f"{gone} 应已删除"
-
-
-def test_system_prompt_carries_overview_rules_only():
+def test_system_prompt_requires_structured_output():
     prompt = summary_service._SYSTEM_PROMPT
     assert '"overview"' in prompt
-    assert "知识概览" in prompt
+    assert "knowledge_points" in prompt          # 结构化知识点是产物的一部分
+    assert "topic" in prompt and "core_concept" in prompt and "details" in prompt
     assert "腾讯乐享" in prompt          # 标杆范例
     assert "反面例子" in prompt
     assert "简体中文" in prompt
     assert "绝不编造数字" in prompt
-    # 知识点相关约束必须已经清掉
-    assert "知识点" not in prompt
-    assert "knowledge_points" not in prompt
+    assert "3-6 条" in prompt            # 知识点条数约束
 
 
 def test_summary_temperature_is_conservative():
@@ -103,20 +141,40 @@ def _stub_llm(monkeypatch, reply_or_exc):
 
 _OK_REPLY = json.dumps({"overview": "本课程讲解数据结构基础。"}, ensure_ascii=False)
 
+_FULL_REPLY = json.dumps({
+    "overview": "本课程讲解数据结构基础。",
+    "knowledge_points": [
+        {"topic": "二叉树", "core_concept": "每个节点最多两个子节点的树结构。",
+         "details": ["遍历分前中后序"]},
+    ],
+}, ensure_ascii=False)
+
 
 def test_summarize_document_success(monkeypatch):
     record = _stub_llm(monkeypatch, _OK_REPLY)
-    outcome, overview = summary_service.summarize_document(
+    outcome, overview, key_points_json = summary_service.summarize_document(
         None, task_id="t1", filename="数据结构.pdf", markdown="# 数据结构\n二叉树…"
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_BUILT
     assert overview == "本课程讲解数据结构基础。"
     assert outcome.summary == overview
     assert outcome.model == "glm-4"
-    # result_json 摘要里不再有 key_point_count
+    # 模型没给知识点：JSON 为空串（调用方落 NULL），不是 "[]"
+    assert key_points_json == ""
     assert "key_point_count" not in outcome.to_result()
     body = record["messages"][-1]["content"]
     assert "数据结构.pdf" in body and "二叉树" in body
+
+
+def test_summarize_document_returns_structured_points(monkeypatch):
+    _stub_llm(monkeypatch, _FULL_REPLY)
+    outcome, _, key_points_json = summary_service.summarize_document(
+        None, task_id="t1b", filename="数据结构.pdf", markdown="正文"
+    )
+    assert outcome.status == summary_service.SUMMARY_STATUS_BUILT
+    points = json.loads(key_points_json)
+    assert points[0]["topic"] == "二叉树"
+    assert points[0]["details"] == ["遍历分前中后序"]
 
 
 def test_summarize_document_truncates_long_input(monkeypatch):
@@ -133,12 +191,12 @@ def test_summarize_document_truncates_long_input(monkeypatch):
 def test_summarize_document_retries_then_fails(monkeypatch):
     _stub_llm(monkeypatch, RuntimeError("模型 429"))
     monkeypatch.setattr(summary_service.time, "sleep", lambda s: None)
-    outcome, overview = summary_service.summarize_document(
+    outcome, overview, key_points_json = summary_service.summarize_document(
         None, task_id="t3", filename="f.pdf", markdown="正文"
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_FAILED
     assert "429" in outcome.error
-    assert overview == ""
+    assert overview == "" and key_points_json == ""
 
 
 def test_summarize_document_bad_json_retries_with_repair_hint(monkeypatch):
@@ -150,7 +208,7 @@ def test_summarize_document_bad_json_retries_with_repair_hint(monkeypatch):
     )
     monkeypatch.setattr(settings, "SUMMARY_MAX_RETRIES", 1)
     monkeypatch.setattr(summary_service.time, "sleep", lambda s: None)
-    outcome, _ = summary_service.summarize_document(
+    outcome, _, _ = summary_service.summarize_document(
         None, task_id="t4", filename="f.pdf", markdown="正文"
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_BUILT
@@ -164,7 +222,7 @@ def test_summarize_document_empty_overview_retries(monkeypatch):
     monkeypatch.setattr(summary_service, "chat_text", lambda messages, **kw: next(replies))
     monkeypatch.setattr(settings, "SUMMARY_MAX_RETRIES", 1)
     monkeypatch.setattr(summary_service.time, "sleep", lambda s: None)
-    outcome, overview = summary_service.summarize_document(
+    outcome, overview, _ = summary_service.summarize_document(
         None, task_id="t5", filename="f.pdf", markdown="正文"
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_BUILT
@@ -173,7 +231,7 @@ def test_summarize_document_empty_overview_retries(monkeypatch):
 
 def test_summarize_document_skips_when_disabled(monkeypatch):
     monkeypatch.setattr(settings, "SUMMARY_ENABLED", False)
-    outcome, _ = summary_service.summarize_document(
+    outcome, _, _ = summary_service.summarize_document(
         None, task_id="t6", filename="f.pdf", markdown="正文"
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_SKIPPED
@@ -184,7 +242,7 @@ def test_summarize_document_skips_without_llm(monkeypatch):
         raise RuntimeError("模型中心里没有可用的大语言模型")
 
     monkeypatch.setattr("app.services.rag_chat_service.resolve_chat_llm", no_model)
-    outcome, overview = summary_service.summarize_document(
+    outcome, overview, _ = summary_service.summarize_document(
         None, task_id="t7", filename="f.pdf", markdown="正文"
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_SKIPPED
@@ -193,7 +251,7 @@ def test_summarize_document_skips_without_llm(monkeypatch):
 
 
 def test_summarize_document_skips_empty_markdown():
-    outcome, _ = summary_service.summarize_document(
+    outcome, _, _ = summary_service.summarize_document(
         None, task_id="t8", filename="f.pdf", markdown="   "
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_SKIPPED
@@ -227,16 +285,50 @@ def test_clean_diagram_prepends_head_when_missing():
     assert body.startswith("flowchart TD")
 
 
-def test_clean_mindmap_prepends_head_and_normalises_tabs():
-    body = artifact_service._clean_mindmap("root((主题))\n\t分支")
-    assert body.startswith("mindmap")
-    assert "\t" not in body
+def test_clean_diagram_extracts_svg_block():
+    """新协议：```svg 围栏里的 SVG 本体，剥掉围栏与前后的废话。"""
+    raw = (
+        "好的，以下是知识图解：\n```svg\n"
+        '<svg width="100%" viewBox="0 0 760 360">\n<rect class="dg-card" x="220" y="16"/>\n</svg>\n'
+        "```\n以上是全部内容。"
+    )
+    body = artifact_service._clean_diagram(raw)
+    assert body.startswith("<svg")
+    assert body.endswith("</svg>")
+    assert "以下是" not in body
+    assert "以上是" not in body
 
 
-def test_clean_mindmap_drops_leading_prose():
-    body = artifact_service._clean_mindmap("好的，这是思维导图：\nmindmap\n  root((主题))")
-    assert body.startswith("mindmap")
-    assert "好的" not in body
+def test_clean_diagram_svg_truncates_after_close_tag():
+    """模型在 </svg> 之后继续唠叨：截到闭合标签为止。"""
+    raw = (
+        "```svg\n<svg>\n<rect/>\n</svg>\n"
+        "这张图展示了三个层次的关系。"
+    )
+    body = artifact_service._clean_diagram(raw)
+    assert body == "<svg>\n<rect/>\n</svg>"
+
+
+def test_clean_diagram_svg_without_fence_still_works():
+    """模型忘写围栏、直接吐 <svg：按标签截取兜底。"""
+    raw = '一段废话\n<svg>\n<rect/>\n</svg>'
+    body = artifact_service._clean_diagram(raw)
+    assert body == "<svg>\n<rect/>\n</svg>"
+
+
+def test_clean_mindmap_extracts_outline_and_normalises_tabs():
+    """思维导图已改用 Markmap（Markdown 大纲），不再有 Mermaid 的 mindmap 指令头。"""
+    body = artifact_service._clean_mindmap(
+        "<mindmap>\n# 主题\n\t- 分支\n</mindmap>")
+    assert body == "# 主题\n  - 分支"
+    assert "mindmap" not in body  # 标签本身要被剥掉
+
+
+def test_clean_mindmap_drops_text_outside_tags():
+    body = artifact_service._clean_mindmap(
+        "好的，这是思维导图：\n<mindmap>\n# 主题\n</mindmap>\n以上。")
+    assert body == "# 主题"
+    assert "好的" not in body and "以上" not in body
 
 
 def test_clean_markdown_drops_opening_filler():
@@ -341,7 +433,7 @@ def test_generate_artifact_skips_without_llm(monkeypatch):
     [
         ("summary", "知识总结：漏洞分析\n一、基本信息", "知识总结："),
         ("diagram", "```mermaid\nflowchart TD\nA-->B\n```", "flowchart TD"),
-        ("mindmap", "```mermaid\nmindmap\n  root((主题))\n```", "mindmap"),
+        ("mindmap", "<mindmap>\n# 主题\n- 分支\n</mindmap>", "# 主题"),
     ],
 )
 def test_generate_artifact_success(monkeypatch, kind, reply, expect_prefix):
@@ -388,7 +480,7 @@ def test_artifact_kinds_are_the_expected_three():
 
 @pytest.mark.parametrize(
     "kind,marker",
-    [("summary", "结构化知识总结"), ("diagram", "flowchart"), ("mindmap", "mindmap")],
+    [("summary", "结构化知识总结"), ("diagram", "原生 SVG"), ("mindmap", "思维导图大纲")],
 )
 def test_build_messages_uses_the_right_prompt(kind, marker):
     msgs = artifact_service.build_messages("f.pdf", "正文内容", kind)
@@ -410,7 +502,7 @@ def test_clean_output_delegates_per_kind():
     assert artifact_service.clean_output(
         "diagram", "```mermaid\nflowchart TD\nA-->B\n```").startswith("flowchart TD")
     assert artifact_service.clean_output(
-        "mindmap", "```mermaid\nmindmap\n  root((主题))\n```").startswith("mindmap")
+        "mindmap", "<mindmap>\n# 主题\n</mindmap>") == "# 主题"
     assert artifact_service.clean_output(
         "summary", "好的，以下是知识总结：\n\n知识总结：X").startswith("知识总结：X")
     # 未知类型原样返回（不炸）
@@ -430,24 +522,44 @@ def test_resolve_llm_propagates_missing_model(monkeypatch):
 # ═══════════════════════════ 流水线接入 ════════════════════════════════════
 
 
-def test_pipeline_summarize_writes_summary_and_clears_key_points(monkeypatch):
+def test_pipeline_summarize_writes_summary_and_points(monkeypatch):
     from app.services import import_task_service
 
     monkeypatch.setattr(import_task_service, "update_progress", lambda *a, **kw: None)
     outcome = summary_service.SummaryOutcome(
         status=summary_service.SUMMARY_STATUS_BUILT,
         summary="新概览", model="glm-4")
+    points_json = json.dumps(
+        [{"topic": "新点", "core_concept": "C", "details": ["D"]}], ensure_ascii=False)
     monkeypatch.setattr(
         summary_service, "summarize_document",
-        lambda db, **kw: (outcome, "新概览"))
+        lambda db, **kw: (outcome, "新概览", points_json))
     task = SimpleNamespace(task_id="tp1", filename="课程.pdf",
                            summary="旧概览", key_points_json='["旧点"]')
     payload = import_task_service._summarize_document(
         None, task, SimpleNamespace(markdown="# 正文\n内容"))
     assert task.summary == "新概览"
-    # 知识点已下线：历史列一并清空
-    assert task.key_points_json is None
+    # 知识点与概览同步落库（新格式对象数组）
+    assert json.loads(task.key_points_json)[0]["topic"] == "新点"
     assert payload == {"status": "built", "model": "glm-4"}
+
+
+def test_pipeline_summarize_without_points_writes_null(monkeypatch):
+    """模型没给知识点：列里落 NULL，而不是字符串 "[]"。"""
+    from app.services import import_task_service
+
+    monkeypatch.setattr(import_task_service, "update_progress", lambda *a, **kw: None)
+    outcome = summary_service.SummaryOutcome(
+        status=summary_service.SUMMARY_STATUS_BUILT,
+        summary="纯段落", model="glm-4")
+    monkeypatch.setattr(
+        summary_service, "summarize_document",
+        lambda db, **kw: (outcome, "纯段落", ""))
+    task = SimpleNamespace(task_id="tp1b", filename="课程.pdf",
+                           summary=None, key_points_json=None)
+    import_task_service._summarize_document(
+        None, task, SimpleNamespace(markdown="正文"))
+    assert task.key_points_json is None
 
 
 def test_pipeline_summarize_failure_clears_stale_and_never_raises(monkeypatch):
@@ -459,7 +571,7 @@ def test_pipeline_summarize_failure_clears_stale_and_never_raises(monkeypatch):
         status=summary_service.SUMMARY_STATUS_FAILED,
         summary="", error="RuntimeError: 模型 429")
     monkeypatch.setattr(
-        summary_service, "summarize_document", lambda db, **kw: (outcome, ""))
+        summary_service, "summarize_document", lambda db, **kw: (outcome, "", ""))
     task = SimpleNamespace(task_id="tp2", filename="课程.pdf",
                            summary="旧概览", key_points_json='["旧点"]')
     payload = import_task_service._summarize_document(
@@ -476,3 +588,353 @@ def test_pipeline_summarize_failure_clears_stale_and_never_raises(monkeypatch):
                               summary=None, key_points_json=None),
         SimpleNamespace(markdown="正文"))
     assert payload["status"] == summary_service.SUMMARY_STATUS_FAILED
+
+def test_summary_prompt_requires_markdown_headings():
+    """知识总结的标题必须带 Markdown 标记。
+
+    踩过的坑：prompt 原来只说「用『一、』『二、』分节」，模型就老老实实输出纯文字
+    —— 渲染出来和正文一模一样，用户看不出层级。现在要求带 `#` / `##`。
+    """
+    prompt = artifact_service._SUMMARY_PROMPT
+    assert "# 知识总结" in prompt, "缺少一级标题的写法要求"
+    assert "## 一、" in prompt, "缺少二级标题的写法要求"
+    assert "标题必须带" in prompt, "缺少硬要求那句"
+    assert "> **提示：**" in prompt, "结尾提示要写成引用块"
+    # 表格与列表的要求也要在（结构化清单靠它们）
+    assert "表格" in prompt and "无序列表" in prompt
+
+def test_diagram_prompt_requires_one_element_per_line():
+    """知识图解（SVG 直出）必须一行一个元素 —— 这是「边生成边画」的前提。
+
+    前端是流式渲染的：每收到一行就多画一点（半成品 XML 逐行回退解析）。
+    如果模型把多个元素挤在一行、或者把整张图挤成一行，用户在生成过程中
+    就只能看到空白，等全部出来才见到图。
+    """
+    prompt = artifact_service._DIAGRAM_PROMPT
+    assert "一行只写一个元素" in prompt
+    # 颜色只能引用设计令牌（写死颜色在暗色主题下会看不清）
+    assert "var(--dg-" in prompt
+    # 给了完整模板让模型照抄几何，模型自己发明坐标必然画歪
+    assert "<svg" in prompt and 'marker-end="url(#dg-arrow)"' in prompt
+    # 禁止危险元素：前端会消毒，提示词里也要提前拦
+    assert "<script" in prompt
+
+# ═══════════════════════ 思考深度 → 厂商参数（按官方文档） ═══════════════════
+
+
+def test_thinking_body_aliyun_unchanged():
+    """阿里云那套不受影响：enable_thinking / thinking_budget。"""
+    assert thinking_params.thinking_body("off", vendor="qwen") == {"enable_thinking": False}
+    assert thinking_params.thinking_body("fast", vendor="qwen") == {
+        "enable_thinking": True, "thinking_budget": 4096}
+    assert thinking_params.thinking_body("deep", vendor="qwen") == {
+        "enable_thinking": True, "thinking_budget": 65536}
+
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # glm-5.2 支持 disabled，也认全部 reasoning_effort 档位
+        ("off", {"thinking": {"type": "disabled"}}),
+        ("fast", {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
+        ("normal", {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}),
+        ("deep", {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}),
+    ],
+)
+def test_thinking_body_zhipu_glm52(level, expected):
+    """依据智谱「深度思考」文档：GLM-5.2 可关、可调四档。"""
+    assert thinking_params.thinking_body(level, vendor="zhipu", model="glm-5.2") == expected
+
+
+def test_thinking_body_zhipu_glm53_cannot_disable():
+    """GLM-5.3 不再支持 thinking.type=disabled —— 传了会报错。
+
+    所以「关闭」这一档要降级成「开启 + 最低推理强度」，而不是发一个必然报错的
+    disabled。这是文档里最容易踩的一条。
+    """
+    body = thinking_params.thinking_body("off", vendor="zhipu", model="glm-5.3")
+    assert body == {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}
+    assert body["thinking"]["type"] != "disabled"
+
+
+@pytest.mark.parametrize(
+    "level,effort",
+    [("fast", "low"), ("normal", "high"), ("deep", "max")],
+)
+def test_thinking_body_zhipu_glm53_only_three_gears(level, effort):
+    """GLM-5.3 只认 max / high / low，其它值会报错 —— 我们只发这三个。"""
+    body = thinking_params.thinking_body(level, vendor="zhipu", model="glm-5.3")
+    assert body["reasoning_effort"] == effort
+    assert body["reasoning_effort"] in {"max", "high", "low"}
+
+
+def test_thinking_body_zhipu_glm47_forced_but_no_effort():
+    """GLM-4.7 是强制思考（不能 disabled），但不在 reasoning_effort 的支持列表里。"""
+    body = thinking_params.thinking_body("off", vendor="zhipu", model="glm-4.7")
+    assert body == {"thinking": {"type": "enabled"}}
+    assert "reasoning_effort" not in body
+
+
+def test_thinking_body_zhipu_glm5_has_no_effort():
+    """GLM-5 支持关思考，但不支持 reasoning_effort（仅 5.2 及以上）。"""
+    assert thinking_params.thinking_body("off", vendor="zhipu", model="glm-5") == {
+        "thinking": {"type": "disabled"}}
+    assert thinking_params.thinking_body("deep", vendor="zhipu", model="glm-5") == {
+        "thinking": {"type": "enabled"}}
+
+
+def test_thinking_body_unknown_vendor_falls_back_to_aliyun_style():
+    """真正不认识的厂商先按阿里云那套发（OpenAI 兼容端点会忽略不认识的键）。"""
+    assert thinking_params.thinking_body("off", vendor="acme-unknown") == {
+        "enable_thinking": False}
+
+
+def test_thinking_body_unknown_level_uses_default():
+    assert thinking_params.thinking_body("nonsense", vendor="qwen") == {
+        "enable_thinking": False}
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # 火山方舟只有 thinking.type 三档，没有更细的推理程度参数
+        ("off", "disabled"),
+        ("fast", "disabled"),
+        ("normal", "auto"),
+        ("deep", "enabled"),
+    ],
+)
+def test_thinking_body_volces_three_gears(level, expected):
+    """依据火山方舟「深度思考」文档：thinking.type = enabled / disabled / auto。"""
+    body = thinking_params.thinking_body(level, vendor="doubao")
+    assert body == {"thinking": {"type": expected}}
+    # 火山没有 reasoning_effort / thinking_budget，不能多发参数
+    assert set(body) == {"thinking"}
+
+
+def test_thinking_body_volces_accepts_vendor_aliases():
+    """厂商标识可能是 doubao / volces / volcengine，都要认。"""
+    for alias in ("doubao", "volces", "volcengine"):
+        assert thinking_params.thinking_body("deep", vendor=alias) == {
+            "thinking": {"type": "enabled"}}
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # 依据 DeepSeek「思考模式」文档（OpenAI 格式）：默认开启思考，effort 默认 high
+        ("off", {"thinking": {"type": "disabled"}}),
+        ("fast", {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
+        ("normal", {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}),
+        ("deep", {"thinking": {"type": "enabled"}, "reasoning_effort": "max"}),
+    ],
+)
+def test_thinking_body_deepseek_four_gears(level, expected):
+    assert thinking_params.thinking_body(level, vendor="deepseek") == expected
+
+
+def test_thinking_body_deepseek_only_official_effort_values():
+    """官方映射表只认 low / high / max —— 别发它不认的档位。"""
+    allowed = {"low", "high", "max"}
+    for level in ("fast", "normal", "deep"):
+        assert thinking_params.thinking_body(
+            level, vendor="deepseek")["reasoning_effort"] in allowed
+    # 思考都关了，强度参数没有意义，不该带
+    assert "reasoning_effort" not in thinking_params.thinking_body(
+        "off", vendor="deepseek")
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # kimi-k3：始终推理、不支持 thinking，只能用顶层 reasoning_effort 调强度
+        ("off", {"reasoning_effort": "low"}),
+        ("fast", {"reasoning_effort": "low"}),
+        ("normal", {"reasoning_effort": "high"}),
+        ("deep", {"reasoning_effort": "max"}),
+    ],
+)
+def test_thinking_body_kimi_k3(level, expected):
+    body = thinking_params.thinking_body(level, vendor="moonshot", model="kimi-k3")
+    assert body == expected
+    # k3 不支持 thinking 参数，发了可能报错
+    assert "thinking" not in body
+
+
+@pytest.mark.parametrize("level", ["off", "fast", "normal", "deep"])
+def test_thinking_body_kimi_k27_code_sends_nothing(level):
+    """kimi-k2.7-code 思考始终开启、也没有强度档位 —— 发任何参数都是多余的。"""
+    assert thinking_params.thinking_body(
+        level, vendor="moonshot", model="kimi-k2.7-code") == {}
+    assert thinking_params.thinking_body(
+        level, vendor="moonshot", model="kimi-k2.7-code-highspeed") == {}
+
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # kimi-k2.6：只有开关，没有强度档位
+        ("off", {"thinking": {"type": "disabled"}}),
+        ("fast", {"thinking": {"type": "enabled"}}),
+        ("normal", {"thinking": {"type": "enabled"}}),
+        ("deep", {"thinking": {"type": "enabled"}}),
+    ],
+)
+def test_thinking_body_kimi_k26(level, expected):
+    body = thinking_params.thinking_body(level, vendor="moonshot", model="kimi-k2.6")
+    assert body == expected
+    assert "reasoning_effort" not in body
+
+M31 = "MiniMax-M3.1-Flash-Preview"
+
+
+@pytest.mark.parametrize(
+    "level,effort",
+    [("off", "low"), ("fast", "low"), ("normal", "medium"), ("deep", "max")],
+)
+def test_thinking_body_minimax_m31(level, effort):
+    """只有 M3.1-Flash-Preview 能调 effort；关闭档降到最低（关不掉）。"""
+    assert thinking_params.thinking_body(
+        level, vendor="minimax", model=M31) == {"reasoning_effort": effort}
+
+
+def test_thinking_body_minimax_never_disables_thinking():
+    """传 disabled / none 会 400（requires adaptive thinking）—— 绝不能发。"""
+    for level in ("off", "fast", "normal", "deep"):
+        body = thinking_params.thinking_body(level, vendor="minimax", model=M31)
+        assert body.get("reasoning_effort") != "none"
+        assert "thinking" not in body
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
+)
+def test_thinking_body_minimax_other_models_send_nothing(model):
+    """M3 / M2.7 系列没有 effort 能力，发参数只会添乱。"""
+    for level in ("off", "fast", "normal", "deep"):
+        assert thinking_params.thinking_body(
+            level, vendor="minimax", model=model) == {}
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # 百度千帆默认关闭思考，用 thinking.type + thinking_budget；
+        # ernie-5.1 思维链上限 60000，deep 档封在上限（见 per-model limit 测试）
+        ("off", {"thinking": {"type": "disabled"}}),
+        ("fast", {"thinking": {"type": "enabled"}, "thinking_budget": 4096}),
+        ("normal", {"thinking": {"type": "enabled"}, "thinking_budget": 16384}),
+        ("deep", {"thinking": {"type": "enabled"}, "thinking_budget": 60000}),
+    ],
+)
+def test_thinking_body_baidu_ernie5(level, expected):
+    assert thinking_params.thinking_body(
+        level, vendor="baidu", model="ernie-5.1") == expected
+
+
+def test_thinking_body_baidu_does_not_stack_reasoning_effort():
+    """只用一个机制 —— 同时发 thinking_budget 与 reasoning_effort 容易互相打架。"""
+    for level in ("fast", "normal", "deep"):
+        assert "reasoning_effort" not in thinking_params.thinking_body(
+            level, vendor="baidu", model="ernie-5.1")
+
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # ERNIE 4.5 Turbo 的思维链只有 12K，三档都要压在 12000 以内
+        ("off", {"thinking": {"type": "disabled"}}),
+        ("fast", {"thinking": {"type": "enabled"}, "thinking_budget": 4096}),
+        ("normal", {"thinking": {"type": "enabled"}, "thinking_budget": 8192}),
+        ("deep", {"thinking": {"type": "enabled"}, "thinking_budget": 12000}),
+    ],
+)
+def test_thinking_body_baidu_ernie45_turbo(level, expected):
+    assert thinking_params.thinking_body(
+        level, vendor="baidu", model="ernie-4.5-turbo-128k") == expected
+
+
+def test_thinking_body_baidu_budget_within_per_model_limit():
+    """各模型的思维链上限不同 —— budget 不能超过它自己的上限。
+
+    这是重构前遗留的坑：文档只说「最大值 = 各模型支持的思维链长度」，
+    没给数字，我们一度对所有模型都发 65536，小模型会被拒。
+    """
+    limits = {"ernie-5.1": 60000, "ernie-5.0": 60000, "ernie-4.5-turbo-128k": 12000}
+    for model, limit in limits.items():
+        for level in ("fast", "normal", "deep"):
+            budget = thinking_params.thinking_body(
+                level, vendor="baidu", model=model).get("thinking_budget")
+            assert budget is not None and budget <= limit, f"{model}/{level}={budget}"
+
+
+@pytest.mark.parametrize("model", ["ernie-4.0", "ernie-3.5"])
+def test_thinking_body_baidu_unsupported_models_send_nothing(model):
+    """不在支持列表里的型号不发参数 —— 等于沿用厂商默认（关闭思考）。"""
+    for level in ("off", "deep"):
+        assert thinking_params.thinking_body(
+            level, vendor="baidu", model=model) == {}
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # 腾讯混元（TokenHub）：hy3 支持 low/high，没有 max
+        ("off", {"thinking": {"type": "disabled"}}),
+        ("fast", {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
+        ("normal", {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}),
+        ("deep", {"thinking": {"type": "enabled"}, "reasoning_effort": "high"}),
+    ],
+)
+def test_thinking_body_hunyuan_hy3(level, expected):
+    assert thinking_params.thinking_body(
+        level, vendor="hunyuan", model="hy3") == expected
+
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # hy4-preview 官方只支持 high / none —— 没有可调的中间档，只发开关
+        ("off", {"thinking": {"type": "disabled"}}),
+        ("fast", {"thinking": {"type": "enabled"}}),
+        ("normal", {"thinking": {"type": "enabled"}}),
+        ("deep", {"thinking": {"type": "enabled"}}),
+    ],
+)
+def test_thinking_body_hunyuan_hy4_preview(level, expected):
+    assert thinking_params.thinking_body(
+        level, vendor="hunyuan", model="hy4-preview") == expected
+
+
+def test_thinking_body_hunyuan_only_official_gears():
+    """只发官方列出的档位 —— 发了模型不认的值会被拒。"""
+    for level in ("fast", "normal", "deep"):
+        assert thinking_params.thinking_body(
+            level, vendor="hunyuan", model="hy3")["reasoning_effort"] in {"low", "high"}
+    # hy4-preview 只认 high，不能发 low / max
+    for level in ("fast", "normal", "deep"):
+        body = thinking_params.thinking_body(
+            level, vendor="hunyuan", model="hy4-preview")
+        assert body.get("reasoning_effort") in (None, "high")
+
+SF_MODEL = "deepseek-ai/DeepSeek-V4-Flash"
+
+
+@pytest.mark.parametrize(
+    "level,expected",
+    [
+        # 硅基流动：enable_thinking 开关 + thinking_budget（官方范围 128~32768）
+        ("off", {"enable_thinking": False}),
+        ("fast", {"enable_thinking": True, "thinking_budget": 4096}),
+        ("normal", {"enable_thinking": True, "thinking_budget": 16384}),
+        ("deep", {"enable_thinking": True, "thinking_budget": 32768}),
+    ],
+)
+def test_thinking_body_siliconflow(level, expected):
+    assert thinking_params.thinking_body(
+        level, vendor="siliconflow", model=SF_MODEL) == expected
+
+
+def test_thinking_body_siliconflow_budget_within_official_range():
+    """官方范围是 128~32768 —— 最高档要封在上限，不能照抄别家的 65536。"""
+    for level in ("fast", "normal", "deep"):
+        budget = thinking_params.thinking_body(
+            level, vendor="siliconflow", model=SF_MODEL)["thinking_budget"]
+        assert 128 <= budget <= 32768
+        assert budget != 65536

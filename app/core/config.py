@@ -63,10 +63,39 @@ class Settings(BaseSettings):
     # 是否允许访问私网地址；生产环境必须保持 False
     URL_ALLOW_PRIVATE_HOSTS: bool = False
 
+    # ── 工作流代码节点 ────────────────────────────────────────────────────
+    # 代码节点在 OS 子进程里跑用户提交的 Python/JS。我们已经做了最小环境变量
+    # （密钥不随 os.environ 泄漏）、一次性临时工作目录、POSIX 资源上限，
+    # 但**读绝对路径文件与联网仍然挡不住** —— 那需要容器隔离。
+    # 因此给一个总开关：对安全要求高的部署直接关掉这个节点。
+    # 关掉后 code 节点会在校验阶段被拒绝，已存在的工作流运行时会得到可读错误。
+    WORKFLOW_CODE_NODE_ENABLED: bool = True
+
     # 工作流执行引擎：langgraph = LangGraph 调度器（默认）；native = 自研 asyncio DAG 调度器。
     # 两者对外接口与事件流等价（见 tests/workflow/test_langgraph_engine.py 的 parity 测试），
     # 该开关用于上线前灰度 / 回退。
     WORKFLOW_ENGINE: str = "langgraph"
+
+    # 单进程内同时进行的运行数上限（DoS 防护，审计 #11）。
+    # 一次运行会占住一个 asyncio 任务、可能长时间持有 SSE 连接与请求级 DB 会话，
+    # 迭代节点还会再起若干子图 —— 不设上限时，一个账号连点几次「试运行」就能把
+    # 进程压垮。超限的请求会得到 429 + 可读提示，而不是排队把服务拖死。
+    # 注意这是**进程内**计数（与 _ACTIVE_RUNS 同一套前提）：多 worker 部署时
+    # 实际上限 = 该值 × worker 数；跨进程的全局配额需要外部存储，属基础设施范畴。
+    WORKFLOW_MAX_CONCURRENT_RUNS: int = 8
+
+    # 工作流请求的**请求体大小上限**（字节，DoS 防护，审计 #11）。
+    # 图的 DSL 整份来自请求体，一份几百 MB 的 JSON 在 parse_graph 之前就能把
+    # worker 内存打满。只作用于 /api/v1/workflows 前缀 —— 知识库文档上传是同
+    # 进程的 multipart，不能吃这个闸门。0 / 负数表示不限制。
+    WORKFLOW_MAX_REQUEST_BODY_BYTES: int = 4 * 1024 * 1024
+
+    # 运行类操作（整图运行 / 单节点试跑）的频率上限：每 (租户, 用户) 每分钟次数
+    # （滑动窗口，DoS 防护，审计 #11）。这类操作会起子进程、打外部接口、写数据库，
+    # 是最值得限速的一档。0 / 负数表示不限制。
+    # 与 WORKFLOW_MAX_CONCURRENT_RUNS 同理是**进程内**计数：多 worker 时实际
+    # 放行量 ≈ 该值 × worker 数。
+    WORKFLOW_RUN_RATE_LIMIT_PER_MINUTE: int = 60
 
     REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379
@@ -321,6 +350,17 @@ class Settings(BaseSettings):
     SUMMARY_MAX_INPUT_CHARS: int = 12000
     # 单次调用超时（秒）与失败重试次数
     SUMMARY_TIMEOUT: int = 180
+
+    # 调用大模型时是否沿用系统代理（HTTP_PROXY / HTTPS_PROXY / NO_PROXY 等）。
+    #
+    # **默认关闭**，这是踩坑换来的：httpx 默认会读环境里的代理变量，
+    # 而多数本地代理会把 SSE 响应攒起来再转发 —— 表现是流式接口一个字都收不到，
+    # 攒到代理自己的超时（实测 60 秒）才断开，然后我们只能退回一次性请求，
+    # 用户看到的仍是「等一分多钟才整段出现」。
+    #
+    # 模型服务多数是国内端点（百炼、智谱、火山…），直连即可；
+    # 需要经代理访问境外模型（OpenAI 等）时把这项打开。
+    LLM_TRUST_ENV: bool = False
     SUMMARY_MAX_RETRIES: int = 1
     # 知识点数量上限（防模型罗列过多，超出截断）
     SUMMARY_MAX_KEY_POINTS: int = 15
@@ -333,6 +373,11 @@ class Settings(BaseSettings):
     # 产教融合知识图谱（app/services/knowledge_graph，新架构）
     # 图存储：auto（配了 NEO4J_URI 且可达则 Neo4j，否则降级 SQLite Mock）/
     # neo4j / mock。降级只记 warning，服务与导入主流程不受影响
+    # 组织类型取值（逗号分隔）。
+    # 默认给的是学校场景；企业可以改成 company,division,department,project。
+    # 只在「新建组织」时做软白名单校验，已有数据的 unit_type 不受影响。
+    ORG_UNIT_TYPES: str = "college,department,class,team"
+
     KGRAPH_STORE_TYPE: str = "auto"
     # Mock 图存储的 SQLite 文件位置（相对后端项目根，或绝对路径）
     KGRAPH_MOCK_DB_PATH: str = "graph_store/kgraph_mock.db"

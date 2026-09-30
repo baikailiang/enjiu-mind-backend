@@ -27,8 +27,7 @@ import logging
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from app.core.config import settings
 
@@ -91,27 +90,37 @@ async def _handle_sqlalchemy_error(request: Request, exc: Exception) -> JSONResp
     )
 
 
-class UnhandledErrorMiddleware(BaseHTTPMiddleware):
+class UnhandledErrorMiddleware:
     """
     兜底：把任何没人认领的异常转成 JSON 500。
 
     它在 CORSMiddleware 里面、ExceptionMiddleware 外面，所以：
     - HTTPException 和上面注册过 handler 的类型都在内层就被处理掉了，不会走到这里；
     - 走到这里的都是真正没预料到的异常，转成 JSON 后仍会穿过 CORS，前端读得到 detail。
+
+    **用纯 ASGI 而非 BaseHTTPMiddleware**：后者会把 StreamingResponse 的响应体
+    先读进内存再发出去——SSE（text/event-stream）需要逐条事件推送给浏览器，
+    被缓冲后变成「等全部生成完才一次性蹦出来」。纯 ASGI 中间件直接透传字节，
+    不干预 response body 的传输，流式才能真正工作。
     """
 
     def __init__(self, app: ASGIApp) -> None:
-        super().__init__(app)
+        self.app = app
 
-    async def dispatch(self, request: Request, call_next):  # type: ignore[override]
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
         try:
-            return await call_next(request)
+            await self.app(scope, receive, send)
         except Exception as exc:  # noqa: BLE001 - 兜底就是要吃掉所有异常
+            request = Request(scope)
             log.exception("未处理的异常 %s %s", request.method, request.url.path)
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=500,
                 content=_body("服务内部错误，请稍后重试", exc),
             )
+            await response(scope, receive, send)
 
 
 def install_error_handling(app: FastAPI) -> None:

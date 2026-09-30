@@ -107,12 +107,27 @@ class AiModel(BaseModel):
     remark: str
     created_at: datetime
     updated_at: datetime
+    # 思考深度能力（只有 llm 类有）。给前端把「调不了」的档位置灰用，
+    # 结构见 thinking_params.describe：{adjustable, levels, note}
+    thinking: Optional[dict] = None
 
     model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
     @classmethod
     def from_orm_model(cls, record) -> "AiModel":
-        """从 ORM 记录转响应体，顺手把密钥脱敏。"""
+        """从 ORM 记录转响应体，顺手把密钥脱敏。
+
+        顺带带上「思考深度能力」——前端据此把该模型调不了的档位置灰。
+        只有 llm 类需要（向量/视觉模型没有思考深度这个概念）。
+        """
+        from app.models.ai_model import MODEL_TYPE_LLM
+        from app.services import thinking_params
+
+        thinking = None
+        if record.model_type == MODEL_TYPE_LLM:
+            thinking = thinking_params.describe(
+                vendor=record.vendor, model=record.model_name
+            )
         return cls(
             id=record.id,
             name=record.name,
@@ -129,6 +144,7 @@ class AiModel(BaseModel):
             remark=record.remark,
             created_at=record.created_at,
             updated_at=record.updated_at,
+            thinking=thinking,
         )
 
 

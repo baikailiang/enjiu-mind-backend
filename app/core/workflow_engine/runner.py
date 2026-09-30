@@ -26,9 +26,10 @@ from app.core.workflow_engine import (
 )
 from app.core.config import settings
 from app.core.workflow_engine.dsl import NODE_TYPES as NODE_TYPES_FOR_TEST
-from app.core.workflow_engine.errors import ClassifiedError
+from app.core.workflow_engine.errors import ClassifiedError, classify
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
+from app.core.workflow_engine.redaction import redact_obj, redact_secrets
 from app.core.workflow_engine.variables import VariablePool
 from app.db.session import SessionLocal
 from app.models.workflow import WfNodeExecution, WfNodeExecutionLog, WfWorkflowRun
@@ -42,6 +43,10 @@ _TERMINAL_EVENTS = {
 }
 
 _HEARTBEAT_SECONDS = 15.0
+
+
+class WorkflowRunLimitError(RuntimeError):
+    """并发运行数已达上限（由 API 层转成 429，审计 #11）。"""
 
 
 class ActiveRun:
@@ -60,6 +65,22 @@ class ActiveRun:
 
 # 进行中的运行注册表（进程内）：run_id -> ActiveRun
 _ACTIVE_RUNS: dict[int, ActiveRun] = {}
+
+#: 运行任务的强引用。asyncio 的文档明确要求保存 create_task 的返回值 ——
+#: 只把任务丢给事件循环、自己不持引用，任务可能在执行到一半被 GC 掉；
+#: 顺带也能挂完成回调，把「引擎异常」这类静默失败记进日志。
+_DRIVE_TASKS: set[asyncio.Task] = set()
+
+
+def _on_drive_done(task: asyncio.Task) -> None:
+    _DRIVE_TASKS.discard(task)
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        # _drive_run 内部已经把异常转成 workflow.failed 事件落库了，
+        # 这里再记一条日志，方便排查「运行记录状态不对」的问题
+        log.error("工作流运行任务异常退出：%s", exc, exc_info=exc)
 
 
 def get_active_run(run_id: int) -> Optional[ActiveRun]:
@@ -123,16 +144,23 @@ def _db_upsert_node_event(event: WorkflowEvent) -> None:
         if p.get("elapsed_time") is not None:
             row.elapsed_time = float(p["elapsed_time"])
         if "inputs" in p and p["inputs"] is not None:
-            row.inputs = p["inputs"]
+            # 节点级 inputs 是**变量解析之后**的快照（执行器 metadata["inputs"]），
+            # HTTP / 工具节点的请求头与 URL、文档节点的下载地址都在里面，
+            # 而这张表对同租户所有成员开放。落到库里的必须是脱敏版本（审计 #10）。
+            # outputs 不动：它是下游真正消费的数据。
+            row.inputs = redact_obj(p["inputs"])
         if "outputs" in p and p["outputs"] is not None:
             row.outputs = p["outputs"]
         if p.get("error"):
-            row.error_message = str(p["error"])
+            row.error_message = redact_secrets(str(p["error"]))
         tokens = p.get("total_tokens")
         if tokens:
             row.total_tokens = int(tokens)
         if isinstance(p.get("execution_metadata"), dict):
-            row.execution_metadata = p["execution_metadata"]
+            # 这份 metadata 里**内嵌**了同一个 inputs 子字典（引擎把
+            # result.metadata 整体放进 execution_metadata），所以它也要脱敏，
+            # 否则上面的处理会被这一列原样带回来（审计 #10）。
+            row.execution_metadata = redact_obj(p["execution_metadata"])
 
         # ---- 诊断明细表（同事务双写）----
         log_row = (
@@ -156,19 +184,22 @@ def _db_upsert_node_event(event: WorkflowEvent) -> None:
             if status in ("succeeded", "failed", "skipped"):
                 log_row.finished_at = datetime.now()
         if "inputs" in p and p["inputs"] is not None:
-            log_row.inputs = p["inputs"]
+            log_row.inputs = redact_obj(p["inputs"])
         if "outputs" in p and p["outputs"] is not None:
             log_row.outputs = p["outputs"]
         if p.get("error_code"):
             log_row.error_type = str(p["error_code"])
         if p.get("error"):
-            log_row.error_message = str(p["error"])
+            log_row.error_message = redact_secrets(str(p["error"]))
         if p.get("stack_trace"):
-            log_row.stack_trace = str(p["stack_trace"])
+            # capture_stack 已经脱过一次；这里再走一遍是防御性的（事件也可能由
+            # 其它生产者构造），对已掩码的文本是幂等的（安全审计 #10）
+            log_row.stack_trace = redact_secrets(str(p["stack_trace"]))
         if p.get("error_suggestion"):
             log_row.error_suggestion = str(p["error_suggestion"])
         if isinstance(p.get("error_detail"), dict):
-            log_row.error_detail = p["error_detail"]
+            # 自由上下文里可能出现 URL 上的令牌、上游响应片段等（审计 #10）
+            log_row.error_detail = redact_obj(p["error_detail"])
         if p.get("elapsed_time") is not None:
             log_row.execution_time_ms = int(float(p["elapsed_time"]) * 1000)
         if p.get("retry_count") is not None:
@@ -196,7 +227,9 @@ def _db_finish_run(event: WorkflowEvent) -> None:
         run.outputs = p.get("outputs")
         run.elapsed_time = float(p.get("elapsed_time") or 0.0)
         run.total_tokens = int(p.get("total_tokens") or 0)
-        run.error_message = p.get("error")
+        run.error_message = (
+            redact_secrets(str(p["error"])) if p.get("error") else p.get("error")
+        )
         if p.get("error_node_id"):
             run.error_node_id = str(p["error_node_id"])
         if p.get("error_code"):
@@ -246,13 +279,35 @@ async def _drive_run(
     engine._on_event = on_event
     consumer = asyncio.create_task(_consume_persist_queue())
     try:
-        result = await engine.run()
-        # 兜底落库最终状态（stop 场景 engine.run 内部也发 stopped 事件）
-        if result.status == "stopped":
+        try:
+            result = await engine.run()
+            # 兜底落库最终状态（stop 场景 engine.run 内部也发 stopped 事件）
+            if result.status == "stopped":
+                persist_queue.put_nowait(
+                    WorkflowEvent("workflow.stopped", {
+                        "run_id": handle.run_id, "status": "stopped",
+                        "elapsed_time": result.elapsed_time, "total_tokens": result.total_tokens,
+                    })
+                )
+        except asyncio.CancelledError:
+            # 进程收尾/主动取消：交给下面的 finally 收口，不在这里补事件
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # 引擎自身抛异常（注意：**节点**失败在引擎内部就已归集成 failed 结果，
+            # 不会走到这里）。少了这层兜底会出三个连环问题：
+            #   1) 异常穿透出去，没有任何终止事件落库 → 运行记录永远停在 running；
+            #   2) SSE 收不到终止事件 → 一直发 ping 不收尾，调试面板永不结束；
+            #   3) 阻塞式 /run 等 finished 事件，也永远返回不了。
+            # 而且任务是用 create_task 起的、没保存引用，异常只会被静默吞掉
+            # （日志里一句 "Task exception was never retrieved"）。
+            log.exception("工作流运行异常（引擎级）：run_id=%s", handle.run_id)
+            info = classify(exc)
             persist_queue.put_nowait(
-                WorkflowEvent("workflow.stopped", {
-                    "run_id": handle.run_id, "status": "stopped",
-                    "elapsed_time": result.elapsed_time, "total_tokens": result.total_tokens,
+                WorkflowEvent("workflow.failed", {
+                    "run_id": handle.run_id,
+                    "status": "failed",
+                    "error": info.message,
+                    "error_code": info.code,
                 })
             )
     finally:
@@ -295,6 +350,13 @@ async def start_run(
 ) -> ActiveRun:
     """创建运行记录并启动后台引擎。抛出 WorkflowDSLError 交给调用方转 400。"""
     graph = parse_graph(graph_dsl)
+    # 并发上限（审计 #11）：先拦下来，别先建 run 行再失败 —— 否则运行历史里会
+    # 留下一堆永远停在 running 的空记录。0 / 负数表示不限制。
+    limit = int(getattr(settings, "WORKFLOW_MAX_CONCURRENT_RUNS", 0) or 0)
+    if limit > 0 and len(_ACTIVE_RUNS) >= limit:
+        raise WorkflowRunLimitError(
+            f"同时进行的运行数已达上限（{limit}），请等现有运行结束后再试"
+        )
     run_id = await asyncio.to_thread(
         _db_create_run,
         tenant_id, workflow_id, user_id, source, trigger,
@@ -312,7 +374,9 @@ async def start_run(
     )
     handle.engine = engine
     _ACTIVE_RUNS[run_id] = handle
-    asyncio.create_task(_drive_run(handle, engine, tenant_id))
+    task = asyncio.create_task(_drive_run(handle, engine, tenant_id))
+    _DRIVE_TASKS.add(task)
+    task.add_done_callback(_on_drive_done)
     return handle
 
 

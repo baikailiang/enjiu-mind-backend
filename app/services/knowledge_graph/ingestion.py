@@ -93,10 +93,22 @@ def _norm_name(raw: object) -> str:
 # ═══════════════════════ LLM 抽取（动态层结构） ═══════════════════════════
 
 
-def _resolve_llm(db):
+def _resolve_llm(db, config: Optional[dict] = None):
+    """图谱抽取用的大模型。
+
+    导入向导里用户可以给「知识图谱」单独指定一个深度思考模型
+    （config 的 kg_model_id）；不指定就用全局默认记录 ——
+    和知识概览同一个约定，模型被删/停用时由 resolve_chat_llm 回落默认。
+    """
     from app.services.rag_chat_service import resolve_chat_llm
 
-    return resolve_chat_llm(db)
+    raw = (config or {}).get("kg_model_id")
+    try:
+        model_id = int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        # 值不合法就当没指定：走默认记录，比让整个图谱抽取失败划算
+        model_id = None
+    return resolve_chat_llm(db, model_id)
 
 
 def _chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str) -> str:
@@ -105,11 +117,11 @@ def _chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str)
 
     from app.services import dashscope_client, volces_client, zhipu_client
 
-    for probe in (dashscope_client.is_dashscope_base, zhipu_client.is_zhipu_base,
+    for probe in (dashscope_client.is_dashscope_native_base, zhipu_client.is_zhipu_base,
                   volces_client.is_volces_base):
         if probe(api_base):
             client_mod = {
-                id(dashscope_client.is_dashscope_base): dashscope_client,
+                id(dashscope_client.is_dashscope_native_base): dashscope_client,
                 id(zhipu_client.is_zhipu_base): zhipu_client,
                 id(volces_client.is_volces_base): volces_client,
             }[id(probe)]
@@ -266,7 +278,7 @@ def extract_course_structure(
     if not batches:
         raise RuntimeError("文档没有可抽取的正文")
 
-    llm = _resolve_llm(db)
+    llm = _resolve_llm(db, config)
     merged = CourseExtraction()
     failures = 0
     for index, batch in enumerate(batches, start=1):

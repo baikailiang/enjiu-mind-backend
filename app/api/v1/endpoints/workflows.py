@@ -12,8 +12,10 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_active_user, get_db
+from app.core import request_limits
 from app.core.workflow_engine import WorkflowDSLError, parse_graph, upstream_variables
 from app.core.workflow_engine import runner as wf_runner
+from app.core.workflow_engine.errors import classify
 from app.models.user import User
 from app.schemas.common import Page
 from app.schemas.workflow import (
@@ -39,7 +41,15 @@ from app.schemas.workflow import (
 from app.services import workflow_service as svc
 from app.services.workflow_service import TenantContext
 
-router = APIRouter(prefix="/workflows", tags=["工作流"])
+router = APIRouter(
+    prefix="/workflows",
+    tags=["工作流"],
+    # 请求体上限（审计 #11）：DSL 整份来自请求体，超限的请求在读 body 之前就 413。
+    # 挂在 router 上而不是 main.py 的全局中间件上，是因为同一进程还有知识库文档
+    # 上传（multipart），全局闸门会直接把它打死；router 级则天然只覆盖工作流接口，
+    # 并且在「只挂 router」的测试环境里同样生效。
+    dependencies=[Depends(request_limits.enforce_body_size_limit)],
+)
 
 DbDep = Annotated[Session, Depends(get_db)]
 UserDep = Annotated[User, Depends(get_current_active_user)]
@@ -63,9 +73,18 @@ async def get_tenant_context(
 TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
 
 
+def _enforce_run_rate_limit(ctx: TenantDep, user: UserDep) -> None:
+    """运行类操作的频率上限（审计 #11）：按 (租户, 用户) 滑动窗口，超限 429。
+
+    只挑「重」操作挂：整图运行与单节点试跑都会起子进程、打外部接口、写数据库。
+    保存 / 读列表这类轻操作不挂 —— 限流限到正常编辑体验上就成了帮倒忙。
+    """
+    request_limits.enforce_rate_limit(f"wf:run:{ctx.tenant_id}:{user.id}")
+
+
 def _require_manage(ctx: TenantContext) -> None:
     if ctx.role not in ("owner", "admin"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要租户管理员权限")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="需要组织管理员权限")
 
 
 def _dsl_or_400(fn, *args: Any, **kwargs: Any) -> Any:
@@ -78,23 +97,23 @@ def _dsl_or_400(fn, *args: Any, **kwargs: Any) -> Any:
 # ============================================================
 # 租户管理（静态路由，先声明）
 # ============================================================
-@router.get("/tenant/current", summary="当前租户信息")
+@router.get("/tenant/current", summary="当前组织信息")
 def current_tenant(ctx: TenantDep) -> TenantInfo:
     return TenantInfo(id=ctx.tenant.id, name=ctx.tenant.name, code=ctx.tenant.code, role=ctx.role)
 
 
-@router.get("/tenant/members", summary="租户成员列表")
+@router.get("/tenant/members", summary="组织成员列表")
 def tenant_members(db: DbDep, ctx: TenantDep) -> list[TenantMemberOut]:
     return [TenantMemberOut(**m) for m in svc.list_tenant_members(db, ctx.tenant_id)]
 
 
-@router.post("/tenant/members", summary="添加租户成员")
+@router.post("/tenant/members", summary="添加组织成员")
 def add_member(db: DbDep, ctx: TenantDep, body: TenantMemberAdd) -> TenantMemberOut:
     _require_manage(ctx)
     return TenantMemberOut(**svc.add_tenant_member(db, ctx.tenant_id, body.username, body.role))
 
 
-@router.delete("/tenant/members/{user_id}", summary="移除租户成员")
+@router.delete("/tenant/members/{user_id}", summary="移除组织成员")
 def remove_member(db: DbDep, ctx: TenantDep, user_id: int) -> dict:
     _require_manage(ctx)
     svc.remove_tenant_member(db, ctx.tenant_id, user_id)
@@ -104,14 +123,35 @@ def remove_member(db: DbDep, ctx: TenantDep, user_id: int) -> dict:
 # ============================================================
 # 单节点沙箱试跑（静态路由）
 # ============================================================
-@router.post("/nodes/test", summary="单节点独立试跑（不落库）")
-async def test_node(body: NodeTestRequest) -> NodeTestResult:
+@router.post("/nodes/test", summary="单节点独立试跑（不落库）", dependencies=[Depends(_enforce_run_rate_limit)])
+async def test_node(body: NodeTestRequest, ctx: TenantDep, user: UserDep) -> NodeTestResult:
+    """试跑单个节点，不落库。
+
+    **必须带鉴权**：这个端点会把用户提交的 `data` 原样交给执行器运行，而
+    `code` / `http_request` / `document_extractor` / `knowledge_retrieval` 这些节点
+    能执行代码、发起外连、读取文件。少了依赖就等于在公网上开了一个**匿名远程代码执行入口**
+    —— 历史上这里恰好漏了 `Depends`，而 router 与 app 也都没有全局依赖，
+    所以是彻底裸奔的（已由安全审计复现：不带 Authorization 请求返回 200 并回显执行结果）。
+
+    失败一律返回 200 + `status="failed"` + 归类后的 `error_code`，不抛 500：
+    前端要靠 `error_code` 对齐诊断文案，而「用户把代码写错」是正常误操作，
+    表现成 500 会让人以为是服务端故障。
+    """
     try:
         result = await wf_runner.test_node(body.node_type, body.data, body.inputs)
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc.args[0] if exc.args else exc)) from exc
-    except (ValueError, TimeoutError, RuntimeError) as exc:
-        return NodeTestResult(status="failed", error=str(exc))
+    except Exception as exc:  # noqa: BLE001 - 试跑不允许把任何异常漏成 500
+        # 统一走 classify()，与全量运行侧（engine.py 也是 classify）同一套口径：
+        # SyntaxError、执行器内部异常等都要变成稳定的 error_code 与可读建议
+        info = classify(exc, body.node_type)
+        return NodeTestResult(
+            status="failed",
+            error=info.message,
+            error_code=info.code,
+            error_suggestion=info.suggestion,
+            metadata={"error_detail": info.detail, "tenant_id": ctx.tenant_id, "user_id": user.id},
+        )
     return NodeTestResult(**result)
 
 
@@ -242,10 +282,30 @@ def _pick_graph(wf, source: str) -> dict[str, Any]:
     return graph
 
 
-@router.post("/{workflow_id}/run", summary="运行工作流（阻塞，返回最终结果）")
+def _release_request_session(db: Session) -> None:
+    """把请求级 DB 会话的连接**提前归还**给连接池。
+
+    `get_db` 提供的会话在请求结束前一直占着池里的一条连接。运行类端点会
+    `await` 整趟运行（几秒到几分钟），并把返回值交给 SSE 流 —— 期间会话只是
+    被挂着，却锁住了一条连接；并发几次就能把连接池占满，让**其它**接口全部
+    卡在拿连接上（审计 #14）。
+
+    `Session.close()` 只归还 DBAPI 连接并清空对象缓存，**不会**让会话失效：
+    之后再执行查询会自动重新取一条连接，所以后面的读取照常可用。
+    调用前提：需要从 ORM 对象上取的东西（图 DSL）必须已经取完 —— `_pick_graph`
+    返回的是纯 dict，满足这一点。
+    """
+    try:
+        db.close()
+    except Exception:  # noqa: BLE001 - 归还失败不该让请求失败，finally 里还会再关一次
+        pass
+
+
+@router.post("/{workflow_id}/run", summary="运行工作流（阻塞，返回最终结果）", dependencies=[Depends(_enforce_run_rate_limit)])
 async def run_workflow(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, body: RunCreate) -> RunDetail:
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
     graph = _pick_graph(wf, body.source)
+    _release_request_session(db)
     try:
         handle = await wf_runner.start_run(
             graph_dsl=graph, inputs=body.inputs,
@@ -256,6 +316,9 @@ async def run_workflow(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: in
         await handle.finished.wait()
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
+    except wf_runner.WorkflowRunLimitError as exc:
+        # 并发上限（审计 #11）：429 而不是 500 —— 这是「稍后重试」而不是服务端故障
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     # 后台线程在本请求会话的事务快照之后提交了 run 行（MySQL REPEATABLE READ）。
     # expire_all 只清对象缓存、不结束 DBAPI 事务，必须 rollback 结束事务，
     # 下一条查询才会拿到包含新 run 行的新快照。
@@ -337,12 +400,15 @@ def _sse_response(handle: "wf_runner.ActiveRun", request: Request) -> StreamingR
     )
 
 
-@router.post("/{workflow_id}/run/stream", summary="流式运行（SSE，推荐编辑器调试使用）")
+@router.post("/{workflow_id}/run/stream", summary="流式运行（SSE，推荐编辑器调试使用）", dependencies=[Depends(_enforce_run_rate_limit)])
 async def run_stream_post(
     db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, body: RunCreate, request: Request,
 ) -> StreamingResponse:
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
     graph = _pick_graph(wf, body.source)
+    # SSE 流会持续到整趟运行结束，而请求级会话要到流结束才被释放 —— 同样要在
+    # 开跑前把连接还回池子（审计 #14，理由见 _release_request_session）
+    _release_request_session(db)
     try:
         handle = await wf_runner.start_run(
             graph_dsl=graph, inputs=body.inputs,
@@ -352,10 +418,12 @@ async def run_stream_post(
         )
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
+    except wf_runner.WorkflowRunLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     return _sse_response(handle, request)
 
 
-@router.get("/{workflow_id}/run/stream", summary="流式运行（SSE，GET 形式，兼容 EventSource）")
+@router.get("/{workflow_id}/run/stream", summary="流式运行（SSE，GET 形式，兼容 EventSource）", dependencies=[Depends(_enforce_run_rate_limit)])
 async def run_stream_get(
     db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, request: Request,
     inputs: str = Query(default="{}", description="JSON 字符串形式的运行输入"),
@@ -369,6 +437,7 @@ async def run_stream_get(
         raise HTTPException(status_code=400, detail="inputs 必须是 JSON 对象字符串") from exc
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
     graph = _pick_graph(wf, source)
+    _release_request_session(db)
     try:
         handle = await wf_runner.start_run(
             graph_dsl=graph, inputs=parsed_inputs,
@@ -378,4 +447,6 @@ async def run_stream_get(
         )
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
+    except wf_runner.WorkflowRunLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     return _sse_response(handle, request)

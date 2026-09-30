@@ -305,8 +305,10 @@ async def test_variable_error_never_retried(monkeypatch):
 # ============================================================
 @pytest.mark.asyncio
 async def test_knowledge_retrieval_success(monkeypatch):
-    monkeypatch.setattr(knowledge_mod, "_check_kb", lambda kb_id: None)
-    monkeypatch.setattr(knowledge_mod, "_do_search", lambda q, kb_id, top_k: [
+    # 桩要跟着新签名走：_check_kb / _do_search 现在多带一个 tenant_id
+    # （跨租户读取修复 F-005），执行器会按新签名调用
+    monkeypatch.setattr(knowledge_mod, "_check_kb", lambda kb_id, tenant_id=None: None)
+    monkeypatch.setattr(knowledge_mod, "_do_search", lambda q, kb_id, top_k, tenant_id=None: [
         {"text": "退款政策：7 天无理由", "score": 0.91, "kb_id": kb_id, "filename": "policy.pdf"},
         {"text": "发货时效 48 小时", "score": 0.42, "kb_id": kb_id, "filename": "faq.pdf"},
     ])

@@ -6,15 +6,30 @@
   通过 stdin 传入 JSON 载荷，stdout 末行回传 JSON 结果，`__WF_RESULT__` 为分隔标记；
 - 超时由父进程 asyncio.wait_for 强制 kill，用户 print 输出被收集为 logs；
 - 约定：代码必须定义 main(variables) 函数并返回 dict（非 dict 会被包装为 {"output": ...}）；
-- 沙箱边界 = OS 进程隔离 + 超时杀进程。代码可访问网络与临时目录，但无法访问
-  引擎进程内存与数据库连接。文档需明确提示不要在代码节点中放置敏感凭据。
+- 沙箱边界 = OS 进程隔离 + 超时杀进程 + **最小环境变量** + **POSIX 资源上限**。
+
+⚠️ **这不是完整沙箱**，要堵死必须上容器。当前能挡住的与挡不住的：
+
+挡得住：
+- 读 `os.environ` 拿密钥 —— 子进程**不继承**父进程环境（只透传 PATH/TEMP 等
+  与安全无关的几个键）。安全审计 F-002 曾复现「代码节点直接读出 .env 里的
+  MYSQL_PASSWORD 所在行」，靠的就是环境继承与工作目录在项目根；
+- 相对路径读项目文件 —— 工作目录改成一次性临时目录；
+- 粗暴的资源耗尽 —— POSIX 上设 RLIMIT_AS/CPU/NPROC/FSIZE。
+
+挡不住（需要容器才能解决，文档必须提示用户不要在代码节点放敏感凭据）：
+- 读**绝对路径**的任意文件、发起任意网络连接、探测内网。
 """
 import asyncio
 import json
+import os
 import shutil
 import sys
+import tempfile
 from typing import Any
 
+from app.core.config import settings
+from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
 from app.core.workflow_engine.executors.base import (
     NodeExecutionContext,
     NodeExecutionResult,
@@ -24,6 +39,66 @@ from app.core.workflow_engine.executors.base import (
 _RESULT_MARK = "__WF_RESULT__"
 _DEFAULT_TIMEOUT = 60.0
 _MAX_TIMEOUT = 300.0
+
+#: 子进程内存上限（RLIMIT_AS）。512MB 够跑常规数据处理，又不至于把机器吃干
+_MAX_MEMORY_BYTES = 512 * 1024 * 1024
+#: 子进程可创建的最大进程数（挡 fork bomb）
+_MAX_PROCS = 64
+#: 子进程可写的单文件上限
+_MAX_FILE_BYTES = 64 * 1024 * 1024
+
+#: 允许透传给子进程的环境变量。**白名单**而不是黑名单：
+#: 黑名单永远会漏掉下一个新增的密钥变量（.env 里目前就有 MYSQL_PASSWORD、
+#: MILVUS_TOKEN 等），白名单只需要在「确实需要」时才加。
+_SAFE_ENV_KEYS = frozenset({
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR",
+    "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "PYTHONIOENCODING",
+})
+
+
+def _sandbox_env(workdir: str) -> dict[str, str]:
+    """构造子进程的最小环境。不透传 os.environ，避免密钥随环境泄漏。"""
+    env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    # HOME/TMPDIR 指向一次性临时目录，别让用户代码往真实家目录写东西
+    env["HOME"] = workdir
+    env["TMPDIR"] = workdir
+    return env
+
+
+def _limit_resources() -> None:
+    """POSIX 子进程资源上限。Windows 没有 resource 模块，直接跳过。
+
+    在 preexec_fn 里执行，只影响即将 exec 的子进程。
+    每一项都单独 try —— 不同内核/容器对某些 rlimit 可能不支持，
+    一项失败不应该让整个代码节点挂掉。
+    """
+    try:
+        import resource
+    except ImportError:
+        return
+    limits = (
+        ("RLIMIT_AS", _MAX_MEMORY_BYTES),
+        ("RLIMIT_CPU", int(_MAX_TIMEOUT) + 5),
+        ("RLIMIT_NPROC", _MAX_PROCS),
+        ("RLIMIT_FSIZE", _MAX_FILE_BYTES),
+    )
+    for name, soft in limits:
+        res = getattr(resource, name, None)
+        if res is None:
+            continue
+        try:
+            _cur_soft, hard = resource.getrlimit(res)
+            hard = soft if hard == resource.RLIM_INFINITY else max(soft, hard)
+            resource.setrlimit(res, (soft, hard))
+        except (ValueError, OSError):
+            continue
+
+
+def _preexec() -> None:
+    """preexec_fn 入口。"""
+    _limit_resources()
+
 
 _PY_RUNNER = r'''
 import sys, json
@@ -93,6 +168,15 @@ class CodeExecutor(NodeExecutor):
     node_type = "code"
 
     async def execute(self, ctx: NodeExecutionContext) -> NodeExecutionResult:
+        # 总开关：代码节点无法在应用层做成真沙箱（读绝对路径 / 联网挡不住），
+        # 对安全要求高的部署可以直接停用它。放在最前面，连语言都不解析
+        if not settings.WORKFLOW_CODE_NODE_ENABLED:
+            raise ClassifiedError(
+                ErrorCode.NODE_DISABLED,
+                "代码节点已被管理员停用",
+                suggestion="请联系管理员；需要执行自定义逻辑时改用 HTTP 请求或模板节点。",
+            )
+
         language = ctx.get("language", "python3")
         code = str(ctx.get("code") or "")
         variables = ctx.resolve_config(ctx.get("variables") or [])
@@ -118,25 +202,42 @@ class CodeExecutor(NodeExecutor):
                 raise RuntimeError("未找到 node 运行时，无法执行 JavaScript 代码节点")
             command = [node_bin, "-e", _JS_RUNNER]
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *command,
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-        except OSError as exc:
-            raise RuntimeError(f"代码沙箱进程启动失败：{exc}") from exc
+        # 一次性工作目录：用户代码里的相对路径落在这里，而不是项目根目录。
+        #
+        # `ignore_cleanup_errors=True` 是必需的，不是保险起见：Windows 上进程被
+        # kill 之后，系统仍会短暂占着它当初的 cwd，`TemporaryDirectory` 退出时的
+        # rmtree 会抛 `PermissionError: [WinError 32]` —— 那会把真正的超时/业务错误
+        # 盖掉，用户看到的是「另一个程序正在使用此文件」这种莫名其妙的报错。
+        # 清理失败最多留个临时目录，不该影响节点结果。
+        with tempfile.TemporaryDirectory(
+            prefix="wf-code-", ignore_cleanup_errors=True
+        ) as workdir:
+            spawn_kwargs: dict[str, Any] = {
+                "stdin": asyncio.subprocess.PIPE,
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                # 最小环境：不透传 os.environ，密钥不随环境泄漏
+                "env": _sandbox_env(workdir),
+                "cwd": workdir,
+            }
+            # Windows 不支持 preexec_fn，传了会直接抛 ValueError
+            if sys.platform != "win32":
+                spawn_kwargs["preexec_fn"] = _preexec
 
-        try:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(payload.encode("utf-8")), timeout=timeout
-            )
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            # 图运行时引擎级超时会先触发（消息权威）；此分支兜底独立调用场景
-            raise TimeoutError(f"代码执行超时（{timeout:g} 秒），进程已被终止")
+            try:
+                proc = await asyncio.create_subprocess_exec(*command, **spawn_kwargs)
+            except OSError as exc:
+                raise RuntimeError(f"代码沙箱进程启动失败：{exc}") from exc
+
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(
+                    proc.communicate(payload.encode("utf-8")), timeout=timeout
+                )
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                # 图运行时引擎级超时会先触发（消息权威）；此分支兜底独立调用场景
+                raise TimeoutError(f"代码执行超时（{timeout:g} 秒），进程已被终止")
 
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")

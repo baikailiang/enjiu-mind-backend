@@ -24,7 +24,7 @@ from fastapi import (
     status,
 )
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import PermissionDep, get_current_active_user, get_db
@@ -68,7 +68,17 @@ from app.schemas.graph import (
     KbGraphResponse,
     TaskGraphResponse,
 )
-from app.services import ai_model_service, artifact_service, document_formats, import_capabilities, import_task_service, knowledge_service, summary_service, url_crawler
+from app.services import (
+    ai_model_service,
+    artifact_service,
+    document_formats,
+    import_capabilities,
+    import_task_service,
+    knowledge_service,
+    summary_service,
+    thinking_params,
+    url_crawler,
+)
 from app.services.storage import StorageUnavailable, build_object_key, get_storage
 from app.tasks.import_tasks import (
     cleanup_deleted_task,
@@ -1058,6 +1068,7 @@ def get_import_task_result(
         ocr_items=import_task_service.extract_picture_texts(markdown_text),
         # 知识概览：列本体 + 状态摘要（弹窗打开时实时取，避开列表缓存）
         summary=task.summary,
+        key_points_structured=task.key_points_structured,
         summary_status=str(summary_info.get("status")) if summary_info else None,
         summary_error=(
             str(summary_info.get("error"))
@@ -1218,12 +1229,16 @@ async def stream_import_task_artifact(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    extra_body = artifact_service.thinking_body(options.thinking)
+    # 思考参数各家不一样，翻译必须带上厂商与模型名。
+    # 映射数据在 model_catalog.THINKING_PROFILES，逻辑在 thinking_params。
+    extra_body = thinking_params.thinking_body(
+        options.thinking, vendor=llm.provider, model=llm.model
+    )
     log.info(
         "[产物] 模型已解析 task_id=%s kind=%s model=%s api_base=%s "
         "思考深度=%s 生成参数=%s 提示词输入字符数=%d",
         task_key, kind, llm.model, llm.api_base,
-        options.thinking or artifact_service.THINKING_DEFAULT, extra_body,
+        options.thinking or thinking_params.THINKING_DEFAULT, extra_body,
         len(markdown_text),
     )
     messages = artifact_service.build_messages(filename, markdown_text, kind)
@@ -1235,23 +1250,28 @@ async def stream_import_task_artifact(
         """清洗 + 落库，返回最终内容；清洗后为空返回 None。
 
         流内不能用依赖注入的 Session（它的生命周期到不了这里），另开一个写库。
+        **同步 ORM 操作必须走 to_thread**，否则会阻塞事件循环，导致前端
+        收不到后续的 done 事件、界面一直卡在「生成中」。
         """
         content = artifact_service.clean_output(kind, raw)
         if not content:
             return None
-        from app.db.session import SessionLocal
 
-        with SessionLocal() as write_db:  # type: ignore[call-arg]
-            row = write_db.get(KnowledgeImportTask, task.id)
-            if row is not None:
-                artifact_service.store_artifact(row, artifact_service.ArtifactOutcome(
-                    kind=kind,
-                    status=summary_service.SUMMARY_STATUS_BUILT,
-                    content=content,
-                    model=llm.model,
-                    generated_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
-                ))
-                write_db.commit()
+        def _write_db() -> None:
+            from app.db.session import SessionLocal
+            with SessionLocal() as write_db:  # type: ignore[call-arg]
+                row = write_db.get(KnowledgeImportTask, task.id)
+                if row is not None:
+                    artifact_service.store_artifact(row, artifact_service.ArtifactOutcome(
+                        kind=kind,
+                        status=summary_service.SUMMARY_STATUS_BUILT,
+                        content=content,
+                        model=llm.model,
+                        generated_at=time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    ))
+                    write_db.commit()
+
+        await asyncio.to_thread(_write_db)
         return content
 
     async def event_stream() -> AsyncIterator[str]:
@@ -1374,6 +1394,10 @@ async def stream_import_task_artifact(
                 # 一次性补齐增量，前端不用为降级路径写第二套逻辑
                 yield _sse_event("delta", {"text": raw})
 
+            # 模型的增量推完了，但清洗 + 落库还要一两秒。先发一个信号，
+            # 让前端把「正在生成」换成「正在整理」—— 否则这段时间界面一直
+            # 显示「生成中」却没有任何新内容，看着像卡住了。
+            yield _sse_event("finalizing", {})
             content = await persist(raw)
             if content is None:
                 yield _sse_event("error", {"message": "生成结果为空，请重试"})
@@ -1654,18 +1678,48 @@ def list_kb_members(
     kb = _kb_or_404(db, kb_id, ctx)
     if not permission_service.can_manage_kb(db, kb, ctx):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
-    from app.models.tenant import KbMember
+    from app.models.tenant import Grant, KbMember, Role
 
-    rows = db.scalars(
-        select(KbMember).where(KbMember.kb_id == kb_id).order_by(KbMember.id.asc())
-    ).all()
+    # 一个用户可能同时有旧表记录和新表授权（过渡期双写），也可能有多条 grants
+    # （内置角色 + 自定义角色）。这里按 user_id 归并，取**权限最多的那个**作为
+    # 「实际生效的角色」—— 客观、且不用猜哪个「更高」。
+    codes_by_user: dict[int, set[str]] = {}
+
+    try:
+        for uid, code in db.execute(
+            select(Grant.subject_id, Role.code)
+            .join(Role, Role.id == Grant.role_id)
+            .where(
+                Grant.subject_type == "user",
+                Grant.resource_type == "kb",
+                Grant.resource_id == int(kb_id),
+            )
+        ).all():
+            codes_by_user.setdefault(int(uid), set()).add(str(code))
+    except Exception:  # noqa: BLE001 - 表未建/查询失败：继续看旧表
+        pass
+
+    for row in db.scalars(
+        select(KbMember).where(KbMember.kb_id == kb_id)
+    ).all():
+        codes_by_user.setdefault(int(row.user_id), set()).add(str(row.role))
+
+    if not codes_by_user:
+        return []
+
+    def effective(codes: set[str]) -> str:
+        # 权限多的优先；一样多时按角色码字典序（稳定，不随查询顺序变）
+        return sorted(codes, key=lambda c: (-len(permission_service.role_permissions(db, c)), c))[0]
+
     users = {
         u.id: u.username
-        for u in db.scalars(select(User).where(User.id.in_([r.user_id for r in rows]))).all()
-    } if rows else {}
+        for u in db.scalars(
+            select(User).where(User.id.in_(list(codes_by_user)))
+        ).all()
+    }
     return [
-        KbMemberOut(user_id=row.user_id, username=users.get(row.user_id), role=row.role)
-        for row in rows
+        KbMemberOut(user_id=uid, username=users.get(uid), role=effective(codes))
+        for uid, codes in sorted(codes_by_user.items())
     ]
 
 
@@ -1685,19 +1739,25 @@ def add_kb_member(
     kb = _kb_or_404(db, kb_id, ctx)
     if not permission_service.can_manage_kb(db, kb, ctx):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
-    from app.models.tenant import KB_ROLE_VALUES, KbMember
+    from app.models.tenant import KbMember, Role
 
-    if body.role not in KB_ROLE_VALUES:
-        raise HTTPException(
-            status_code=400, detail=f"角色必须是 {'/'.join(KB_ROLE_VALUES)}"
+    # 角色校验改成查表：内置角色 + 本租户自定义角色都合法。
+    # 原来只认写死的 KB_ROLE_VALUES（editor/viewer），自定义角色加不进来。
+    role_row = db.scalar(
+        select(Role).where(
+            Role.code == body.role,
+            or_(Role.tenant_id.is_(None), Role.tenant_id == (kb.tenant_id or 1)),
         )
+    )
+    if role_row is None:
+        raise HTTPException(status_code=400, detail=f"角色「{body.role}」不存在或不属于本组织")
     if db.get(User, body.user_id) is None:
         raise HTTPException(status_code=404, detail="用户不存在")
     # 跨租户防线：成员必须与本库同租户
     member = db.get(User, body.user_id)
     member_tenant = getattr(member, "tenant_id", None) or 1
     if member_tenant != (kb.tenant_id or 1):
-        raise HTTPException(status_code=400, detail="不能添加其他租户的用户为成员")
+        raise HTTPException(status_code=400, detail="不能添加其他组织的用户为成员")
     row = db.scalar(
         select(KbMember).where(KbMember.kb_id == kb_id, KbMember.user_id == body.user_id)
     )
@@ -1707,6 +1767,16 @@ def add_kb_member(
     else:
         row.role = body.role
     db.commit()
+    # 双写：新表 grants 也写一份。过渡期两表并存、读取侧做 union，
+    # 写失败不影响旧表已生效的权限（grant_kb_role 内部吞异常）
+    permission_service.grant_kb_role(
+        db,
+        kb_id=kb_id,
+        user_id=body.user_id,
+        role=body.role,
+        tenant_id=int(getattr(kb, "tenant_id", None) or 1),
+        granted_by=int(ctx.user_id),
+    )
     return KbMemberOut(user_id=body.user_id, username=member.username, role=row.role)
 
 
@@ -1733,3 +1803,6 @@ def remove_kb_member(
     if row is not None:
         db.delete(row)
         db.commit()
+    # **必须两边都清**：读取侧是 union，只清旧表的话新表里的授权还在，
+    # 用户被「移除」之后依然有权限
+    permission_service.revoke_kb_role(db, kb_id=kb_id, user_id=user_id)

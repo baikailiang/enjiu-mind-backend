@@ -162,15 +162,22 @@ async def chat_completion(
 
     非默认传输（测试）可通过 client_factory 注入。
 
-    阿里云百炼（aliyuncs.com —— 登记成 `.../api/v1` 或 `.../compatible-mode/v1`
-    都一样）一律走 DashScope SDK（Generation.call），不再落到下面的兼容接口；
+    **阿里云按协议分流，不按厂商**：只有 DashScope 原生端点（`.../api/v1`）
+    才走 SDK（Generation.call）；登记成 `.../compatible-mode/v1` 的走下面的
+    OpenAI 兼容流程。
+
+    这一条是踩坑踩出来的：百炼的多模态模型（qwen3.8-max / qwen3.8-flash /
+    qwen3.7-plus / qwen3-vl-*，也就是本项目目录里可选的那三个 LLM）用
+    Generation.call 调会直接报 `InvalidParameter: url error, please check url`，
+    官方要求改用 MultiModalConversation.call。而这些模型走兼容端点正是官方
+    文档给的用法 —— 与其维护一张「哪些模型是多模态」的能力表，不如按地址
+    判定协议：地址写的是哪套协议，就用哪套。
+
     智谱端点（open.bigmodel.cn）走智谱 SDK（chat.completions.create）；
     火山端点（ark.cn-beijing.volces.com）走 Ark SDK（responses.create）。
-    三家 SDK 都由各自封装一次性拿到结果（阿里云内部按流式收全，见
-    dashscope_client）；其余 OpenAI 兼容端点保持走下面的 chat/completions
-    流程。按地址判断，不硬编码厂商。
+    其余 OpenAI 兼容端点保持走下面的 chat/completions 流程。
     """
-    if dashscope_client.is_dashscope_base(cfg.api_base):
+    if dashscope_client.is_dashscope_native_base(cfg.api_base):
         _text, _usage = dashscope_client.text_generation(
             messages,
             model=cfg.model,
@@ -202,6 +209,7 @@ async def chat_completion(
             api_base=cfg.api_base,
             temperature=temperature,
             max_tokens=max_tokens,
+            extra_body=extra_body,
         )
         if _text:
             emit_delta(_text)
@@ -220,6 +228,7 @@ async def chat_completion(
             api_base=cfg.api_base,
             temperature=temperature,
             max_tokens=max_tokens,
+            extra_body=extra_body,
         )
         if _text:
             emit_delta(_text)
@@ -310,7 +319,11 @@ async def chat_completion(
     if client_factory is not None:
         client = client_factory()
     else:
-        client = httpx.AsyncClient(timeout=timeout)
+        # trust_env 决定要不要沿用系统代理。默认 False：本地代理会缓冲 SSE，
+        # 流式接口会一个字都收不到（见 settings.LLM_TRUST_ENV 的说明）。
+        client = httpx.AsyncClient(
+            timeout=timeout, trust_env=settings.LLM_TRUST_ENV
+        )
 
     async with client:
         if stream:

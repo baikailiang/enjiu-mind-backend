@@ -5,8 +5,9 @@ import json
 import re
 from typing import Any
 
-from jinja2 import Environment, StrictUndefined, TemplateSyntaxError
+from jinja2 import StrictUndefined, TemplateSyntaxError
 from jinja2.exceptions import TemplateError
+from jinja2.sandbox import SandboxedEnvironment
 
 from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
 
@@ -84,7 +85,15 @@ class TemplateExecutor(NodeExecutor):
             context[name] = value
             inputs_snapshot[name] = value
 
-        env = Environment(autoescape=False, undefined=StrictUndefined, enable_async=False)
+        # **必须用 SandboxedEnvironment，不能用裸 Environment。**
+        # 模板内容完全由用户 DSL 提供，而这里跑在**引擎主进程内**（不是子进程），
+        # 裸 Environment 下 `{{ cycler.__init__.__globals__.os.popen('id').read() }}`
+        # 这类载荷可以直接执行任意 Python —— 能摸到 settings、数据库会话和全部租户数据，
+        # 比 code 节点的子进程逃逸更危险（安全审计已复现并成功读出 .env）。
+        # 沙箱会拦掉 `__class__`/`__globals__` 这类下划线属性访问。
+        # 仍然保留 Jinja2 的完整模板能力（循环、过滤器、条件），因为产品对外承诺的就是
+        # 「Jinja2 模板渲染文本」，不能为了安全把能力砍掉。
+        env = SandboxedEnvironment(autoescape=False, undefined=StrictUndefined, enable_async=False)
         try:
             rendered = env.from_string(template).render(**context)
         except TemplateSyntaxError as exc:

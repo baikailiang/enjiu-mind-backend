@@ -8,7 +8,7 @@
 和大语言模型是同一个 base（都是各家的 OpenAI 兼容端点），向量模型多数厂商也走
 同一个 base，只有模型名不同，所以按「用途 -> 厂商 -> 推荐模型」三层组织。
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from app.models.ai_model import (
     DEPLOY_TYPE_LOCAL,
@@ -44,6 +44,211 @@ class ModelChoice:
     label: str
     # 向量模型才有：该模型的输出维度，建集合时要与它对齐
     dimension: int = 0
+
+
+@dataclass(frozen=True)
+class ThinkingProfile:
+    """一家厂商「思考深度档位 → 请求参数」的映射。
+
+    翻译逻辑是通用的（见 `thinking_params.py`），**差异全在这份数据里** ——
+    加一家厂商只需要在 THINKING_PROFILES 里加一条，不用改代码。
+    这也是为什么它放在厂商目录里：和「这家有哪些模型」挨着，
+    两者的支持范围本来就该一起维护。
+
+    四个档位固定是 off / fast / normal / deep（对应前端的
+    关闭 / 快速 / 标准 / 深度）。
+
+    - `gears`：档位 → 请求参数，命中即整份并进请求体。
+    - `by_model`：按**模型名前缀**覆盖 gears，命中即整份替换 gears。
+      用于「同一家厂商不同模型能力不同」的情况（智谱 / Kimi / 混元都是）。
+    - `models`：只对这些**模型名前缀**生效；空元组表示不限模型。
+      用于「这家只有部分模型支持调思考」的情况（MiniMax / 百度）。
+      不命中时返回空参数 —— 等于沿用厂商默认，不会报错。
+    """
+
+    gears: dict[str, dict]
+    by_model: dict[str, dict[str, dict]] = field(default_factory=dict)
+    models: tuple[str, ...] = ()
+
+    def supports(self, model: str) -> bool:
+        """这个模型能不能调思考深度（`models` 闸门是否放行）。"""
+        if not self.models:
+            return True
+        return (model or "").lower().startswith(self.models)
+
+    def params_for(self, level: str, model: str) -> dict:
+        """取某个档位在某个模型下该发的参数。"""
+        name = (model or "").lower()
+        if not self.supports(name):
+            return {}
+        for prefix, gears in self.by_model.items():
+            if name.startswith(prefix):
+                return dict(gears.get(level, gears.get("off", {})))
+        return dict(self.gears.get(level, self.gears.get("off", {})))
+
+
+# 各厂商的思考深度能力。依据各家官方文档，逐条核过（见 tests/test_summary_service.py）。
+#
+# 这里只登记**有差异**的部分：
+# - 阿里云 / DeepSeek / 硅基流动：四档一一对应，一份 gears 就够
+# - 智谱 / Kimi / 混元：同家不同模型能力不同 → by_model
+# - MiniMax / 百度：只有部分模型支持 → models 做闸门
+THINKING_PROFILES: dict[str, ThinkingProfile] = {
+    # 阿里云百炼：enable_thinking + thinking_budget，四档齐全
+    "qwen": ThinkingProfile(gears={
+        "off": {"enable_thinking": False},
+        "fast": {"enable_thinking": True, "thinking_budget": 4096},
+        "normal": {"enable_thinking": True, "thinking_budget": 16384},
+        "deep": {"enable_thinking": True, "thinking_budget": 65536},
+    }),
+
+    # 智谱：thinking.type 管开关、reasoning_effort 管强度。
+    # 硬约束：GLM-5.3 不再支持 disabled（传了报错），GLM-4.7 强制思考，
+    # 且 reasoning_effort 只有 5.2 及以上认 —— 所以按模型分三份。
+    "zhipu": ThinkingProfile(
+        # 兜底（glm-5 等）：只有开关，没有强度
+        gears={
+            "off": {"thinking": {"type": "disabled"}},
+            "fast": {"thinking": {"type": "enabled"}},
+            "normal": {"thinking": {"type": "enabled"}},
+            "deep": {"thinking": {"type": "enabled"}},
+        },
+        by_model={
+            # 5.2 及以上：开关 + 三档强度
+            "glm-5.2": {
+                "off": {"thinking": {"type": "disabled"}},
+                "fast": {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+                "normal": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+                "deep": {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
+            },
+            # 5.3：不能关，只认 low/high/max —— 「关闭」降级成最低强度
+            "glm-5.3": {
+                "off": {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+                "fast": {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+                "normal": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+                "deep": {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
+            },
+            # 4.7：强制思考，且不在 reasoning_effort 的支持列表里
+            "glm-4.7": {
+                "off": {"thinking": {"type": "enabled"}},
+                "fast": {"thinking": {"type": "enabled"}},
+                "normal": {"thinking": {"type": "enabled"}},
+                "deep": {"thinking": {"type": "enabled"}},
+            },
+        },
+    ),
+
+    # 火山方舟：只有 thinking.type 三档（enabled / disabled / auto），没有强度
+    "doubao": ThinkingProfile(gears={
+        "off": {"thinking": {"type": "disabled"}},
+        "fast": {"thinking": {"type": "disabled"}},
+        "normal": {"thinking": {"type": "auto"}},
+        "deep": {"thinking": {"type": "enabled"}},
+    }),
+
+    # DeepSeek：默认开启思考，开关 + 三档强度，四档一一对应
+    "deepseek": ThinkingProfile(gears={
+        "off": {"thinking": {"type": "disabled"}},
+        "fast": {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+        "normal": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+        "deep": {"thinking": {"type": "enabled"}, "reasoning_effort": "max"},
+    }),
+
+    # Kimi：三个模型三种行为
+    "moonshot": ThinkingProfile(
+        # 兜底（k2.6 等）：只有开关
+        gears={
+            "off": {"thinking": {"type": "disabled"}},
+            "fast": {"thinking": {"type": "enabled"}},
+            "normal": {"thinking": {"type": "enabled"}},
+            "deep": {"thinking": {"type": "enabled"}},
+        },
+        by_model={
+            # k3：不支持 thinking 参数，只能用顶层 reasoning_effort 调强度
+            "kimi-k3": {
+                "off": {"reasoning_effort": "low"},
+                "fast": {"reasoning_effort": "low"},
+                "normal": {"reasoning_effort": "high"},
+                "deep": {"reasoning_effort": "max"},
+            },
+            # k2.7-code：思考始终开启、没有强度档位 —— 什么都不发
+            "kimi-k2.7-code": {"off": {}, "fast": {}, "normal": {}, "deep": {}},
+        },
+    ),
+
+    # MiniMax：只有 M3.1-Flash-Preview 支持调 effort，且**关不掉**
+    "minimax": ThinkingProfile(
+        models=("minimax-m3.1",),
+        gears={
+            "off": {"reasoning_effort": "low"},
+            "fast": {"reasoning_effort": "low"},
+            "normal": {"reasoning_effort": "medium"},
+            "deep": {"reasoning_effort": "max"},
+        },
+    ),
+
+    # 百度千帆：**默认关闭思考**，用开关 + thinking_budget。
+    #
+    # 官方文档只说「最大值 = 各模型支持的思维链长度」，没给具体数字，
+    # 所以这里按实测数据把各模型的上限写死 —— 上限不同就必须按模型分档，
+    # 否则「深度」这一档会超出小模型的限制被拒。
+    #   ERNIE 5.1 / 5.0   思维链 60K
+    #   ERNIE 4.5 Turbo   思维链 12K
+    "baidu": ThinkingProfile(
+        models=("ernie-5", "ernie-4.5-turbo"),
+        # 兜底：ernie-5 系列，上限 60K
+        gears={
+            "off": {"thinking": {"type": "disabled"}},
+            "fast": {"thinking": {"type": "enabled"}, "thinking_budget": 4096},
+            "normal": {"thinking": {"type": "enabled"}, "thinking_budget": 16384},
+            "deep": {"thinking": {"type": "enabled"}, "thinking_budget": 60000},
+        },
+        by_model={
+            # 4.5 Turbo 只有 12K，三档都要压在 12000 以内
+            "ernie-4.5-turbo": {
+                "off": {"thinking": {"type": "disabled"}},
+                "fast": {"thinking": {"type": "enabled"}, "thinking_budget": 4096},
+                "normal": {"thinking": {"type": "enabled"}, "thinking_budget": 8192},
+                "deep": {"thinking": {"type": "enabled"}, "thinking_budget": 12000},
+            },
+        },
+    ),
+
+    # 腾讯混元（TokenHub）：档位随模型不同 —— hy3 支持 low/high（无 max），
+    # hy4-preview 只支持 high/none（没有可调的中间档）
+    "hunyuan": ThinkingProfile(
+        gears={
+            "off": {"thinking": {"type": "disabled"}},
+            "fast": {"thinking": {"type": "enabled"}},
+            "normal": {"thinking": {"type": "enabled"}},
+            "deep": {"thinking": {"type": "enabled"}},
+        },
+        by_model={
+            "hy3": {
+                "off": {"thinking": {"type": "disabled"}},
+                "fast": {"thinking": {"type": "enabled"}, "reasoning_effort": "low"},
+                "normal": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+                "deep": {"thinking": {"type": "enabled"}, "reasoning_effort": "high"},
+            },
+        },
+    ),
+
+    # 硅基流动：开关 + thinking_budget，但**上限只有 32768**（别家是 65536）
+    "siliconflow": ThinkingProfile(gears={
+        "off": {"enable_thinking": False},
+        "fast": {"enable_thinking": True, "thinking_budget": 4096},
+        "normal": {"enable_thinking": True, "thinking_budget": 16384},
+        "deep": {"enable_thinking": True, "thinking_budget": 32768},
+    }),
+}
+
+# 厂商标识的别名：模型中心里可能写成别的形式，翻译前先归一。
+# 值必须出现在 THINKING_PROFILES 的键里。
+THINKING_VENDOR_ALIASES: dict[str, str] = {
+    "volces": "doubao",
+    "volcengine": "doubao",
+    "kimi": "moonshot",
+}
 
 
 # 各厂商在三类用途下的推荐模型。
@@ -167,9 +372,8 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
                 "hunyuan-turbos-vision-video-20250728（支持视频）",
             ),
         ],
-        MODEL_TYPE_EMBEDDING: [
-            ModelChoice("hunyuan-embedding", "hunyuan-embedding", 1024),
-        ],
+        # 不声明 MODEL_TYPE_EMBEDDING：产品上向量模型不开放混元
+        # （声明了就会出现在向量模型的厂商列表里，见 VENDOR_MODELS 上方说明）
     },
     "siliconflow": {
         # 聚合平台，模型 ID 是「组织/模型名」的完整串。深度思考与视觉两类都给出
@@ -195,10 +399,7 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
                 "Qwen/Qwen3-VL-30B-A3B-Instruct（性价比）",
             ),
         ],
-        MODEL_TYPE_EMBEDDING: [
-            ModelChoice("BAAI/bge-m3", "BAAI/bge-m3（多语言，与本地默认同款）", 1024),
-            ModelChoice("Pro/BAAI/bge-m3", "Pro/BAAI/bge-m3（付费版，同维度）", 1024),
-        ],
+        # 不声明 MODEL_TYPE_EMBEDDING：产品上向量模型不开放硅基流动
     },
     "minimax": {
         MODEL_TYPE_LLM: [
@@ -255,10 +456,20 @@ VENDOR_MODEL_HINTS: dict[str, str] = {
 # 换算层兜住，用户已经填了那种也能落到 SDK）。
 VENDOR_TYPE_API_BASE: dict[str, dict[str, str]] = {
     "qwen": {
-        # 三类用途统一走百炼的工作空间专属地址（WorkspaceId 由用户填）。
-        # 阿里云一律走 DashScope SDK，这里给 SDK 原生端点 `.../api/v1`
+        # 三类用途都走百炼的工作空间专属地址（WorkspaceId 由用户填），
+        # 但**文本生成必须给兼容端点**，另两类给 SDK 原生端点：
+        #
+        # 目录里可选的三个 LLM（qwen3.8-max / qwen3.8-flash / qwen3.7-plus）
+        # 都是**多模态模型**。官方文档：多模态模型用 SDK 的 Generation.call 调
+        # 会直接报 `InvalidParameter: url error`，必须改用
+        # MultiModalConversation.call；而这些模型走 `/compatible-mode/v1`
+        # 正是官方文档给的用法。所以文本这条给兼容端点，让 llm.py 走
+        # OpenAI 兼容流程（见 dashscope_client.is_dashscope_native_base）。
+        #
+        # 视觉（画面理解）用 MultiModalConversation.call、向量用 TextEmbedding.call，
+        # 这两个方法在原生端点上是对的，保持 `/api/v1`。
         MODEL_TYPE_LLM: (
-            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
+            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
         ),
         MODEL_TYPE_VLM: (
             "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
@@ -389,7 +600,8 @@ def catalog() -> dict:
             },
             {
                 "value": MODEL_TYPE_LLM,
-                "label": "大语言模型",
+                # 产品口径叫「深度思考」；value 是和前端约定的标识，不能跟着改
+                "label": "深度思考",
                 # 别写成「检索问答（RAG）作答用」：模型是整个平台在用的，
                 # 只提 RAG 会让人以为不配知识库就用不上
                 "description": "智能体与问答核心",
@@ -400,7 +612,8 @@ def catalog() -> dict:
             },
             {
                 "value": MODEL_TYPE_VLM,
-                "label": "视觉模型",
+                # 产品口径叫「视觉理解」；value 同样是约定标识，不能改
+                "label": "视觉理解",
                 "description": "看懂画面、文档配图与图表理解",
                 "allow_local": False,
                 "vendors": vendors_for(MODEL_TYPE_VLM),

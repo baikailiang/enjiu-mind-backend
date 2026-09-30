@@ -65,6 +65,11 @@ def register(
 ) -> UserSchema:
     """
     创建新用户。仅超级管理员可调用。
+
+    保留这个路径是为了兼容既有调用方（Swagger 脚本、外部集成）。
+    **界面走的是 `POST /users`** —— 那里除了建人还会写审计、返回租户信息，
+    能力是这里的超集。两处最终都落到 `user_service.create`，
+    所以租户归属的维护逻辑只有一份。
     """
     if user_service.get_by_username(db, user_in.username):
         raise HTTPException(

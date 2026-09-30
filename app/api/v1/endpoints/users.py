@@ -1,69 +1,363 @@
 """
 用户管理接口。
-"""
-from typing import Annotated, List
 
-from fastapi import APIRouter, Depends, HTTPException, status
+**这是「成员从哪来」这条链路的起点。** 项目里没有任何自注册入口 ——
+`users` 表最初只有初始化脚本（`python -m app.db.init_db`）建的 `admin` 一个人。
+没有这一组接口，组织管理 / 知识库成员管理里的选人下拉永远是空的。
+
+两条设计约定：
+
+1. **「归属租户」一次写两处。** 本项目里「一个人属于哪个租户」有两套记录：
+   `users.tenant_id`（后端权限判定读它）和 `wf_tenant_members`（界面选人下拉读它）。
+   只写一边就会出现「界面选不到人」或「选到了却被后端拒绝」。所以建人 / 改租户
+   两个都写 —— 具体逻辑收在 `user_service` 里，不散落在接口层。
+
+2. **不提供删除用户。** `kb_members` / `grants` / `user_org_units` /
+   `wf_tenant_members` 都按 user_id 引用，物理删人会留下一堆指向空用户的记录。
+   要停用就把 `is_active` 置 false。
+
+写接口全部限超级管理员，关键变更写 `permission_audit`。
+"""
+from typing import Annotated, List, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_active_user, get_current_superuser, get_db
+from app.api.deps import (
+    OrgAdminDep,
+    PermissionDep,
+    get_current_active_user,
+    get_current_superuser,
+    get_db,
+)
+from app.models.tenant import Tenant
 from app.models.user import User
+from app.models.workflow import WfTenantMember
 from app.schemas.user import User as UserSchema
-from app.schemas.user import UserUpdate
-from app.services import user_service
+from app.schemas.user import UserAdminOut, UserCreate, UserUpdate
+from app.services import permission_service, user_service
 
 router = APIRouter(prefix="/users", tags=["用户管理"])
 
+#: 存量用户与未分配用户的租户兜底值。必须与 `permission_service` 读取侧的兜底一致，
+#: 否则界面上显示的租户会和后端实际判定的租户对不上
+DEFAULT_TENANT_ID = 1
 
-@router.get(
-    "/",
-    response_model=List[UserSchema],
-    summary="获取用户列表（仅超级管理员）",
-)
+
+def _effective_tenant_of(user: User) -> int:
+    """与权限判定同一口径：NULL 归默认租户。组织管理员的范围过滤用它。"""
+    return int(user.tenant_id) if user.tenant_id is not None else DEFAULT_TENANT_ID
+
+
+def _assert_target_in_scope(ctx, user: User) -> None:
+    """组织管理员只能操作**本组织且非超管**的目标；超管不受限。
+
+    统一在读取 / 修改 / 详情三处调用，边界只有这一个出处。
+    """
+    if ctx.is_superuser:
+        return
+    if user.is_superuser:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="无权操作超级管理员账号"
+        )
+    if _effective_tenant_of(user) != ctx.tenant_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="该成员不在你的组织内"
+        )
+
+
+def _admin_query():
+    """用户 + 租户名 + 租户内角色 的一条查询。
+
+    join 条件用 `coalesce(users.tenant_id, 1)` 而不是直接 `users.tenant_id`：
+    存量用户的 tenant_id 是 NULL，而读取侧（`resolve_permission_context`）
+    会把它兜底成默认租户。这里用同一套算法，界面才能如实反映后端的判定结果。
+
+    成员表的 join 也带上租户条件，避免一个用户在多租户有记录时被 join 成多行。
+    """
+    effective_tenant = func.coalesce(User.tenant_id, DEFAULT_TENANT_ID)
+    return (
+        select(User, Tenant.name, WfTenantMember.role)
+        .outerjoin(Tenant, Tenant.id == effective_tenant)
+        .outerjoin(
+            WfTenantMember,
+            (WfTenantMember.user_id == User.id)
+            & (WfTenantMember.tenant_id == effective_tenant),
+        )
+    )
+
+
+def _rows_to_out(rows) -> List[UserAdminOut]:
+    items: List[UserAdminOut] = []
+    for user, tenant_name, tenant_role in rows:
+        item = UserAdminOut.model_validate(user)
+        # tenant_name / tenant_role 不是 users 表的列，是 join 查出来的，手动填
+        item.tenant_name = tenant_name
+        item.tenant_role = tenant_role
+        items.append(item)
+    return items
+
+
+def _load_one(db: Session, user_id: int) -> UserAdminOut:
+    rows = db.execute(_admin_query().where(User.id == user_id)).all()
+    if not rows:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+    return _rows_to_out(rows)[0]
+
+
+@router.get("", response_model=List[UserAdminOut], summary="成员列表（管理员）")
 def list_users(
     db: Annotated[Session, Depends(get_db)],
-    _: Annotated[User, Depends(get_current_superuser)],
-    skip: int = 0,
-    limit: int = 50,
-) -> List[UserSchema]:
-    from sqlalchemy import select
+    ctx: OrgAdminDep,
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    q: Optional[str] = Query(default=None, description="按用户名模糊搜索"),
+) -> List[UserAdminOut]:
+    """成员列表，带组织名与组织内角色。
 
-    stmt = select(User).offset(skip).limit(limit)
-    users = db.scalars(stmt).all()
-    return [UserSchema.model_validate(u) for u in users]
+    平台超管看全部（跨组织分配归属要用）；**组织管理员只看本组织成员** ——
+    这是 P1 权限下放后最关键的一处收口，漏了就是横向越权。
+    """
+    stmt = _admin_query().order_by(User.id.asc())
+    if not ctx.is_superuser:
+        effective_tenant = func.coalesce(User.tenant_id, DEFAULT_TENANT_ID)
+        stmt = stmt.where(effective_tenant == ctx.tenant_id)
+    if q and q.strip():
+        stmt = stmt.where(User.username.like(f"%{q.strip()}%"))
+    return _rows_to_out(db.execute(stmt.offset(skip).limit(limit)).all())
 
 
-@router.get(
-    "/{user_id}",
-    response_model=UserSchema,
-    summary="按 ID 获取用户（仅超级管理员）",
+@router.post(
+    "",
+    response_model=UserAdminOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="新建成员（管理员）",
 )
-def get_user(
-    user_id: int,
+def create_user(
+    body: UserCreate,
+    ctx: OrgAdminDep,
     db: Annotated[Session, Depends(get_db)],
-    _: Annotated[User, Depends(get_current_superuser)],
-) -> UserSchema:
-    user = user_service.get_by_id(db, user_id)
-    if not user:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
-    return UserSchema.model_validate(user)
+) -> UserAdminOut:
+    """新建成员。
+
+    平台超管：完整表单（可选组织、可设超管）。
+    组织管理员：**强制建进自己所在的组织**、不可设超管、角色只能选成员或
+    管理员（owner 只能由平台侧授予）——「邀人进组织」就是这一个动作。
+    """
+    if not ctx.is_superuser:
+        if body.is_superuser:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="组织管理员不能创建超级管理员",
+            )
+        if body.tenant_role == "owner":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="组织所有者由平台管理员指定",
+            )
+        body.tenant_id = ctx.tenant_id
+        body.tenant_role = body.tenant_role or "member"
+
+    if user_service.get_by_username(db, body.username):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"用户名「{body.username}」已存在",
+        )
+    if body.tenant_id is not None and db.get(Tenant, body.tenant_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="组织不存在")
+
+    user = user_service.create(db, user_in=body)
+
+    permission_service.record_audit(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        action="create_user",
+        target=f"user:{user.id}",
+        detail={
+            "username": user.username,
+            "tenant_id": user.tenant_id,
+            "is_superuser": user.is_superuser,
+        },
+    )
+    return _load_one(db, user.id)
 
 
-@router.patch(
-    "/me",
-    response_model=UserSchema,
-    summary="修改自己的基础信息",
-)
+# ⚠️ `/me` 必须声明在 `/{user_id}` 之前。两者都是 PATCH，反过来的话
+# 「me」会被当成 user_id 去解析，直接 422。
+@router.patch("/me", response_model=UserSchema, summary="修改自己的基础信息")
 def update_me(
     user_in: UserUpdate,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(get_current_active_user)],
 ) -> UserSchema:
-    # 普通用户不能修改自身的 is_active / is_superuser
-    if user_in.is_active is not None or user_in.is_superuser is not None:
+    """改自己的密码。
+
+    用 `model_fields_set` 而不是 `xxx is not None` 来判断「有没有碰这些字段」：
+    显式传 `null` 时前者能识别出来、后者会漏过去（然后写库报非空约束）。
+    """
+    forbidden = user_in.model_fields_set & {"is_active", "is_superuser", "tenant_id"}
+    if forbidden:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="无权修改自身状态字段",
+            detail=f"无权修改自身字段：{', '.join(sorted(forbidden))}",
         )
     user = user_service.update(db, db_user=current_user, user_in=user_in)
     return UserSchema.model_validate(user)
+
+
+@router.get(
+    "/{user_id}/access",
+    summary="某成员的组织归属与知识库授权（管理员）",
+)
+def get_user_access(
+    user_id: int,
+    ctx: OrgAdminDep,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """给「成员详情抽屉」用：一次把这个人**散落在三个页面的信息**收齐。
+
+    为什么要合成一个端点：这三块数据分别属于组织管理、知识库成员、审计三个页面，
+    抽屉里要同时展示。分成三个请求不但多两次往返，还会出现「一部分加载好了、
+    另一部分还在转」的半截状态。组织管理员只能看本组织成员的详情。
+    """
+    import json as _json
+
+    from app.models.knowledge import KnowledgeBase
+    from app.models.tenant import KbMember, OrgUnit, PermissionAudit, UserOrgUnit
+
+    user = user_service.get_by_id(db, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+    _assert_target_in_scope(ctx, user)
+
+    # 所属组织：沿 parent 链向上追溯是后端的判定逻辑，这里只如实列出「登记在哪几个组织」
+    org_rows = db.execute(
+        select(OrgUnit.id, OrgUnit.name, OrgUnit.unit_type)
+        .join(UserOrgUnit, UserOrgUnit.org_unit_id == OrgUnit.id)
+        .where(UserOrgUnit.user_id == user_id)
+        .order_by(OrgUnit.id)
+    ).all()
+    orgs = [
+        {"id": int(oid), "name": str(name), "unit_type": str(utype)}
+        for oid, name, utype in org_rows
+    ]
+
+    # 知识库授权：kb_members 是主写入路径（grants 是过渡期的双写目标），
+    # 所以这里读 kb_members，读到的就是当前实际生效的授权
+    grant_rows = db.execute(
+        select(KnowledgeBase.id, KnowledgeBase.name, KbMember.role)
+        .join(KbMember, KbMember.kb_id == KnowledgeBase.id)
+        .where(KbMember.user_id == user_id, KnowledgeBase.is_deleted.is_(False))
+        .order_by(KnowledgeBase.id)
+    ).all()
+    kb_grants = [
+        {"kb_id": int(kid), "name": str(name), "role": str(role)}
+        for kid, name, role in grant_rows
+    ]
+
+    # 自己建的库：owner 不在 kb_members 里登记（后端判定时 owner 天然是管理员），
+    # 界面上要单独标出来，否则「他明明能管这个库，为什么授权列表里没有」说不通
+    owned = db.execute(
+        select(KnowledgeBase.id, KnowledgeBase.name)
+        .where(KnowledgeBase.owner_id == user_id, KnowledgeBase.is_deleted.is_(False))
+        .order_by(KnowledgeBase.id)
+    ).all()
+
+    audit_rows = db.scalars(
+        select(PermissionAudit)
+        .where(PermissionAudit.target == f"user:{user_id}")
+        .order_by(PermissionAudit.created_at.desc(), PermissionAudit.id.desc())
+        .limit(10)
+    ).all()
+    recent_audit = []
+    for row in audit_rows:
+        try:
+            detail = _json.loads(str(row.detail or "{}"))
+        except (TypeError, ValueError):
+            detail = {"_raw": str(row.detail or "")}
+        recent_audit.append({
+            "id": int(row.id),
+            "action": str(row.action),
+            "detail": detail,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        })
+
+    return {
+        "orgs": orgs,
+        "kb_grants": kb_grants,
+        "owned_kbs": [{"kb_id": int(kid), "name": str(name)} for kid, name in owned],
+        "recent_audit": recent_audit,
+    }
+
+
+@router.get("/{user_id}", response_model=UserAdminOut, summary="按 ID 获取成员（管理员）")
+def get_user(
+    user_id: int,
+    ctx: OrgAdminDep,
+    db: Annotated[Session, Depends(get_db)],
+) -> UserAdminOut:
+    user = user_service.get_by_id(db, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+    _assert_target_in_scope(ctx, user)
+    return _load_one(db, user_id)
+
+
+@router.patch("/{user_id}", response_model=UserAdminOut, summary="修改成员（管理员）")
+def update_user(
+    user_id: int,
+    body: UserUpdate,
+    ctx: OrgAdminDep,
+    db: Annotated[Session, Depends(get_db)],
+) -> UserAdminOut:
+    """改别人的状态 / 超管标记 / 归属组织 / 重置密码。
+
+    平台超管不受限（也是「把 admin 之外的人变成超管」的唯一口子）；
+    组织管理员只能改**本组织且非超管**的目标，且调归属组织（tenant_id）、
+    超管标记（is_superuser）两个字段对组织管理员关闭 —— 那是平台运营动作。
+    """
+    user = user_service.get_by_id(db, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
+    _assert_target_in_scope(ctx, user)
+
+    if not ctx.is_superuser:
+        forbidden = body.model_fields_set & {"tenant_id", "is_superuser"}
+        if forbidden:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="调整所属组织与超管标记需要平台管理员",
+            )
+
+    # 防自锁：把自己停用或摘掉超管，在只有一个超管时等于把系统锁死。
+    # 拦住之后「至少还有一个超管」这条不变量天然成立，不用再单独数人头。
+    if user.id == ctx.user_id:
+        if body.is_active is False:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="不能停用自己的账号"
+            )
+        if body.is_superuser is False:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="不能取消自己的超级管理员权限",
+            )
+
+    if "tenant_id" in body.model_fields_set and body.tenant_id is not None:
+        if db.get(Tenant, body.tenant_id) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="组织不存在")
+
+    user, changed = user_service.admin_update(db, db_user=user, user_in=body)
+
+    # 只记字段名，不记值 —— 其中可能有 password
+    if changed:
+        permission_service.record_audit(
+            db,
+            tenant_id=ctx.tenant_id,
+            actor_id=ctx.user_id,
+            action="update_user",
+            target=f"user:{user.id}",
+            detail={"username": user.username, "fields": changed},
+        )
+    return _load_one(db, user.id)

@@ -90,10 +90,10 @@ def switch_tenant(db: Session, user: User, tenant_id: int) -> TenantContext:
         .scalar_one_or_none()
     )
     if membership is None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="不属于该租户，禁止访问")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="不属于该组织，禁止访问")
     tenant = db.get(WfTenant, tenant_id)
     if tenant is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="租户不存在")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="组织不存在")
     return TenantContext(tenant, membership.role)
 
 
@@ -126,7 +126,7 @@ def add_tenant_member(db: Session, tenant_id: int, username: str, role: str) -> 
         .scalar_one_or_none()
     )
     if exists:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该用户已是租户成员")
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该用户已是组织成员")
     member = WfTenantMember(tenant_id=tenant_id, user_id=user.id, role=role)
     db.add(member)
     db.commit()
