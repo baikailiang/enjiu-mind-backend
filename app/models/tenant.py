@@ -72,14 +72,18 @@ SCOPE_TYPE_VALUES = _configured_scope_types()
 
 
 class Tenant(Base):
-    """租户（一所学校 / 一家企业）。"""
+    """组织（一所学校 / 一家企业）。界面术语统一叫「组织」。"""
 
     __tablename__ = "tenants"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键")
-    name: Mapped[str] = mapped_column(String(128), nullable=False, comment="租户名称")
+    name: Mapped[str] = mapped_column(String(128), nullable=False, comment="组织名称")
+    #: 备注：组织的用途 / 归属说明，平台运营在列表里辨认用
+    description: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default="", comment="备注"
+    )
     is_default: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, comment="是否默认租户（存量数据归属）"
+        Boolean, nullable=False, default=False, comment="是否默认组织（存量数据归属）"
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False, comment="创建时间"

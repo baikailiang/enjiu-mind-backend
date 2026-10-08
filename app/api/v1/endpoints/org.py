@@ -67,11 +67,14 @@ class OrgUnitCreate(BaseModel):
 
 class TenantCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=128)
+    #: 备注：组织的用途 / 归属说明（如「继续教育学院 · 2026 级试点」）
+    description: str = Field(default="", max_length=512)
 
 
 class TenantOut(BaseModel):
     id: int
     name: str
+    description: str = ""
     is_default: bool
 
     class Config:
@@ -159,7 +162,7 @@ def create_tenant(
     _: Annotated[User, Depends(get_current_superuser)],
     db: Annotated[Session, Depends(get_db)],
 ) -> TenantOut:
-    tenant = Tenant(name=body.name)
+    tenant = Tenant(name=body.name, description=body.description)
     db.add(tenant)
     db.commit()
     db.refresh(tenant)
