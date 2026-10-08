@@ -160,6 +160,20 @@ def test_org_admin_cannot_create_superuser_or_owner(env):
     assert res.status_code in (403, 422)
 
 
+def test_superuser_cannot_create_or_grant_superuser(env):
+    """超管标记对所有人关闭：超级管理员由平台初始化指定（init_db 的 admin），
+    界面与接口都不再授予/变更 —— 连平台超管也不能。"""
+    login(env, 1)
+    res = env.client.post("/users", json={
+        "username": "new_root", "password": "secret123", "is_superuser": True,
+    })
+    assert res.status_code == 403
+    res = env.client.patch("/users/3", json={"is_superuser": True})
+    assert res.status_code == 403
+    res = env.client.patch("/users/3", json={"is_superuser": False})
+    assert res.status_code == 403
+
+
 # ── 改成员：范围与字段双限制 ────────────────────────────────────────────────
 
 

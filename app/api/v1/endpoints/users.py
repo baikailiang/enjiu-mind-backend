@@ -141,16 +141,16 @@ def create_user(
 ) -> UserAdminOut:
     """新建成员。
 
-    平台超管：完整表单（可选组织、可设超管）。
-    组织管理员：**强制建进自己所在的组织**、不可设超管、角色只能选成员或
-    管理员（owner 只能由平台侧授予）——「邀人进组织」就是这一个动作。
+    平台超管：可选归属组织。
+    组织管理员：**强制建进自己所在的组织**、角色只能选成员或管理员（owner 只能
+    由平台侧授予）。超级管理员由初始化脚本指定，界面与接口都不再授予。
     """
+    if body.is_superuser:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="超级管理员由平台初始化指定，不能通过界面创建",
+        )
     if not ctx.is_superuser:
-        if body.is_superuser:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="组织管理员不能创建超级管理员",
-            )
         if body.tenant_role == "owner":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -330,6 +330,13 @@ def update_user(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="调整所属组织与超管标记需要平台管理员",
             )
+    # 超管标记对所有人关闭：超级管理员由平台初始化指定，界面与接口都不再变更
+    # （防止「不能停用自己的账号」那组防线被绕过的同时，也统一了口径）
+    if "is_superuser" in body.model_fields_set:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="超级管理员由平台初始化指定，不能通过界面变更",
+        )
 
     # 防自锁：把自己停用或摘掉超管，在只有一个超管时等于把系统锁死。
     # 拦住之后「至少还有一个超管」这条不变量天然成立，不用再单独数人头。
