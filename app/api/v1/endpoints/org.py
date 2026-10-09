@@ -169,6 +169,93 @@ def create_tenant(
     return TenantOut.model_validate(tenant)
 
 
+@router.delete(
+    "/tenants/{tenant_id}",
+    status_code=204,
+    summary="删除组织（管理员）",
+)
+def delete_tenant(
+    tenant_id: int,
+    user: Annotated[User, Depends(get_current_superuser)],
+    db: Annotated[Session, Depends(get_db)],
+) -> None:
+    """删除一个组织（租户）。**仅平台超管可用，且不可恢复。**
+
+    防误删：组织是所有业务数据的顶层隔离边界，任何下游数据存在都拒绝删除。
+    清理完以下所有依赖后才能删：
+    - 不能是默认组织（`is_default=True`）；
+    - 不能还有成员（`users.tenant_id = ?`）；
+    - 不能还有知识库（`knowledge_bases.tenant_id = ?`）；
+    - 不能还有部门（`org_units.tenant_id = ?`）；
+    - 不能还有工作流（`wf_workflows.tenant_id = ?`）；
+    - 不能还有导入任务（`import_tasks.tenant_id = ?`）。
+    """
+    from app.models.knowledge import KnowledgeBase
+    from app.models.workflow import WfWorkflow
+    from app.models.import_task import KnowledgeImportTask
+
+    tenant = db.get(Tenant, tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=404, detail="组织不存在")
+    if tenant.is_default:
+        raise HTTPException(status_code=400, detail="默认组织不能删除")
+
+    # 6 个下游表的清理检查：任一非空即 409，提示条数让前端好展示
+    blockers: list[str] = []
+
+    member_count = db.scalar(
+        select(func.count()).select_from(User).where(User.tenant_id == tenant_id)
+    ) or 0
+    if member_count > 0:
+        blockers.append(f"还有 {member_count} 个成员")
+
+    kb_count = db.scalar(
+        select(func.count()).select_from(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
+    ) or 0
+    if kb_count > 0:
+        blockers.append(f"还有 {kb_count} 个知识库")
+
+    unit_count = db.scalar(
+        select(func.count()).select_from(OrgUnit).where(OrgUnit.tenant_id == tenant_id)
+    ) or 0
+    if unit_count > 0:
+        blockers.append(f"还有 {unit_count} 个部门")
+
+    wf_count = db.scalar(
+        select(func.count()).select_from(WfWorkflow).where(WfWorkflow.tenant_id == tenant_id)
+    ) or 0
+    if wf_count > 0:
+        blockers.append(f"还有 {wf_count} 个工作流")
+
+    task_count = db.scalar(
+        select(func.count())
+        .select_from(KnowledgeImportTask)
+        .where(KnowledgeImportTask.tenant_id == tenant_id)
+    ) or 0
+    if task_count > 0:
+        blockers.append(f"还有 {task_count} 个导入任务")
+
+    if blockers:
+        raise HTTPException(
+            status_code=409,
+            detail=f"该组织还存在依赖数据，无法删除：{', '.join(blockers)}。请先清理所有成员、知识库、部门、工作流和导入任务。",
+        )
+
+    db.delete(tenant)
+    db.commit()
+
+    # 审计归属用被删组织的 id（审计记录需要 tenant_id，超管自己的 tenant_id
+    # 通常是默认组织，但这次操作属于被删组织的生命周期，归属给它更合理）
+    permission_service.record_audit(
+        db,
+        tenant_id=tenant_id,
+        actor_id=user.id,
+        action="delete_tenant",
+        target=f"tenant:{tenant_id}",
+        detail={"name": tenant.name, "is_default": tenant.is_default},
+    )
+
+
 @router.post("/units", response_model=OrgUnitOut, status_code=201, summary="创建组织（管理员）")
 def create_org_unit(
     body: OrgUnitCreate,
@@ -190,6 +277,53 @@ def create_org_unit(
     db.commit()
     db.refresh(unit)
     return OrgUnitOut.model_validate(unit)
+
+
+@router.delete("/units/{unit_id}", status_code=204, summary="删除部门（管理员）")
+def delete_org_unit(
+    unit_id: int,
+    ctx: OrgAdminDep,
+    db: Annotated[Session, Depends(get_db)],
+) -> None:
+    """删除一个部门。
+
+    为避免误删，有两种情况会**拒绝删除**（409）：
+    - 还有**下级部门**（子部门必须先删，或者先把它们迁走）；
+    - 还有**直接成员**（先把人移出这个部门，再删）。
+
+    权限只给本租户的组织管理员 —— 别家组织的 unit_id 一律 404。
+    """
+    unit = db.get(OrgUnit, unit_id)
+    if unit is None or unit.tenant_id != ctx.tenant_id:
+        raise HTTPException(status_code=404, detail="部门不存在")
+
+    # 1. 有没有下级部门？
+    has_children = db.scalar(
+        select(OrgUnit.id).where(OrgUnit.parent_id == unit_id).limit(1)
+    )
+    if has_children is not None:
+        raise HTTPException(status_code=409, detail="该部门还有下级部门，请先删除或迁移")
+
+    # 2. 有没有直接归属的成员？
+    has_members = db.scalar(
+        select(UserOrgUnit.id).where(UserOrgUnit.org_unit_id == unit_id).limit(1)
+    )
+    if has_members is not None:
+        raise HTTPException(status_code=409, detail="该部门还有成员，请先移出后再删除")
+
+    # 3. 真删：先清 user_org_units，再删 org_units（虽然后面已经判空了，但双保险）
+    for row in db.scalars(
+        select(UserOrgUnit).where(UserOrgUnit.org_unit_id == unit_id)
+    ).all():
+        db.delete(row)
+    db.delete(unit)
+    db.commit()
+
+    permission_service.record_audit(
+        db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id,
+        action="delete_org_unit", target=f"org_unit:{unit_id}",
+        detail={"name": str(unit.name), "unit_type": str(unit.unit_type)},
+    )
 
 
 @router.post("/members", status_code=201, summary="把用户加入组织（管理员）")
@@ -510,6 +644,40 @@ def list_unit_members(
         .order_by(UserOrgUnit.user_id)
     ).all()
     return [{"user_id": int(uid), "username": str(name)} for uid, name in rows]
+
+
+@router.get("/tenant-members", summary="本组织的成员名单（选人候选）")
+def list_org_tenant_members(
+    _: Annotated[User, Depends(get_current_active_user)],
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+) -> list[dict]:
+    """组织架构 / 知识库成员的**选人候选**数据源：本组织成员名单。
+
+    数据源是 `tenant_members`（Tenant.id 体系，成员管理建人时写入的权威表），
+    **不是**工作流模块的 `wf_tenant_members`（那是 WfTenant.id 体系下的
+    工作空间表）—— 两张表拆分后，选人候选若还读旧表，
+    新建的成员永远不出现在下拉里（「没有可添加的成员」就是这么来的）。
+    只返回本组织的 username / user_id，不跨组织泄露。
+    """
+    from app.models.tenant import TenantMember
+
+    rows = db.execute(
+        select(TenantMember, User)
+        .join(User, User.id == TenantMember.user_id)
+        .where(TenantMember.tenant_id == ctx.tenant_id)
+        .order_by(TenantMember.id)
+    ).all()
+    return [
+        {
+            "id": int(m.id),
+            "user_id": int(u.id),
+            "username": str(u.username),
+            "role": str(m.role),
+            "created_at": m.created_at.isoformat() if m.created_at else None,
+        }
+        for m, u in rows
+    ]
 
 @router.get("/permission-audit", summary="权限变更审计（管理员）")
 def list_permission_audit(

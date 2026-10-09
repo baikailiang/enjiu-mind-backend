@@ -249,6 +249,26 @@ def test_org_admin_cannot_remove_membership_of_other_tenant_unit(env):
     assert res.status_code == 404
 
 
+def test_tenant_members_candidates_include_created_member(env):
+    """组织架构/知识库成员的选人候选必须读 tenant_members(成员管理建人的写入目标)。
+
+    回归:候选接口曾读工作流模块的 wf_tenant_members,两表拆分后新建的成员
+    永远不出现在「添加成员」下拉里(「没有可添加的成员」)。
+    """
+    login(env, 2)
+    # 建一个成员(落 tenant_members)
+    created = env.client.post("/users", json={
+        "username": "brand_new", "password": "secret123",
+    })
+    assert created.status_code == 201
+    # 选人候选应包含他
+    res = env.client.get("/org/tenant-members")
+    assert res.status_code == 200
+    names = {m["username"] for m in res.json()}
+    assert "brand_new" in names
+    assert "other_org" not in names  # 只返回本组织
+
+
 def test_org_admin_cannot_list_tenants(env):
     """组织列表是平台运营动作，只对超管开放。"""
     login(env, 2)
