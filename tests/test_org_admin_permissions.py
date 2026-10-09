@@ -26,8 +26,14 @@ from app.api.v1.endpoints import org as org_router
 from app.api.v1.endpoints import users as users_router
 from app.db.base_class import Base
 from app.models.user import User
-from app.models.tenant import OrgUnit, Permission, Role, RolePermission, Tenant
-from app.models.workflow import WfTenantMember
+from app.models.tenant import (
+    OrgUnit,
+    Permission,
+    Role,
+    RolePermission,
+    Tenant,
+    TenantMember,
+)
 
 
 class _AuthState:
@@ -50,10 +56,10 @@ def _make_env():
         db.add(User(id=3, username="member_wang", hashed_password="x", is_active=True, tenant_id=1))
         db.add(User(id=4, username="other_org", hashed_password="x", is_active=True, tenant_id=2))
         db.add(User(id=5, username="orphan", hashed_password="x", is_active=True, tenant_id=1))
-        db.add(WfTenantMember(tenant_id=1, user_id=1, role="owner"))
-        db.add(WfTenantMember(tenant_id=1, user_id=2, role="admin"))
-        db.add(WfTenantMember(tenant_id=1, user_id=3, role="member"))
-        db.add(WfTenantMember(tenant_id=2, user_id=4, role="admin"))
+        db.add(TenantMember(tenant_id=1, user_id=1, role="owner"))
+        db.add(TenantMember(tenant_id=1, user_id=2, role="admin"))
+        db.add(TenantMember(tenant_id=1, user_id=3, role="member"))
+        db.add(TenantMember(tenant_id=2, user_id=4, role="admin"))
         db.add(OrgUnit(id=1, tenant_id=1, unit_type="college", name="信息学院"))
         db.add(OrgUnit(id=2, tenant_id=2, unit_type="college", name="别家学院"))
         db.add(Role(id=1, code="owner", name="所有者", is_builtin=True))
@@ -142,7 +148,7 @@ def test_org_admin_creates_member_into_own_tenant(env):
     assert body["is_superuser"] is False
     # 成员表同步落了（选人下拉能看到他）
     db = env.session()
-    row = db.query(WfTenantMember).filter_by(user_id=body["id"]).one()
+    row = db.query(TenantMember).filter_by(user_id=body["id"]).one()
     assert row.tenant_id == 1 and row.role == "member"
 
 
@@ -158,6 +164,16 @@ def test_org_admin_cannot_create_superuser_or_owner(env):
         "username": "evil_owner", "password": "secret123", "tenant_role": "owner",
     })
     assert res.status_code in (403, 422)
+
+
+def test_org_admin_cannot_create_admin_role_member(env):
+    """组织管理员建人只能给「成员」角色 —— 授予管理员是平台动作。"""
+    login(env, 2)
+    res = env.client.post("/users", json={
+        "username": "evil_admin", "password": "secret123",
+        "tenant_role": "admin",
+    })
+    assert res.status_code == 403
 
 
 def test_superuser_cannot_create_or_grant_superuser(env):

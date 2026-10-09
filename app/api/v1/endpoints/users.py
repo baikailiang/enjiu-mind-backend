@@ -7,14 +7,15 @@
 
 两条设计约定：
 
-1. **「归属租户」一次写两处。** 本项目里「一个人属于哪个租户」有两套记录：
-   `users.tenant_id`（后端权限判定读它）和 `wf_tenant_members`（界面选人下拉读它）。
-   只写一边就会出现「界面选不到人」或「选到了却被后端拒绝」。所以建人 / 改租户
-   两个都写 —— 具体逻辑收在 `user_service` 里，不散落在接口层。
+1. **「归属组织」一次写两处。** 本项目里「一个人属于哪个组织」有两套记录：
+   `users.tenant_id`（后端权限判定读它）和 `tenant_members`（组织内成员自治权，设置页
+   选人下拉、权限判定都读它）。只写一边就会出现「界面选不到人」或「选到了却被后端拒绝」。
+   所以建人 / 改组织两个都写 —— 具体逻辑收在 `user_service` 里，不散落在接口层。
 
-2. **不提供删除用户。** `kb_members` / `grants` / `user_org_units` /
-   `wf_tenant_members` 都按 user_id 引用，物理删人会留下一堆指向空用户的记录。
-   要停用就把 `is_active` 置 false。
+2. **软删除（从系统移除）。** 物理删用户前必须先把他从所有引用里清理掉：
+   `user_org_units` / `kb_members` / `tenant_members` 删掉、`grants`（subject_type='user'）
+   删掉、`knowledge.owner_id` 和 `grants.granted_by`（不可置空）用哨兵值 0 兜底。
+   审计记录 `permission_audit` 保留不动（历史真实性优先）。
 
 写接口全部限超级管理员，关键变更写 `permission_audit`。
 """
@@ -31,9 +32,8 @@ from app.api.deps import (
     get_current_superuser,
     get_db,
 )
-from app.models.tenant import Tenant
+from app.models.tenant import Tenant, TenantMember
 from app.models.user import User
-from app.models.workflow import WfTenantMember
 from app.schemas.user import User as UserSchema
 from app.schemas.user import UserAdminOut, UserCreate, UserUpdate
 from app.services import permission_service, user_service
@@ -78,12 +78,12 @@ def _admin_query():
     """
     effective_tenant = func.coalesce(User.tenant_id, DEFAULT_TENANT_ID)
     return (
-        select(User, Tenant.name, WfTenantMember.role)
+        select(User, Tenant.name, TenantMember.role)
         .outerjoin(Tenant, Tenant.id == effective_tenant)
         .outerjoin(
-            WfTenantMember,
-            (WfTenantMember.user_id == User.id)
-            & (WfTenantMember.tenant_id == effective_tenant),
+            TenantMember,
+            (TenantMember.user_id == User.id)
+            & (TenantMember.tenant_id == effective_tenant),
         )
     )
 
@@ -151,13 +151,15 @@ def create_user(
             detail="超级管理员由平台初始化指定，不能通过界面创建",
         )
     if not ctx.is_superuser:
-        if body.tenant_role == "owner":
+        # 组织管理员建人只能给「成员」角色 —— 授予「管理员/所有者」是平台动作，
+        # 否则邀请者可以造出和自己同级的账号，把组织管出去
+        if body.tenant_role in ("owner", "admin"):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="组织所有者由平台管理员指定",
+                detail="组织管理员新建的成员只能是「成员」角色",
             )
         body.tenant_id = ctx.tenant_id
-        body.tenant_role = body.tenant_role or "member"
+        body.tenant_role = "member"
 
     if user_service.get_by_username(db, body.username):
         raise HTTPException(
@@ -169,6 +171,12 @@ def create_user(
 
     user = user_service.create(db, user_in=body)
 
+    # 查一下组织名，审计里显示名称比 #id 好读
+    tenant_name = None
+    if user.tenant_id is not None:
+        t = db.get(Tenant, user.tenant_id)
+        tenant_name = t.name if t else None
+
     permission_service.record_audit(
         db,
         tenant_id=ctx.tenant_id,
@@ -178,6 +186,7 @@ def create_user(
         detail={
             "username": user.username,
             "tenant_id": user.tenant_id,
+            "tenant_name": tenant_name,
             "is_superuser": user.is_superuser,
         },
     )
@@ -359,12 +368,89 @@ def update_user(
 
     # 只记字段名，不记值 —— 其中可能有 password
     if changed:
+        detail: dict = {"username": user.username, "fields": changed}
+        # 如果改了组织归属，把新组织名塞进去（历史记录里能直接看到）
+        if "tenant_id" in changed and user.tenant_id is not None:
+            t = db.get(Tenant, user.tenant_id)
+            if t is not None:
+                detail["tenant_name"] = t.name
         permission_service.record_audit(
             db,
             tenant_id=ctx.tenant_id,
             actor_id=ctx.user_id,
             action="update_user",
             target=f"user:{user.id}",
-            detail={"username": user.username, "fields": changed},
+            detail=detail,
         )
     return _load_one(db, user.id)
+
+
+@router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT, summary="删除成员（管理员）")
+def delete_user(
+    user_id: int,
+    ctx: OrgAdminDep,
+    db: Annotated[Session, Depends(get_db)],
+) -> None:
+    """从系统移除一个成员。
+
+    **不是 `is_active=false` 的停用** —— 是物理删除：该用户从所有归属里清掉，
+    从 `users` 表移除。**审计记录保留**（历史真实性优先）。
+
+    防误删：
+    - 不能删自己；
+    - 不能删超级管理员（由平台初始化脚本管理，防止锁死系统）。
+
+    外键清理顺序（参考 Experience 2115542）：
+    1. 先清**强依赖表**（user_id 不可置空）→ 删掉这张表里指向该用户的所有行；
+    2. 再清**可置空表**里的引用：knowledge.owner_id 置 NULL、
+       grants.granted_by 用哨兵值 0 兜底（granted_by 定义为 NOT NULL）；
+    3. 最后删 users 主表记录。
+    """
+    from app.models.knowledge import KnowledgeBase
+    from app.models.tenant import Grant, KbMember, UserOrgUnit
+
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
+    _assert_target_in_scope(ctx, user)
+
+    if user.id == ctx.user_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能删除自己")
+    if user.is_superuser:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="超级管理员不能删除")
+
+    # 1. 强依赖表：user_org_units / kb_members / tenant_members / wf_tenant_members
+    #    两张成员表都要清：tenant_members 是设置/权限体系（Tenant.id），
+    #    wf_tenant_members 是 workflow 模块体系（WfTenant.id，自动开个人工作空间时塞的 owner）
+    for row in db.scalars(select(UserOrgUnit).where(UserOrgUnit.user_id == user_id)).all():
+        db.delete(row)
+    for row in db.scalars(select(KbMember).where(KbMember.user_id == user_id)).all():
+        db.delete(row)
+    for row in db.scalars(select(TenantMember).where(TenantMember.user_id == user_id)).all():
+        db.delete(row)
+    from app.models.workflow import WfTenantMember as _WfTenantMember
+    for row in db.scalars(select(_WfTenantMember).where(_WfTenantMember.user_id == user_id)).all():
+        db.delete(row)
+    # grant（subject_type='user' 且 subject_id 指向该用户）—— 这是给这个人的授权，一起删
+    for row in db.scalars(
+        select(Grant).where(Grant.subject_type == "user", Grant.subject_id == user_id)
+    ).all():
+        db.delete(row)
+
+    # 2. 可置空/兜底：知识库 owner 置 NULL；granted_by 用 0 兜底（NOT NULL）
+    for row in db.scalars(select(KnowledgeBase).where(KnowledgeBase.owner_id == user_id)).all():
+        row.owner_id = None
+    db.query(Grant).where(Grant.granted_by == user_id).update({"granted_by": 0})
+
+    # 3. 删主表
+    db.delete(user)
+    db.commit()
+
+    permission_service.record_audit(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        action="delete_user",
+        target=f"user:{user_id}",
+        detail={"username": user.username},
+    )
