@@ -18,15 +18,20 @@ from app.api.v1.endpoints import knowledge as knowledge_router
 from app.core.config import settings
 from app.db.base_class import Base
 from app.models.knowledge import KnowledgeBase
-from app.models.tenant import KbMember
+from app.models.tenant import KbMember, Role, RolePermission
 from app.models.url_source import UrlSource
 from app.models.user import User
 from app.services import permission_service
 
 
 @pytest.fixture()
-def env():
+def env(monkeypatch):
     """Tenant 1（三人：owner/editor/viewer）与 Tenant 2（一人）的隔离环境。"""
+    # .env 默认已切到真实 MinIO；API 测试统一退回本地存储，避免上传打真实对象存储
+    monkeypatch.setattr(settings, "STORAGE_TYPE", "local")
+    from app.services.storage import reset_storage
+
+    reset_storage()
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
                            poolclass=StaticPool)
     SessionFactory = sessionmaker(bind=engine, expire_on_commit=False)
@@ -43,6 +48,18 @@ def env():
                              visibility="PUBLIC_TENANT", owner_id=4))
         db.add(KbMember(kb_id=1, user_id=2, role="editor"))
         db.add(KbMember(kb_id=1, user_id=3, role="viewer"))
+        # kb 域内置角色 + 权限。**必须种**：`add_kb_member` 校验角色时会查 `roles`
+        # 表（内置 + 本租户自定义都合法），夹具不种就一律被判成「角色不存在」→ 400；
+        # 权限也一起种全，让 `can_write_kb` / `can_manage_kb` 走真实查表路径，
+        # 而不是静默回落到 `_BUILTIN_ROLE_PERMISSIONS`（回落掩盖了数据没建好的问题）。
+        for rid, code, name in ((1, "owner", "所有者"), (2, "editor", "可编辑"),
+                                (3, "viewer", "只读")):
+            db.add(Role(id=rid, code=code, name=name, is_builtin=True, scope="kb"))
+        for rid, perms in ((1, ("kb.read", "kb.content.write", "kb.manage")),
+                           (2, ("kb.read", "kb.content.write")),
+                           (3, ("kb.read",))):
+            for perm in perms:
+                db.add(RolePermission(role_id=rid, permission_code=perm))
         db.add(UrlSource(id=11, kb_id=1, root_url="https://a.example.com",
                          config="{}", sync_frequency="manual", enabled=True))
         db.add(UrlSource(id=22, kb_id=2, root_url="https://b.example.com",

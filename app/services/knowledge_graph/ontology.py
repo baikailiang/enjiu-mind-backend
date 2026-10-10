@@ -93,16 +93,19 @@ def _seed_neo4j(graph: Neo4jGraph, tenant_id: int,
             t=tenant_id, **{k: v for k, v in skill.items() if k != "standard"})
         counts["skills"] += 1
         if std_id:
+            # 关系上必须写 tenant_id：读取侧 all_rels 按 r.tenant_id 过滤，
+            # 只写在节点上的话这些边「写得进、读不出」（见 ingestion._ingest_neo4j）
             graph.run(
                 "MATCH (s:IndustryStandard {id: $std, tenant_id: $t}) "
                 "MATCH (r:RequiredSkill {id: $skill, tenant_id: $t}) "
-                "MERGE (s)-[:MANDATES]->(r)",
+                "MERGE (s)-[rel:MANDATES]->(r) SET rel.tenant_id = $t",
                 std=std_id, skill=skill["id"], t=tenant_id)
             counts["rels"] += 1
     for skill_id, role_id in seed_data.SKILL_QUALIFIES_ROLE:
         graph.run(
             "MATCH (r:RequiredSkill {id: $s, tenant_id: $t}) "
-            "MATCH (j:JobRole {id: $j, tenant_id: $t}) MERGE (r)-[:QUALIFIES]->(j)",
+            "MATCH (j:JobRole {id: $j, tenant_id: $t}) "
+            "MERGE (r)-[rel:QUALIFIES]->(j) SET rel.tenant_id = $t",
             s=skill_id, j=role_id, t=tenant_id)
         counts["rels"] += 1
     for index, concept in enumerate(seed_data.SKILL_CONCEPTS):
@@ -117,7 +120,7 @@ def _seed_neo4j(graph: Neo4jGraph, tenant_id: int,
         graph.run(
             "MATCH (c:IndustrySkillConcept {id: $c, tenant_id: $t}) "
             "MATCH (s:IndustryStandard {id: $s, tenant_id: $t}) "
-            "MERGE (c)-[:ALIGNS_WITH]->(s)",
+            "MERGE (c)-[rel:ALIGNS_WITH]->(s) SET rel.tenant_id = $t",
             c=concept_id, s=std_id, t=tenant_id)
         counts["rels"] += 1
     return counts

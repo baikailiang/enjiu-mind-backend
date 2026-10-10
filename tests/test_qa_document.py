@@ -198,17 +198,25 @@ def test_options_from_config_accepts_qa_marker():
 
 
 class _FakeMilvus:
-    """只记下被写入的行，不做真连接。"""
+    """只记下被写入的行，不做真连接。
+
+    签名必须跟 `app.services.milvus_client` 保持一致：集合是按**向量维度**分档
+    的（不同知识库选了不同维度的 embedding 模型，各自写进按维度分开的集合），
+    所以 `ensure_collection` / `delete_by_task` 都多带一个 dim 参数。
+    """
 
     def __init__(self) -> None:
         self.rows: list[dict] = []
         self.deleted: list[str] = []
+        self.ensured_dims: list[int | None] = []
         self.collection = "test_collection"
 
-    def ensure_collection(self):
+    def ensure_collection(self, dim: int | None = None) -> str:
+        self.ensured_dims.append(dim)
         return self.collection
 
-    def delete_by_task(self, task_id: str) -> None:
+    def delete_by_task(self, task_id: str, dim: int | None = None) -> None:
+        # 导入路径知道自己刚写的是哪一档，删除时会把维度一起带上
         self.deleted.append(task_id)
 
     def insert_rows(self, rows: list[dict]) -> int:
@@ -264,6 +272,8 @@ def test_full_chain_from_txt_to_vector_store(tmp_path, fake_pipeline):
 
     assert outcome.chunk_count == 2
     assert fake.deleted == ["task-1"]
+    # 集合按**实际**向量长度分档（假向量是 3 维），不是配置里的维度
+    assert fake.ensured_dims == [3]
     assert [row["text"] for row in fake.rows] == [
         "Q: 整机保修期是多久\nA: 整机 12 个月，主要部件 24 个月。",
         "Q: 怎么退货\nA: 七天无理由退换。",

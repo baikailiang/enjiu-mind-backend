@@ -76,7 +76,12 @@ def build_indexing_pipeline(*, delete_existing: bool = True) -> Pipeline:
 
 
 def request_from_task(task: Any) -> MediaIndexRequest:
-    """把一条导入任务记录（`KnowledgeImportTask`）转成入库请求。"""
+    """把一条导入任务记录（`KnowledgeImportTask`）转成入库请求。
+
+    注意：这条 Haystack 入库流水线已无生产调用（现网走 `import_task_service`），
+    且 `task.source_path` / `task.output_dir` 现在是对象存储 key（`parsed/...`），
+    不再是本地路径——若将来重启此流水线，需先经存储适配器取回本地文件。
+    """
     import json
     from pathlib import Path
 
@@ -206,12 +211,17 @@ def search(
     return [hit_to_dict(doc) for doc in documents]
 
 
-def resolve_llm(db: Optional[Any] = None) -> "vlm_client.VendorConfig":
+def resolve_llm(
+    db: Optional[Any] = None, *, tenant_id: Optional[int] = None
+) -> "vlm_client.VendorConfig":
     """解析 RAG 作答用的大模型配置，返回模型中心那条记录对应的完整厂商配置。
 
     **只认模型中心登记的大语言模型记录**：默认记录优先，其次按 `RAG_LLM_MODEL`
     指定的模型名匹配；接口地址、密钥、模型名都取记录里用户填的值。没有可用记录就
     直接报错，不再回落环境变量 —— 终端用户不可能去配 `.env`，凭据只该来自模型中心。
+
+    `tenant_id` 决定只看哪个组织的记录：本租户的 + 平台级共享的。不传就只认
+    平台级 —— 模型是组织私有资源，取不到上下文时绝不能随手拿到别家那条。
 
     返回 `vlm_client.VendorConfig`（key / label / api_base / model / api_key）：
     生成环节要按地址路由到厂商 SDK，所以除了展示用的 label，密钥也必须一并带出去。
@@ -223,7 +233,10 @@ def resolve_llm(db: Optional[Any] = None) -> "vlm_client.VendorConfig":
             "RAG 作答要读模型中心登记的大语言模型记录，但调用方没有传 db"
         )
     record = ai_model_service.resolve_registered_model(
-        db, MODEL_TYPE_LLM, model_name=settings.RAG_LLM_MODEL.strip() or None
+        db,
+        MODEL_TYPE_LLM,
+        tenant_id=tenant_id,
+        model_name=settings.RAG_LLM_MODEL.strip() or None,
     )
     if record is None:
         raise RuntimeError(
@@ -255,8 +268,13 @@ def build_rag_pipeline(
     DashScope SDK（模型中心给百炼登记的地址是 SDK 原生端点 `.../api/v1`，
     拼 `/chat/completions` 会得到非法 URL），智谱 / 火山走各自 SDK，其余
     OpenAI 兼容厂商才用 Haystack 自带的生成器。
+
+    作答模型按 `kb_id` 所属租户解析：检索是租户隔离的，作答模型也得同一个归属，
+    否则会出现「用甲组织的库检索、拿乙组织的密钥作答」。
     """
-    vendor = resolve_llm(db)
+    vendor = resolve_llm(
+        db, tenant_id=ai_model_service.kb_tenant_id(db, kb_id) if db else None
+    )
 
     pipeline = build_query_pipeline(
         top_k=top_k, kb_id=kb_id, media_types=media_types, content_kinds=content_kinds

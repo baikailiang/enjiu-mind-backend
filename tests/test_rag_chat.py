@@ -249,7 +249,7 @@ def test_rag_stream_happy_path_event_protocol(api_env, monkeypatch):
     monkeypatch.setattr(
         rag_chat_service,
         "resolve_chat_llm",
-        lambda db: LlmConfig("zhipu", "glm-4", "https://x", "k"),
+        lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"),
     )
     _stub_llm(monkeypatch)
 
@@ -323,7 +323,7 @@ def test_rag_stream_llm_failure_sends_error_after_sources(api_env, monkeypatch):
     monkeypatch.setattr(
         rag_chat_service,
         "resolve_chat_llm",
-        lambda db: wf_llm.LlmConfig("zhipu", "glm-4", "https://x", "k"),
+        lambda db, *a, **kw: wf_llm.LlmConfig("zhipu", "glm-4", "https://x", "k"),
     )
 
     async def boom(cfg, messages, **kw):
@@ -343,7 +343,7 @@ def test_rag_stream_missing_llm_record_reports_friendly_error(api_env, monkeypat
         rag_chat_service, "retrieve_hits", lambda query, **kw: [_video_hit()]
     )
 
-    def no_model(db):
+    def no_model(db, *a, **kw):
         raise RuntimeError("模型中心里没有可用的大语言模型")
 
     monkeypatch.setattr(rag_chat_service, "resolve_chat_llm", no_model)

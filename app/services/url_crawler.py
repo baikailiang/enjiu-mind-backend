@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.import_task import KnowledgeImportTask
 from app.models.url_source import UrlPage, UrlSource
-from app.services import document_formats, import_task_service
+from app.services import document_formats, import_task_service, parsed_store
 from app.services import url_config_options as _url_config
 
 log = logging.getLogger(__name__)
@@ -114,20 +114,23 @@ def _attachment_suffix(url: str) -> str:
     return Path(urlsplit(url).path.lower()).suffix
 
 
-def snapshot_dir(source_id: int) -> Path:
-    """某来源的快照目录。写入（crawl）与下载（API）共用同一份路径规则。"""
-    return Path(settings.PARSED_DIR) / f"url_{source_id}" / "snapshots"
+def snapshot_key(source_id: int, content_hash: str) -> str:
+    """某来源快照的对象存储 key。写入（crawl）与下载（API）共用同一份规则。
+
+    快照按内容哈希命名：同一份字节只有一份对象，页面行上存着对应的 hash。
+    """
+    return parsed_store.snapshot_key(source_id, content_hash)
 
 
-def snapshot_file(source_id: int, content_hash: str) -> Path:
-    """快照按内容哈希命名：同一份字节只有一份文件，页面行上存着对应的 hash。"""
-    return snapshot_dir(source_id) / f"{content_hash}.html"
+def snapshot_file(source_id: int, content_hash: str) -> Optional[Path]:
+    """快照的**本地可读**路径（对象存储按需取回）；不存在返回 None。"""
+    return parsed_store.localize(snapshot_key(source_id, content_hash))
 
 
 def snapshot_exists(source_id: int, content_hash: Optional[str]) -> bool:
     if not content_hash:
         return False
-    return snapshot_file(source_id, content_hash).is_file()
+    return parsed_store.exists(snapshot_key(source_id, content_hash))
 
 
 def _attachment_allowed(url: str, config: dict) -> bool:
@@ -353,10 +356,11 @@ class UrlCrawler:
 
     def _save_page_task(self, url: str, depth: int, title: str, markdown: str) -> str:
         task_id = uuid.uuid4().hex
-        output_dir = Path(settings.PARSED_DIR) / f"url_{self.source.id}" / task_id
-        source_path = output_dir / "page.txt"
-        output_dir.mkdir(parents=True, exist_ok=True)
-        source_path.write_text(markdown, encoding="utf-8")
+        # 页面正文（markdown）就是这条任务的「原始文件」，直接写入对象存储；
+        # 解析产物之后也落在同一 prefix 下（见 import_task_service._persist_parsed_artifacts）
+        prefix = parsed_store.url_task_prefix(self.source.id, task_id)
+        source_key = f"{prefix}/page.txt"
+        parsed_store.write_text(source_key, markdown)
         name = title or unquote(urlsplit(url).path.strip("/") or "index")
         import_task_service.create_task(
             self.db,
@@ -365,8 +369,8 @@ class UrlCrawler:
             task_id=task_id,
             filename=f"{name[:180]}.txt",
             file_size=len(markdown.encode("utf-8")),
-            source_path=source_path,
-            output_dir=output_dir,
+            source_path=source_key,
+            output_dir=prefix,
             config=self.source.config,
             url_source_id=self.source.id,
             source_url=url,
@@ -384,10 +388,10 @@ class UrlCrawler:
     def _save_attachment(self, url: str, content: bytes) -> str:
         suffix = _attachment_suffix(url)
         task_id = uuid.uuid4().hex
-        output_dir = Path(settings.PARSED_DIR) / f"url_{self.source.id}" / task_id
-        output_dir.mkdir(parents=True, exist_ok=True)
-        source_path = output_dir / f"attachment{suffix}"
-        source_path.write_bytes(content)
+        # 附件原始字节写入对象存储；解析产物之后落在同一 prefix 下
+        prefix = parsed_store.url_task_prefix(self.source.id, task_id)
+        source_key = f"{prefix}/attachment{suffix}"
+        parsed_store.write_bytes(source_key, content)
         filename = Path(unquote(urlsplit(url).path)).name or f"attachment{suffix}"
         import_task_service.create_task(
             self.db,
@@ -396,8 +400,8 @@ class UrlCrawler:
             task_id=task_id,
             filename=filename[:255],
             file_size=len(content),
-            source_path=source_path,
-            output_dir=output_dir,
+            source_path=source_key,
+            output_dir=prefix,
             config=self.source.config,
             url_source_id=self.source.id,
             source_url=url,
@@ -573,9 +577,11 @@ class UrlCrawler:
                     if not markdown:
                         raise ValueError("网页未提取到正文")
                     if self.config.get("archivedSnapshot"):
-                        target = snapshot_file(self.source.id, digest)
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(content)
+                        parsed_store.write_bytes(
+                            snapshot_key(self.source.id, digest),
+                            content,
+                            content_type="text/html; charset=utf-8",
+                        )
                     task_id = self._save_page_task(final_url, depth, parser.title, markdown)
                     self.result.task_ids.append(task_id)
                     final_page = self._page_record(final_url, depth)

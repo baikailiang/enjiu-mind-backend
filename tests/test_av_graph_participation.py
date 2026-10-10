@@ -8,6 +8,14 @@
 
 本文件锁定：音视频任务不再被短路，转写文本进入图谱抽取流水线；
 enable_kg 能力清单覆盖四种文件模态；无关行为不受影响。
+
+补充（2026-10-08）：后端修好之后功能**端到端仍然不通** —— 前端向导的
+`buildImportConfig` 把 enable_kg / enable_overview 写在了 `hasTextContent`
+（= 文档或图片）分支里，只传音视频时这几个键根本不进 payload，后端
+`_kg_requested()` 读到空值照样不建图。前端已改为按「有文件」门控，
+对应回归测试见 `components/knowledge/add-data-wizard/__tests__/build-import-config.kg.test.ts`。
+本文件另加 `TestTranscriptEntityNameHygiene`，锁定转写正文里的时间戳不会被
+当成实体名的一部分。
 """
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -93,3 +101,45 @@ class TestGlobalEngineHasNoModalityFilter:
             for token in ("is_audio", "is_video", "is_image", "media_type"):
                 assert token not in source, (
                     f"{module.__name__} 出现模态过滤 {token}——全局引擎不应有")
+
+
+class TestTranscriptEntityNameHygiene:
+    """转写文稿的正文形如 `[00:01:23] 说话人：正文`，实体名不能把来源标记带进去。
+
+    提示词里已要求模型忽略时间戳与说话人标签，但那只是「要求」；这里是入库前的
+    确定性兜底——实体名不可能以时间戳开头，剥掉永远不会误伤正常名字。
+    """
+
+    def test_strips_leading_timestamp(self):
+        from app.services.knowledge_graph.ingestion import _norm_name
+
+        assert _norm_name("[00:01:23] 反向传播算法") == "反向传播算法"
+        assert _norm_name("00:01:23 反向传播算法") == "反向传播算法"
+        assert _norm_name("[1:02:03] 数据结构") == "数据结构"
+
+    def test_keeps_normal_names_intact(self):
+        from app.services.knowledge_graph.ingestion import _norm_name
+
+        # 正常文档里的名字不受影响（回归保护）
+        assert _norm_name("《数据结构》") == "数据结构"
+        assert _norm_name("  MySQL 8.0 ") == "MySQL8.0"
+        # 名字中间出现冒号数字不算时间戳前缀，不应被误剥
+        assert _norm_name("第3章:2 线性表") == "第3章:2线性表"
+
+    def test_extraction_pipeline_cleans_transcript_names(self):
+        """端到端：模型若把时间戳带进实体名，清洗阶段要能剥掉。"""
+        from app.services.knowledge_graph.ingestion import _clean_extraction
+
+        out = _clean_extraction({
+            "courses": [{"name": "[00:00:05] 机器学习"}],
+            "knowledge_points": [
+                {"course": "[00:00:05] 机器学习", "name": "[00:12:40] 梯度下降"},
+            ],
+            "practicums": [], "tools": [], "prerequisites": [],
+        })
+        assert out.courses == [
+            {"name": "机器学习", "course_code": "", "credit": None}]
+        # 关系端点跟着一起被清洗，所以能正确落在实体清单内
+        assert out.knowledge_points == [
+            {"course": "机器学习", "name": "梯度下降"}]
+

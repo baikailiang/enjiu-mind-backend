@@ -11,6 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ModelType = Literal["embedding", "llm", "vlm"]
 DeployType = Literal["local", "cloud"]
+Visibility = Literal["PUBLIC_TENANT", "SCOPE", "PRIVATE"]
+
 
 
 def mask_api_key(api_key: str) -> str:
@@ -40,6 +42,13 @@ class AiModelBase(BaseModel):
     enabled: bool = Field(default=True, description="是否启用")
     is_default: bool = Field(default=False, description="是否设为该用途下激活的模型")
     remark: str = Field(default="", max_length=255, description="备注")
+    # 租户内的可见性三档，取值与知识库一致。留空按 PUBLIC_TENANT（本组织公开）处理
+    visibility: Optional[Visibility] = Field(
+        default=None, description="可见性：PUBLIC_TENANT/SCOPE/PRIVATE；留空=本组织公开"
+    )
+    scope_id: Optional[int] = Field(
+        default=None, description="范围组织 ID，仅 visibility=SCOPE 时有意义"
+    )
 
     @field_validator("name", "model_name", "api_base", "vendor", "remark")
     @classmethod
@@ -55,9 +64,19 @@ class AiModelBase(BaseModel):
 
 
 class AiModelCreate(AiModelBase):
-    """新建。云厂商模型必须带密钥，本地部署的可以留空。"""
+    """新建。云厂商模型必须带密钥，本地部署的可以留空。
+
+    **归属由服务端按请求者决定**，不接受从请求体指定 —— 组织管理员一律落本组织，
+    只有平台超管能通过 `share_platform=true` 建平台级（全平台共享）的模型。
+    把归属做成请求参数就等于让任何一个有 `model.create` 的账号都能往别的组织
+    塞一条带自己密钥的模型。
+    """
 
     api_key: str = Field(default="", max_length=512, description="接口密钥")
+    share_platform: bool = Field(
+        default=False,
+        description="仅平台超管有效：true=建成平台级（全平台所有组织共享），false=本组织私有（默认）",
+    )
 
 
 class AiModelUpdate(BaseModel):
@@ -65,6 +84,10 @@ class AiModelUpdate(BaseModel):
 
     同样没有 `dimension`：换了模型名，服务端会按目录重算维度；目录里查不到
     （存量的目录外模型名、未换名）则保留原值。
+
+    也没有 `tenant_id` / `share_platform`：归属在创建时定了就不再改 —— 改归属
+    等于把一条带密钥的记录搬进别的组织（或反向），语义上是「这条模型换主人了」，
+    应该走删除重建，不该是一次普通的字段编辑。
     """
 
     model_config = ConfigDict(protected_namespaces=())
@@ -76,6 +99,9 @@ class AiModelUpdate(BaseModel):
     enabled: Optional[bool] = None
     is_default: Optional[bool] = None
     remark: Optional[str] = Field(default=None, max_length=255)
+    visibility: Optional[Visibility] = None
+    scope_id: Optional[int] = None
+
 
     @field_validator("name", "model_name", "api_base", "remark")
     @classmethod
@@ -107,6 +133,17 @@ class AiModel(BaseModel):
     remark: str
     created_at: datetime
     updated_at: datetime
+    # ── 归属 ────────────────────────────────────────────────────────────────
+    #: 所属租户；0 = 平台级（全平台共享）。界面据此决定要不要显示「平台」徽标
+    tenant_id: int = 0
+    #: "platform"（平台级，只有超管可维护）/ "tenant"（本组织私有）
+    scope: Literal["platform", "tenant"] = "tenant"
+    owner_id: Optional[int] = None
+    visibility: Optional[str] = None
+    scope_id: Optional[int] = None
+    #: 当前请求者能不能改 / 删这一条 —— **归属与权限码都算过**的结果。
+    #: 前端据此渲染按钮，不必自己把「平台级只有超管能改」这条规则再实现一遍。
+    can_manage: bool = False
     # 思考深度能力（只有 llm 类有）。给前端把「调不了」的档位置灰用，
     # 结构见 thinking_params.describe：{adjustable, levels, note}
     thinking: Optional[dict] = None
@@ -114,13 +151,17 @@ class AiModel(BaseModel):
     model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
     @classmethod
-    def from_orm_model(cls, record) -> "AiModel":
-        """从 ORM 记录转响应体，顺手把密钥脱敏。
+    def from_orm_model(cls, record, ctx=None) -> "AiModel":
+        """从 ORM 记录转响应体，顺手把密钥脱敏、把归属摊平成 scope。
 
         顺带带上「思考深度能力」——前端据此把该模型调不了的档位置灰。
         只有 llm 类需要（向量/视觉模型没有思考深度这个概念）。
+
+        `ctx` 是 PermissionContext：给了就按它算 `can_manage`；不给时**一律 False**
+        （安全的默认值，宁可让界面少给几个按钮，也不能因为漏传上下文就把编辑
+        按钮亮给无权限的人）。
         """
-        from app.models.ai_model import MODEL_TYPE_LLM
+        from app.models.ai_model import MODEL_TYPE_LLM, PLATFORM_TENANT_ID
         from app.services import thinking_params
 
         thinking = None
@@ -128,6 +169,8 @@ class AiModel(BaseModel):
             thinking = thinking_params.describe(
                 vendor=record.vendor, model=record.model_name
             )
+        is_platform = int(record.tenant_id or 0) == PLATFORM_TENANT_ID
+        can_manage = bool(ctx.can_manage_model_row(record)) if ctx is not None else False
         return cls(
             id=record.id,
             name=record.name,
@@ -144,8 +187,15 @@ class AiModel(BaseModel):
             remark=record.remark,
             created_at=record.created_at,
             updated_at=record.updated_at,
+            tenant_id=int(record.tenant_id or 0),
+            scope="platform" if is_platform else "tenant",
+            owner_id=getattr(record, "owner_id", None),
+            visibility=getattr(record, "visibility", None),
+            scope_id=getattr(record, "scope_id", None),
+            can_manage=can_manage,
             thinking=thinking,
         )
+
 
 
 class AiModelListResponse(BaseModel):

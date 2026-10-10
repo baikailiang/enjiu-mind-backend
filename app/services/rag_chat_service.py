@@ -240,29 +240,43 @@ def resolve_kb_embedding(db: Session, kb_id: Optional[int]) -> Any:
     return config_from_model(record)
 
 
-def resolve_chat_llm(db: Session, model_id: Optional[int] = None):
+def resolve_chat_llm(
+    db: Session, model_id: Optional[int] = None, *, tenant_id: Optional[int] = None
+):
     """问答作答的大模型：模型中心「深度思考」记录 -> LlmConfig。
 
     默认与 RAG_LLM_MODEL 的匹配规则一致（指定模型名优先，其次默认记录）。
     `model_id` 给定时**优先用那一条** —— 导入向导的知识概览会让用户自己挑
     一个深度思考模型，不走全局默认。
     返回 workflow 引擎的 LlmConfig，直接喂给它的 chat_completion。
+
+    `tenant_id` 决定归属：解析出的记录必须属于该租户或为平台级。调用方拿不到
+    租户时传 None —— 这时只会命中平台级记录，不会落到某个组织的私有模型上。
+    显式指定 `model_id` 的那条路径同样要过归属：不然传一个别组织的 id 就能用
+    对方的接口地址与密钥作答（`ai_models.id` 是自增整数，可以直接枚举）。
     """
     from app.core.workflow_engine.executors.llm import LlmConfig
 
     record = None
     if model_id is not None:
         record = ai_model_service.get_by_id(db, model_id)
-        # 指定的记录可能被删了/停用了：回落到默认记录，不让概览因此失败
+        # 指定的记录可能被删了 / 停用了 / 不属于本租户：回落到默认记录，
+        # 不让概览因此失败，也不让它悄悄跨组织取用
         if record is not None and (
-            record.model_type != MODEL_TYPE_LLM or not record.enabled
+            record.model_type != MODEL_TYPE_LLM
+            or not record.enabled
+            or not ai_model_service.usable_by(record, tenant_id)
         ):
             log.info("知识概览指定的模型不可用（id=%s），回落到默认记录", model_id)
             record = None
     if record is None:
         record = ai_model_service.resolve_registered_model(
-            db, MODEL_TYPE_LLM, model_name=settings.RAG_LLM_MODEL.strip() or None
+            db,
+            MODEL_TYPE_LLM,
+            tenant_id=tenant_id,
+            model_name=settings.RAG_LLM_MODEL.strip() or None,
         )
+
     if record is None:
         raise RuntimeError(
             "模型中心里没有可用的大语言模型：请到「模型中心 → 深度思考」登记一个并设为默认"

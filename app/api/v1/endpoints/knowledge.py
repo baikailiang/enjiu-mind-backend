@@ -61,6 +61,7 @@ from app.schemas.knowledge import (
     KnowledgeBaseListResponse,
     KnowledgeBaseStats,
     KnowledgeBaseUpdate,
+    ReindexResponse,
 )
 from app.schemas.graph import (
     GraphEdgeOut,
@@ -72,9 +73,13 @@ from app.services import (
     ai_model_service,
     artifact_service,
     document_formats,
+    document_indexer,
+    embedding_client,
     import_capabilities,
     import_task_service,
     knowledge_service,
+    milvus_client,
+    parsed_store,
     summary_service,
     thinking_params,
     url_crawler,
@@ -83,6 +88,7 @@ from app.services.storage import StorageUnavailable, build_object_key, get_stora
 from app.tasks.import_tasks import (
     cleanup_deleted_task,
     run_import_task,
+    run_reindex_task,
     run_url_source,
 )
 
@@ -95,12 +101,29 @@ UPLOAD_CHUNK_SIZE = 1024 * 1024
 router = APIRouter(prefix="/knowledge", tags=["知识库"])
 
 
-def _to_schema(kb, doc_count: int, ctx=None) -> KnowledgeBase:
+def _to_schema(
+    kb, doc_count: int, ctx=None, *, needs_reindex: bool = False, db=None
+) -> KnowledgeBase:
     """把 ORM 对象转成响应体：真实文档数覆盖恒为 0 的 doc_count 列，
-    并按当前用户钥匙包填 can_manage（编辑/删除按钮的禁用依据）。"""
-    update = {"doc_count": doc_count}
+    并按当前用户钥匙包填 can_manage / can_write（前端按钮的显隐依据）。
+
+    needs_reindex 只有编辑接口会传 True（改绑了向量模型且库内已有文档），
+    其它读取场景一律 False —— 它是「这次操作的提示」，不是知识库的固有属性。
+
+    can_write 要查成员角色，所以需要 db；不传就留默认 False（调用方都该传）。
+    """
+    update = {"doc_count": doc_count, "needs_reindex": needs_reindex}
     if ctx is not None:
-        update["can_manage"] = ctx.can_manage_row(owner_id=getattr(kb, "owner_id", None))
+        # can_manage / can_write 都要查成员角色，所以需要 db。判定统一走
+        # permission_service，保证「按钮看得见」与「接口放得行」永远同一套规则。
+        # 不传 db 是兜底路径（调用方现在都传）：退回「owner 或超管」的粗判。
+        if db is not None:
+            update["can_manage"] = permission_service.can_manage_kb(db, kb, ctx)
+            update["can_write"] = permission_service.can_write_kb(db, kb, ctx)
+        else:
+            update["can_manage"] = ctx.can_manage_row(
+                owner_id=getattr(kb, "owner_id", None)
+            )
     return KnowledgeBase.model_validate(kb).model_copy(update=update)
 
 
@@ -214,7 +237,7 @@ def list_knowledge_bases(
     )
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id for kb in items])
     return KnowledgeBaseListResponse(
-        items=[_to_schema(kb, doc_counts.get(kb.id, 0), ctx) for kb in items],
+        items=[_to_schema(kb, doc_counts.get(kb.id, 0), ctx, db=db) for kb in items],
         total=total,
     )
 
@@ -242,7 +265,7 @@ def create_knowledge_base(
             detail="指定组织可见时必须选择范围组织（scope_id）",
         )
     try:
-        kb = knowledge_service.create(db, kb_in=kb_in)
+        kb = knowledge_service.create(db, kb_in=kb_in, tenant_id=ctx.tenant_id)
     except ai_model_service.ModelValidationError as exc:
         # 向量模型必选、且必须是启用中的向量模型（见 _validate_embedding_model）
         raise HTTPException(
@@ -257,7 +280,7 @@ def create_knowledge_base(
     db.commit()
     db.refresh(kb)
     # 刚创建，还没有任何文档
-    return _to_schema(kb, 0, ctx)
+    return _to_schema(kb, 0, ctx, db=db)
 
 
 @router.get(
@@ -301,7 +324,7 @@ def get_knowledge_base(
 ) -> KnowledgeBase:
     kb = _kb_or_404(db, kb_id, ctx)
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id])
-    return _to_schema(kb, doc_counts.get(kb.id, 0), ctx)
+    return _to_schema(kb, doc_counts.get(kb.id, 0), ctx, db=db)
 
 
 @router.get(
@@ -348,11 +371,17 @@ def update_knowledge_base(
     ctx: PermissionDep,
 ) -> KnowledgeBase:
     kb = _kb_or_404(db, kb_id, ctx)
-    if not ctx.can_manage_row(owner_id=kb.owner_id):
+    # 管理权限统一走 can_manage_kb（判别 kb.manage），与「成员管理」端点同一套规则：
+    # 所有者 / 超管放行。原先这里用 can_manage_row（只看 owner_id），两者在当前
+    # 判定链下等价，但各写各的 —— 一旦 kb_write_role 将来认出自定义库角色，
+    # 就会出现「按钮看得见、接口不放行」这类不一致。
+    if not permission_service.can_manage_kb(db, kb, ctx):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限"
         )
     _reject_duplicate_name(db, kb_in.name, exclude_id=kb_id)
+    # 记下旧模型：update 之后 ORM 对象上就是新值了，重建必要性要靠它来判
+    previous_model_id = kb.embedding_model_id
     try:
         kb = knowledge_service.update(db, kb, kb_in)
     except ai_model_service.ModelValidationError as exc:
@@ -361,7 +390,16 @@ def update_knowledge_base(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id])
-    return _to_schema(kb, doc_counts.get(kb.id, 0), ctx)
+    # 换了向量模型且库内已有文档 → 告诉前端「需要重建索引」，由它弹确认
+    return _to_schema(
+        kb,
+        doc_counts.get(kb.id, 0),
+        ctx,
+        db=db,
+        needs_reindex=knowledge_service.needs_reindex_after_update(
+            db, kb, previous_model_id=previous_model_id
+        ),
+    )
 
 
 @router.delete(
@@ -376,11 +414,130 @@ def delete_knowledge_base(
     ctx: PermissionDep,
 ) -> None:
     kb = _kb_or_404(db, kb_id, ctx)
-    if not ctx.can_manage_row(owner_id=kb.owner_id):
+    # 管理权限统一走 can_manage_kb（判别 kb.manage），与「成员管理」端点同一套规则：
+    # 所有者 / 超管放行。原先这里用 can_manage_row（只看 owner_id），两者在当前
+    # 判定链下等价，但各写各的 —— 一旦 kb_write_role 将来认出自定义库角色，
+    # 就会出现「按钮看得见、接口不放行」这类不一致。
+    if not permission_service.can_manage_kb(db, kb, ctx):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限"
         )
     knowledge_service.delete(db, kb)
+
+
+@router.post(
+    "/{kb_id}/reindex",
+    response_model=ReindexResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="按知识库重建索引（用当前向量模型重新向量化）",
+)
+def reindex_knowledge_base(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> ReindexResponse:
+    """把该库下所有已成功导入的**文档 / 图片**用当前向量模型重新向量化一遍。
+
+    为什么需要它：知识库可以随时改绑向量模型，而向量库里不记录向量出自哪个模型，
+    换模型后存量向量与新查询不在同一向量空间 —— 同维度换模型时检索质量**静默**崩溃，
+    异维度换模型时旧文档直接搜不到。重建就是「按新模型把存量重算一遍」。
+
+    ⚠️ **整库一次性重建**：重建期间检索结果不完整（异维度时旧集合不再被查询），
+    所以这里一次性登记并投递整批，不做「逐个文档慢慢来」。
+
+    ⚠️ **音视频不在本次范围内**：其分段时间轴只存在于解析期的内存里、不落库，
+    无法轻量重建。响应里的 `skipped_media` 会带上被跳过的数量，
+    前端需据此明示「音视频资料需重新上传或等待二期支持」，避免用户以为重建过了。
+    """
+    kb = _kb_or_404(db, kb_id, ctx)
+    # 管理权限统一走 can_manage_kb（判别 kb.manage），与「成员管理」端点同一套规则：
+    # 所有者 / 超管放行。原先这里用 can_manage_row（只看 owner_id），两者在当前
+    # 判定链下等价，但各写各的 —— 一旦 kb_write_role 将来认出自定义库角色，
+    # 就会出现「按钮看得见、接口不放行」这类不一致。
+    if not permission_service.can_manage_kb(db, kb, ctx):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限"
+        )
+    # 同一知识库不允许两个重建批次并行：它们会互相删写同一批 task_id 的向量
+    if import_task_service.has_running_reindex(db, kb_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该知识库已有重建任务在执行，请等它结束后再试",
+        )
+
+    # 前置校验：向量模型可用 + 向量化链路就绪 —— 别建完任务才失败
+    model = ai_model_service.resolve_kb_embedding_model(db, kb_id)
+    if model is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="该知识库没有可用的向量模型，请先到「模型中心 → 向量模型」"
+            "登记一个并设为默认",
+        )
+    embedding_config = embedding_client.config_from_model(model)
+    if not (
+        document_indexer.is_configured(embedding_config)
+        and milvus_client.is_configured()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="向量化链路未就绪（向量模型或向量库未配置），无法重建索引",
+        )
+
+    try:
+        plan = import_task_service.reindex_knowledge_base(db, kb_id)
+    except import_task_service.ReindexError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    dispatched = 0
+    for task_id in plan.task_ids:
+        try:
+            run_reindex_task.delay(task_id)
+            dispatched += 1
+        except Exception:  # noqa: BLE001 - 队列不可用时如实反馈，不静默丢任务
+            log.exception("重建索引任务投递失败：task_id=%s", task_id)
+            task = import_task_service.get_by_task_id(db, task_id)
+            if task is not None:
+                import_task_service.mark_failed(
+                    db, task, "任务投递失败：消息队列不可用"
+                )
+    if plan.task_ids and dispatched == 0:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="任务队列不可用，请稍后重试或联系管理员检查 Redis / Celery worker",
+        )
+
+    log.info(
+        "[重建索引] 已受理 kb_id=%s batch=%s 投递=%s 跳过音视频=%s",
+        kb_id, plan.batch_id, dispatched, plan.skipped_media,
+    )
+    return ReindexResponse(
+        batch_id=plan.batch_id,
+        total=len(plan.task_ids),
+        dispatched=dispatched,
+        skipped_media=plan.skipped_media,
+    )
+
+
+@router.get(
+    "/{kb_id}/reindex/status",
+    response_model=ImportBatchSummary,
+    summary="查询重建索引批次进度",
+)
+def get_reindex_status(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    batch_id: str = Query(..., description="重建批次标识（reindex 接口返回的 batch_id）"),
+) -> ImportBatchSummary:
+    """复用导入批次汇总：重建任务与导入任务同表同状态机，聚合口径完全一致。"""
+    _kb_or_404(db, kb_id, ctx)
+    return ImportBatchSummary.model_validate(
+        import_task_service.get_batch_summary(db, kb_id, batch_id)
+    )
 
 
 @router.post(
@@ -499,9 +656,6 @@ def import_knowledge_documents(
             batch_id=batch_id,
         )
 
-    parsed_base = Path(settings.PARSED_DIR) / f"kb_{kb_id}"
-    parsed_base.mkdir(parents=True, exist_ok=True)
-
     # 存储适配器：local（默认）/ minio 由 STORAGE_TYPE 决定，业务无感知。
     # MinIO 不可用时明确 503（不静默降级，避免数据落错位置）
     try:
@@ -573,7 +727,8 @@ def import_knowledge_documents(
                     filename=filename,
                     file_size=file_size,
                     source_path=source_path,
-                    output_dir=parsed_base / task_id,
+                    # 解析产物前缀（对象节点 key）：worker 解析完整目录上传到这里
+                    output_dir=parsed_store.task_prefix(kb_id=kb_id, task_id=task_id),
                     config=file_config_json,
                     tenant_id=ctx.tenant_id,
                     owner_id=user.id,
@@ -944,7 +1099,10 @@ def get_url_page_snapshot(
         raise HTTPException(status_code=404, detail="URL 页面不存在")
     if not url_crawler.snapshot_exists(source_id, page.content_hash):
         raise HTTPException(status_code=404, detail="该页面没有已保存的快照")
+    # 快照在对象存储里：snapshot_file 会按需取回本地，取不到按 404 处理
     snapshot = url_crawler.snapshot_file(source_id, page.content_hash)
+    if snapshot is None:
+        raise HTTPException(status_code=404, detail="该页面没有已保存的快照")
     headers = {"Content-Security-Policy": "sandbox"}
     if download:
         headers["Content-Disposition"] = f'attachment; filename="snapshot-{page.id}.html"'
@@ -1105,6 +1263,16 @@ def generate_import_task_artifact(
         raise HTTPException(status_code=400, detail=f"未知的产物类型：{kind}")
     task = _task_or_404(db, kb_id, task_id, ctx)
 
+    # 生成产物是内容写动作（要花大模型 Token），只读成员不能触发。
+    # _task_or_404 只校验「可见」，这里补上「可写」，否则 viewer 能靠烧 Token
+    # 把库里的文档全生成一遍总结。
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_write_kb(db, kb, ctx):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="没有该知识库的编辑权限，无法生成内容",
+        )
+
     # 幂等：生成过就直接回缓存。重复点、多端同时点，都只花一次 Token
     cached = artifact_service.read_cached(task, kind)
     if cached is not None:
@@ -1124,6 +1292,7 @@ def generate_import_task_artifact(
         filename=task.filename,
         markdown=markdown_text,
         kind=kind,
+        tenant_id=ctx.tenant_id,
     )
     if outcome.status == summary_service.SUMMARY_STATUS_BUILT:
         artifact_service.store_artifact(task, outcome)
@@ -1173,6 +1342,14 @@ async def stream_import_task_artifact(
         raise HTTPException(status_code=400, detail=f"未知的产物类型：{kind}")
     task = _task_or_404(db, kb_id, task_id, ctx)
 
+    # 同同步版：流式生成同样烧 Token，只读成员不能触发（判定要在进流之前做完）。
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_write_kb(db, kb, ctx):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="没有该知识库的编辑权限，无法生成内容",
+        )
+
     cached = artifact_service.read_cached(task, kind)
     log.info(
         "[产物] 收到流式生成请求 task_id=%s kind=%s 文件=%s 命中缓存=%s",
@@ -1217,7 +1394,9 @@ async def stream_import_task_artifact(
         )
 
     try:
-        llm = artifact_service.resolve_llm(db, options.model_id)
+        llm = artifact_service.resolve_llm(
+            db, options.model_id, tenant_id=ctx.tenant_id
+        )
     except Exception as exc:  # noqa: BLE001 - 模型未配置属环境未就绪
         message = f"未生成：{exc}"
 
@@ -1448,6 +1627,9 @@ def get_import_task_graph(
 ) -> TaskGraphResponse:
     """一份文档抽取出的实体与关系，供前端可视化预览。
 
+    节点 = 本任务抽取出的实体 + 这些实体关系指向的静态本体概念（对齐桥梁的另一端，
+    否则 RESOLVED_TO 会因为没有端点而被前端丢掉）。
+
     未开启图谱构建或还没抽完的任务返回空图（nodes/edges 为空数组），
     kg 字段带任务结果里的图谱摘要（状态/数量/失败原因）。
     """
@@ -1457,18 +1639,10 @@ def get_import_task_graph(
 
     try:
         graph = get_graph()
-        # 只返回该任务 provenance 引入的节点与关系（props.task_id 标记）
-        nodes = [
-            GraphNodeOut(uid=f"{n['label']}:{n['id']}", label=n["label"],
-                         name=str(n.get("name") or n["id"]),
-                         properties={k: v for k, v in n.items()
-                                     if k not in ("label", "id", "embedding")})
-            for n in graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
-            if n.get("task_id") == task.task_id
-        ]
-        node_uids = {f"{n['label']}:{n['id']}" for n in
-                     graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
-                     if n.get("task_id") == task.task_id}
+        all_nodes = graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
+        # 本任务 provenance 引入的节点（props.task_id 标记）
+        task_nodes = [n for n in all_nodes if n.get("task_id") == task.task_id]
+        node_uids = {f"{n['label']}:{n['id']}" for n in task_nodes}
         edges = [
             GraphEdgeOut(source=e["source"], target=e["target"], type=e["type"],
                          properties={k: v for k, v in e.items()
@@ -1476,6 +1650,22 @@ def get_import_task_graph(
             for e in graph.all_rels(tenant_id=ctx.tenant_id, limit=2000)
             if e.get("task_id") == task.task_id
             or (e["source"] in node_uids and e["target"] in node_uids)
+        ]
+        # 边的另一端也必须给出来：对齐关系（RESOLVED_TO）指向的是静态本体概念，
+        # 而本体节点不带 task_id（写入时只 MATCH 不 SET），只按 task_id 挑节点会把
+        # 它们漏掉。端点缺失的边在前端会被 ReactFlow **静默丢弃** ——
+        # 表现就是「接口说有 N 条关系，画布上却少几条」，用户永远看不到对标那一层。
+        referenced = {e.source for e in edges} | {e.target for e in edges}
+        extra_uids = referenced - node_uids
+        graph_nodes = task_nodes + [
+            n for n in all_nodes if f"{n['label']}:{n['id']}" in extra_uids
+        ]
+        nodes = [
+            GraphNodeOut(uid=f"{n['label']}:{n['id']}", label=n["label"],
+                         name=str(n.get("name") or n["id"]),
+                         properties={k: v for k, v in n.items()
+                                     if k not in ("label", "id", "embedding")})
+            for n in graph_nodes
         ]
     except GraphError as exc:
         raise HTTPException(status_code=503, detail=f"图存储暂不可用：{exc}") from exc
@@ -1618,9 +1808,11 @@ def delete_knowledge_import_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="导入任务不存在",
         )
-    # 删除是管理动作：本人上传的或库的管理员（owner / 超级管理员）
+    # 删除导入记录是**内容写**动作：库的编辑者可以清理库内内容，
+    # 本人上传的那条也允许删（含角色被降级成只读的老用户）。
+    # viewer 两者都不满足 —— 只读角色不该能删任何记录。
     if not (
-        ctx.can_manage_row(owner_id=kb.owner_id)
+        permission_service.can_write_kb(db, kb, ctx)
         or getattr(task, "owner_id", None) == ctx.user_id
     ):
         raise HTTPException(
@@ -1741,6 +1933,17 @@ def add_kb_member(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
     from app.models.tenant import KbMember, Role
 
+    # 创建者天然拥有全部权限（has_kb_permission 里 owner_id 一票通过），不该再作为
+    # 成员被显式授权：加进来只会让成员列表多出一个「可改角色 / 可移除」的伪成员，
+    # 而他的权限其实来自 owner_id、跟这条记录毫无关系 —— 自相矛盾且误导。
+    # 放在角色校验之前：这是「这个人该不该被加」的前置判断，与角色合不合法无关。
+    # 前端选人下拉已排除他，这里是后端防线（防直接调接口）。
+    if getattr(kb, "owner_id", None) is not None and body.user_id == kb.owner_id:
+        raise HTTPException(
+            status_code=400,
+            detail="该用户是知识库创建者，天然拥有全部权限，无需添加为成员",
+        )
+
     # 角色校验改成查表：内置角色 + 本租户自定义角色都合法。
     # 原来只认写死的 KB_ROLE_VALUES（editor/viewer），自定义角色加不进来。
     role_row = db.scalar(
@@ -1751,6 +1954,10 @@ def add_kb_member(
     )
     if role_row is None:
         raise HTTPException(status_code=400, detail=f"角色「{body.role}」不存在或不属于本组织")
+    # 作用域校验：知识库成员只能用 kb 域角色（org 域角色只承载 model.*，
+    # 授到知识库上是死权限，必须挡住）
+    if str(getattr(role_row, "scope", "kb") or "kb") != "kb":
+        raise HTTPException(status_code=400, detail="该角色不属于知识库作用域")
     if db.get(User, body.user_id) is None:
         raise HTTPException(status_code=404, detail="用户不存在")
     # 跨租户防线：成员必须与本库同租户

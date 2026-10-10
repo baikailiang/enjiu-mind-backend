@@ -62,6 +62,7 @@ class QuestionClassifierExecutor(NodeExecutor):
             api_key=str(ctx.get("api_key") or ""),
             model_type=str(ctx.get("model_type") or ""),
             node_id=ctx.node.id,
+            tenant_id=ctx.tenant_id,
         )
         try:
             temperature = float(ctx.get("temperature") or 0.0)

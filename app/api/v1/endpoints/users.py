@@ -14,7 +14,9 @@
 
 2. **软删除（从系统移除）。** 物理删用户前必须先把他从所有引用里清理掉：
    `user_org_units` / `kb_members` / `tenant_members` 删掉、`grants`（subject_type='user'）
-   删掉、`knowledge.owner_id` 和 `grants.granted_by`（不可置空）用哨兵值 0 兜底。
+   删掉、`knowledge.owner_id` **转交**给本组织所有者（`grants.granted_by` 用哨兵值 0
+   兜底，它定义为 NOT NULL）。`owner_id` 不能置空 —— 置空会把该库对所有人锁死，
+   连加成员自救都做不到（见 `_kb_owner_successor`）。
    审计记录 `permission_audit` 保留不动（历史真实性优先）。
 
 写接口全部限超级管理员，关键变更写 `permission_audit`。
@@ -67,6 +69,36 @@ def _assert_target_in_scope(ctx, user: User) -> None:
         )
 
 
+def _kb_owner_successor(
+    db: Session, *, tenant_id: int, actor_id: int, exclude_user_id: int
+) -> int:
+    """删除成员时，他名下知识库的接手人。**永远返回一个真实用户 id，不返回空。**
+
+    顺序：本组织所有者（`tenant_members.role='owner'`，取 id 最小的那个）→
+    执行删除的管理员。
+
+    为什么优先给组织所有者：知识库的所有权语义是「谁建的库谁说了算」，
+    建库人离开后把它交给组织的负责人，比交给「恰好点了删除的那个管理员」
+    更稳定、也更好追责。两者都会写进 `permission_audit`。
+
+    为什么兜底给执行人：这个端点由组织管理员守卫（`OrgAdminDep`），执行人一定
+    是组织所有者 / 管理员或平台超管，所以兜底值必然存在 —— 这一步保证
+    `knowledge_bases.owner_id` 不会被写成 NULL（写 NULL 就等于把库锁死）。
+    """
+    owner_id = db.scalar(
+        select(TenantMember.user_id)
+        .where(
+            TenantMember.tenant_id == tenant_id,
+            TenantMember.role == "owner",
+            # 被删的人可能正是组织所有者：第一步已经清掉他的成员行，这里再显式排除
+            TenantMember.user_id != exclude_user_id,
+        )
+        .order_by(TenantMember.user_id)
+        .limit(1)
+    )
+    return int(owner_id) if owner_id is not None else int(actor_id)
+
+
 def _admin_query():
     """用户 + 租户名 + 租户内角色 的一条查询。
 
@@ -78,7 +110,7 @@ def _admin_query():
     """
     effective_tenant = func.coalesce(User.tenant_id, DEFAULT_TENANT_ID)
     return (
-        select(User, Tenant.name, TenantMember.role)
+        select(User, Tenant.name, TenantMember.role, TenantMember.org_role_code)
         .outerjoin(Tenant, Tenant.id == effective_tenant)
         .outerjoin(
             TenantMember,
@@ -90,11 +122,12 @@ def _admin_query():
 
 def _rows_to_out(rows) -> List[UserAdminOut]:
     items: List[UserAdminOut] = []
-    for user, tenant_name, tenant_role in rows:
+    for user, tenant_name, tenant_role, org_role_code in rows:
         item = UserAdminOut.model_validate(user)
-        # tenant_name / tenant_role 不是 users 表的列，是 join 查出来的，手动填
+        # tenant_name / tenant_role / org_role_code 不是 users 表的列，是 join 查出来的，手动填
         item.tenant_name = tenant_name
         item.tenant_role = tenant_role
+        item.org_role_code = org_role_code
         items.append(item)
     return items
 
@@ -402,8 +435,9 @@ def delete_user(
 
     外键清理顺序（参考 Experience 2115542）：
     1. 先清**强依赖表**（user_id 不可置空）→ 删掉这张表里指向该用户的所有行；
-    2. 再清**可置空表**里的引用：knowledge.owner_id 置 NULL、
-       grants.granted_by 用哨兵值 0 兜底（granted_by 定义为 NOT NULL）；
+    2. 再清**可转交 / 可兜底**的引用：`knowledge.owner_id` **转交**给本组织所有者
+       （没有所有者则转交给执行删除的管理员），`grants.granted_by` 用哨兵值 0
+       兜底（granted_by 定义为 NOT NULL）；
     3. 最后删 users 主表记录。
     """
     from app.models.knowledge import KnowledgeBase
@@ -437,9 +471,27 @@ def delete_user(
     ).all():
         db.delete(row)
 
-    # 2. 可置空/兜底：知识库 owner 置 NULL；granted_by 用 0 兜底（NOT NULL）
-    for row in db.scalars(select(KnowledgeBase).where(KnowledgeBase.owner_id == user_id)).all():
-        row.owner_id = None
+    # 2. 可转交 / 可兜底。
+    #    ⚠️ 知识库所有权**必须转交，不能置空**：`owner_id` 是「自己人」的唯一凭据
+    #    （见 permission_service.can_write_kb / can_manage_kb）。置空会让这个库对
+    #    所有人永久只读 —— 而且加成员同样要 can_manage_kb，组织里没人能把它救回来。
+    #    实际表现就是「自己建的库突然不能导入知识了」。这里按库所在组织解析接手人。
+    owned_kbs = list(
+        db.scalars(select(KnowledgeBase).where(KnowledgeBase.owner_id == user_id)).all()
+    )
+    if owned_kbs:
+        successor: dict[int, int] = {}
+        for kb in owned_kbs:
+            tenant_id = int(kb.tenant_id or DEFAULT_TENANT_ID)
+            if tenant_id not in successor:
+                successor[tenant_id] = _kb_owner_successor(
+                    db,
+                    tenant_id=tenant_id,
+                    actor_id=int(ctx.user_id),
+                    exclude_user_id=user_id,
+                )
+            kb.owner_id = successor[tenant_id]
+    #    granted_by 定义为 NOT NULL，用哨兵值 0 兜底
     db.query(Grant).where(Grant.granted_by == user_id).update({"granted_by": 0})
 
     # 3. 删主表
@@ -452,5 +504,10 @@ def delete_user(
         actor_id=ctx.user_id,
         action="delete_user",
         target=f"user:{user_id}",
-        detail={"username": user.username},
+        detail={
+            "username": user.username,
+            # 把「知识库转交给了谁」写进审计：事后有人问「库怎么到他名下」才有据可查
+            "kb_transferred": len(owned_kbs),
+            "kb_successor": sorted(set(successor.values())) if owned_kbs else [],
+        },
     )

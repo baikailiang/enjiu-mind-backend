@@ -68,6 +68,7 @@ def resolve_llm_config(
     api_key: str = "",
     model_type: str = "",
     node_id: str = "",
+    tenant_id: Optional[int] = None,
 ) -> LlmConfig:
     """解析 LLM 连接配置并快速失败（错误码 LLM_CONFIG_ERROR）。
 
@@ -86,7 +87,9 @@ def resolve_llm_config(
     # 匹配不上就回落环境变量，不做模糊兜底 —— 拿别家厂商的密钥调别家的端点，
     # 只会产出更难懂的报错。
     if model_type and (not api_key or not api_base):
-        center = _center_model_config(provider, model, model_type.strip().lower())
+        center = _center_model_config(
+            provider, model, model_type.strip().lower(), tenant_id
+        )
         if center:
             api_base = api_base or center[0]
             api_key = api_key or center[1]
@@ -115,20 +118,34 @@ def resolve_llm_config(
     return LlmConfig(provider=provider, model=model, api_base=api_base, api_key=api_key)
 
 
-def _center_model_config(provider: str, model: str, model_type: str) -> Optional[tuple[str, str]]:
+def _center_model_config(
+    provider: str, model: str, model_type: str, tenant_id: Optional[int] = None
+) -> Optional[tuple[str, str]]:
     """从模型中心（ai_models 表）按「用途 + 厂商 + 模型名」严格匹配一条启用记录。
 
     返回 (api_base, api_key)；查无记录 / 数据库不可用一律返回 None，由调用方
     回落到环境变量兜底。DB 依赖惰性导入，保持本模块与引擎其余部分一样轻
     （与 knowledge.py 执行器里的 SessionLocal 用法同一套约定）。
+
+    **归属**：只看本租户的 + 平台级共享的。`tenant_id` 为 None 时只认平台级 ——
+    这里查不到会回落环境变量，代价只是「没接上模型中心」，而查错了的代价是
+    拿别的组织登记的密钥去调别人的端点，两害相权取其轻。
     """
     try:
-        from sqlalchemy import select
+        from sqlalchemy import or_, select
 
         from app.db.session import SessionLocal
-        from app.models.ai_model import AiModel
+        from app.models.ai_model import PLATFORM_TENANT_ID, AiModel
     except Exception:  # noqa: BLE001 - 依赖缺失时与查无记录同样处理
         return None
+    scope = (
+        AiModel.tenant_id == PLATFORM_TENANT_ID
+        if tenant_id is None
+        else or_(
+            AiModel.tenant_id == int(tenant_id),
+            AiModel.tenant_id == PLATFORM_TENANT_ID,
+        )
+    )
     try:
         with SessionLocal() as db:  # type: ignore[call-arg]
             record = db.scalar(
@@ -137,6 +154,7 @@ def _center_model_config(provider: str, model: str, model_type: str) -> Optional
                     AiModel.vendor == provider,
                     AiModel.model_name == model,
                     AiModel.enabled.is_(True),
+                    scope,
                 )
             )
     except Exception:  # noqa: BLE001 - 查询失败回落环境变量，不打断执行链路
@@ -144,6 +162,7 @@ def _center_model_config(provider: str, model: str, model_type: str) -> Optional
     if record is None or not str(getattr(record, "api_key", "") or "").strip():
         return None
     return str(record.api_base or ""), str(record.api_key)
+
 
 
 async def chat_completion(
@@ -386,6 +405,7 @@ class LlmExecutor(NodeExecutor):
             api_key=str(ctx.get("api_key") or ""),
             model_type=str(ctx.get("model_type") or ""),
             node_id=ctx.node.id,
+            tenant_id=ctx.tenant_id,
         )
         # 2. 解析提示词中的变量引用
         config = ctx.resolve_config(

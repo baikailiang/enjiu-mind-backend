@@ -325,7 +325,7 @@ class TestReasoning:
         """无可用 LLM：degraded=true、answer=None、接口语义完整。"""
         _seeded_graph(mock_graph, monkeypatch)
 
-        def no_model(db):
+        def no_model(db, *a, **kw):
             raise RuntimeError("模型中心里没有可用的大语言模型")
 
         from app.services import rag_chat_service
@@ -345,7 +345,7 @@ class TestReasoning:
 
         monkeypatch.setattr(
             "app.services.rag_chat_service.resolve_chat_llm",
-            lambda db: LlmConfig("zhipu", "glm-4", "https://x", "k"))
+            lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"))
 
         async def fake_chat(cfg, messages, **kw):
             return "【已有基线】…【技能差距】…【工具脱节】…【弥补方案】…", None, "stop"
@@ -400,3 +400,257 @@ class TestRealNeo4j:
             graph.run(
                 "MATCH (n) WHERE n.tenant_id = $t DETACH DELETE n", t=test_tenant)
             graph.close()
+
+
+# ═════════ 真 Neo4j 回归：写入必须能被「带租户过滤」的读路径读回来 ═════════
+#
+# 背景（2026-10-08 测评）：Neo4j 路径曾漏写两个属性，而 Mock 路径是对的 ——
+#   1. 关系上没写 tenant_id → `all_rels` 按 r.tenant_id 过滤，边「写得进读不出」，
+#      实测「库里有 410 条关系，接口返回 0 条」，前端只能看到孤立的点；
+#   2. 节点上没写 task_id → 任务级图谱接口按 n.task_id 挑节点，一个都挑不出来。
+# 只跑 Mock 的用例永远发现不了这两条，所以这里必须在真 Neo4j 上、且**走应用侧
+# 的读路径**（all_nodes / all_rels，而不是原生 Cypher）来验。
+
+
+class TestRealNeo4jReadPaths:
+    """真 Neo4j：写入的节点与关系都要能被 all_nodes / all_rels 读回来。"""
+
+    TENANT = 993
+    KB_ID = 993
+    # 静态本体 id 是全局的（唯一约束 `REQUIRE n.id IS UNIQUE` 建在 id 上、
+    # 不含 tenant_id），第二个租户根本灌不进去（实测 ConstraintValidationFailed），
+    # 所以本体相关用例只能落在已经灌过本体的那个租户上
+    ONTOLOGY_TENANT = 1
+
+    @pytest.fixture
+    def neo4j_graph(self):
+        import os
+
+        from app.services.knowledge_graph.store import GraphUnavailable, Neo4jGraph
+
+        uri = os.environ.get("TEST_NEO4J_URI", "bolt://106.75.245.188:7687")
+        password = os.environ.get("TEST_NEO4J_PASSWORD", "123456@bkl")
+        try:
+            graph = Neo4jGraph(uri=uri, user="neo4j", password=password)
+        except GraphUnavailable as exc:
+            pytest.skip(f"测试 Neo4j 不可达：{exc}")
+        try:
+            yield graph
+        finally:
+            graph.run(
+                "MATCH (n {tenant_id: $t}) DETACH DELETE n", t=self.TENANT)
+            graph.close()
+
+    def _ingest(self, graph, *, tenant_id=None, alignments=None,
+                task_id="kg-readpath-test"):
+        tenant_id = self.TENANT if tenant_id is None else tenant_id
+        key = ingestion._ids(self.KB_ID)
+        counts = {"nodes": 0, "edges": 0, "aligned": 0}
+        ingestion._ingest_neo4j(
+            graph, tenant_id, self.KB_ID, task_id, "读路径验证专业",
+            _sample_extraction(), alignments or [], key, counts)
+        return counts
+
+    def test_ingested_nodes_and_edges_are_readable_through_tenant_filter(
+        self, neo4j_graph
+    ):
+        counts = self._ingest(neo4j_graph)
+
+        nodes = neo4j_graph.all_nodes(tenant_id=self.TENANT, limit=500)
+        rels = neo4j_graph.all_rels(tenant_id=self.TENANT, limit=500)
+
+        assert len(nodes) == counts["nodes"], (
+            "节点写进去却读不出来：检查 _ingest_neo4j 是否给节点 SET 了 tenant_id")
+        assert len(rels) == counts["edges"], (
+            "关系写进去却读不出来：检查 _ingest_neo4j 是否给关系 SET 了 tenant_id")
+
+        # 边两端都要落在读得到的节点集合里，否则前端画不出线
+        ids = {f"{n['label']}:{n['id']}" for n in nodes}
+        for rel in rels:
+            assert rel["source"] in ids and rel["target"] in ids, (
+                f"边 {rel['type']} 的端点不在节点集合里：{rel['source']} -> {rel['target']}")
+
+        # 任务级图谱接口按 n.task_id 挑节点，缺这个属性就一个都选不出来
+        tagged = [n for n in nodes if n.get("task_id") == "kg-readpath-test"]
+        assert len(tagged) == counts["nodes"], (
+            "节点缺 task_id：任务级图谱接口（GET .../import-tasks/{task}/graph）"
+            "会返回空图")
+
+    def test_ontology_relations_carry_tenant_id(self, neo4j_graph):
+        """本体关系必须带 tenant_id，否则带租户过滤的读取一条都看不到。
+
+        重跑一次 seed 是幂等的（MERGE + SET），既验证写入语句，也把存量关系补上。
+        不做清理：本体是正常 setup 数据，本来就应该留在图里。
+        """
+        counts = ontology._seed_neo4j(
+            neo4j_graph, self.ONTOLOGY_TENANT, embeddings=None, force=False)
+        assert counts["rels"] > 0
+
+        # 只查本体这三类关系：图里可能还有别的任务留下的内容关系，
+        # 它们由 test_ingested_nodes_and_edges_... 用独立租户自己覆盖
+        missing = neo4j_graph.run(
+            "MATCH ()-[r]->() WHERE r.tenant_id IS NULL "
+            "AND type(r) IN ['MANDATES', 'QUALIFIES', 'ALIGNS_WITH'] "
+            "RETURN count(r) AS c"
+        )[0]["c"]
+        assert missing == 0, (
+            f"还有 {missing} 条本体关系没有 tenant_id：带租户过滤的读取会漏掉它们")
+
+        rels = neo4j_graph.all_rels(tenant_id=self.ONTOLOGY_TENANT, limit=100000)
+        assert {"MANDATES", "QUALIFIES", "ALIGNS_WITH"} <= {r["type"] for r in rels}
+
+    def test_resolved_to_bridge_is_readable(self, neo4j_graph):
+        """对齐桥梁（RESOLVED_TO）指向静态概念，也必须能被读路径看到。"""
+        ontology._seed_neo4j(
+            neo4j_graph, self.ONTOLOGY_TENANT, embeddings=None, force=False)
+        concept_id = seed_data.SKILL_CONCEPTS[0]["id"]
+        concept_name = seed_data.SKILL_CONCEPTS[0]["name"]
+
+        from app.services.knowledge_graph.ontology import AlignmentResult
+
+        alignments = [
+            AlignmentResult(text="面向对象编程", matched=False),
+            AlignmentResult(
+                text="SpringBoot框架开发", matched=True, concept_id=concept_id,
+                concept_name=concept_name, similarity=0.95,
+                kp_node_id=f"kb{self.KB_ID}:kp:SpringBoot框架开发"),
+        ]
+        task_id = "kg-readpath-bridge-test"
+        try:
+            counts = self._ingest(
+                neo4j_graph, tenant_id=self.ONTOLOGY_TENANT,
+                alignments=alignments, task_id=task_id)
+            assert counts["aligned"] == 1
+
+            rels = neo4j_graph.all_rels(
+                tenant_id=self.ONTOLOGY_TENANT, limit=100000)
+            bridges = [r for r in rels
+                       if r["type"] == "RESOLVED_TO" and r.get("task_id") == task_id]
+            assert len(bridges) == 1, (
+                "RESOLVED_TO 写进去却读不出来：检查对齐关系的 tenant_id")
+            assert bridges[0]["target"].endswith(concept_id)
+        finally:
+            # 只清本次用例写进去的内容（按 provenance），本体原样保留
+            neo4j_graph.delete_rels_by_provenance(task_id=task_id)
+
+
+class TestTaskGraphEndpoint:
+    """任务级图谱接口：每条边的两端都必须出现在 nodes 里。
+
+    背景（2026-10-08）：对齐关系 RESOLVED_TO 指向的是静态本体概念，而本体节点
+    不带 task_id（写入时只 MATCH 不 SET）。接口原先只按 `n.task_id == task_id`
+    挑节点，这几条边的 target 就落在 nodes 之外 —— 前端 ReactFlow 对端点缺失的边
+    **静默丢弃**，表现是「标题写着 N 条关系，画布上只画出 N-3 条」，
+    「对标标准概念」这一层永远看不到。
+    """
+
+    TASK_ID = "t-graph-api"
+
+    def _build_client(self, tmp_path, monkeypatch):
+        from types import SimpleNamespace
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+
+        from app.api.deps import (
+            get_current_active_user,
+            get_db,
+            get_permission_context,
+        )
+        from app.api.v1.endpoints import knowledge as knowledge_router
+        from app.db.base_class import Base
+        from app.models.import_task import KnowledgeImportTask
+        from app.models.knowledge import KnowledgeBase
+        from app.models.user import User
+        from app.services import permission_service
+        from app.services.knowledge_graph.ontology import AlignmentResult
+
+        engine = create_engine(
+            "sqlite://", connect_args={"check_same_thread": False},
+            poolclass=StaticPool)
+        SessionFactory = sessionmaker(bind=engine, expire_on_commit=False)
+        import app.models.base  # noqa: F401
+        Base.metadata.create_all(bind=engine)
+
+        # 图存储换成 Mock：语义与 Neo4j 一致，但不依赖外部图库
+        monkeypatch.setattr(settings, "KGRAPH_STORE_TYPE", "mock")
+        monkeypatch.setattr(settings, "KGRAPH_MOCK_DB_PATH", str(tmp_path / "kg.db"))
+        reset_graph()
+
+        # 灌一份静态本体 + 一次带对齐的抽取（对齐命中第一个标准概念）
+        monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
+        ontology.seed_ontology(tenant_id=1)
+        concept = seed_data.SKILL_CONCEPTS[0]
+        ingestion.ingest_extraction(
+            tenant_id=1, kb_id=1, task_id=self.TASK_ID, kb_name="软件技术专业",
+            extraction=_sample_extraction(),
+            alignments=[AlignmentResult(
+                text="SpringBoot框架开发", matched=True,
+                concept_id=concept["id"], concept_name=concept["name"],
+                similarity=0.95, kp_node_id="kb1:kp:SpringBoot框架开发")],
+        )
+
+        with SessionFactory() as db:
+            db.add(User(id=1, username="alice", hashed_password="x", tenant_id=1))
+            db.add(KnowledgeBase(id=1, name="软件技术", description="d", tenant_id=1,
+                                 visibility="PUBLIC_TENANT", owner_id=1))
+            db.add(KnowledgeImportTask(
+                task_id=self.TASK_ID, batch_id="b1", kb_id=1,
+                filename="课程大纲.md", config="{}", image_paths_json="[]",
+                status="success", result_json=(
+                    '{"kg": {"status": "built", "node_count": 5,'
+                    ' "edge_count": 5, "model": "test-model"}}'),
+                tenant_id=1, owner_id=1))
+            db.commit()
+
+        def override_db():
+            db = SessionFactory()
+            try:
+                yield db
+            finally:
+                db.close()
+
+        def override_user():
+            return SimpleNamespace(id=1, is_active=True, is_superuser=False,
+                                   tenant_id=1, username="alice")
+
+        def override_ctx():
+            with SessionFactory() as db:
+                return permission_service.resolve_permission_context(
+                    db, db.get(User, 1))
+
+        app = FastAPI()
+        app.include_router(knowledge_router.router)
+        app.dependency_overrides[get_db] = override_db
+        app.dependency_overrides[get_current_active_user] = override_user
+        app.dependency_overrides[get_permission_context] = override_ctx
+        return TestClient(app)
+
+    def test_no_edge_has_missing_endpoint(self, tmp_path, monkeypatch):
+        client = self._build_client(tmp_path, monkeypatch)
+        resp = client.get(f"/knowledge/1/import-tasks/{self.TASK_ID}/graph")
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+
+        uids = {n["uid"] for n in body["nodes"]}
+        assert body["edges"], "用例本身没造出关系，测试无意义"
+        dangling = [e for e in body["edges"]
+                    if e["source"] not in uids or e["target"] not in uids]
+        assert not dangling, (
+            f"有 {len(dangling)} 条边的端点不在 nodes 里，前端会静默丢弃："
+            f"{[(e['type'], e['target']) for e in dangling][:3]}")
+
+    def test_aligned_concept_is_included(self, tmp_path, monkeypatch):
+        """对齐到的静态概念要一起返回，否则 RESOLVED_TO 在画布上画不出来。"""
+        client = self._build_client(tmp_path, monkeypatch)
+        body = client.get(
+            f"/knowledge/1/import-tasks/{self.TASK_ID}/graph").json()
+
+        labels = {n["label"] for n in body["nodes"]}
+        assert "IndustrySkillConcept" in labels, (
+            "接口没有把对齐到的本体概念带进 nodes")
+        resolved = [e for e in body["edges"] if e["type"] == "RESOLVED_TO"]
+        assert resolved, "用例本身没有对齐关系"

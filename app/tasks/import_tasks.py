@@ -66,6 +66,19 @@ def run_import_task(self: Task, task_id: str) -> str:
     return outcome
 
 
+@celery_app.task(name="import_tasks.run_reindex_task", bind=True)
+def run_reindex_task(self: Task, task_id: str) -> str:
+    """跑一条「按知识库重建索引」任务（用当前向量模型重新向量化一份文档）。
+
+    与导入任务共用同一张表与状态机，只是执行体换成 `process_reindex_task`：
+    它不重新解析，直接拿原任务的解析产物重新分块 + 向量化。
+    """
+    worker_id = f"{self.request.hostname or 'unknown'}:{os.getpid()}"
+    outcome = import_task_service.process_reindex_task(task_id, worker_id=worker_id)
+    log.info("重建索引任务执行结束：task_id=%s outcome=%s", task_id, outcome)
+    return outcome
+
+
 def _create_parent_task(
     db,
     source: UrlSource,

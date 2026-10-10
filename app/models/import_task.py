@@ -36,6 +36,10 @@ IMPORT_STAGE_GRAPH_BUILDING = "graph_building"
 IMPORT_STAGE_SUCCESS = "success"
 IMPORT_STAGE_FAILED = "failed"
 
+# 任务类型：document=普通导入；reindex=按知识库重建索引（用当前向量模型重新向量化）
+TASK_TYPE_DOCUMENT = "document"
+TASK_TYPE_REINDEX = "reindex"
+
 
 class KnowledgeImportTask(Base):
     """一次文档导入对应一条任务记录，异步解析完成后回写状态。"""

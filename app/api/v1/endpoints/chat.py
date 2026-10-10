@@ -336,7 +336,7 @@ async def rag_chat_stream(
     llm_error: Optional[str] = None
     if retrieval_error is None and sources:
         try:
-            llm_config = rag_chat_service.resolve_chat_llm(db)
+            llm_config = rag_chat_service.resolve_chat_llm(db, tenant_id=ctx.tenant_id)
         except Exception as exc:  # noqa: BLE001
             log.exception("RAG 作答模型解析失败")
             llm_error = str(exc)

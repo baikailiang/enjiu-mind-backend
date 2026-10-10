@@ -20,6 +20,11 @@ from app.models.ai_model import (
 from app.schemas.ai_model import AiModelCreate, AiModelUpdate
 from app.services import ai_model_service, model_catalog
 
+# 本文件测的是「维度从哪来」这一条口径，归属不是重点，统一挂 1 号租户。
+# `create` 的 tenant_id 是必填的：模型是组织私有资源，不给归属就不该落库。
+# 跨租户可见性与改删的隔离另有专门用例（tests/test_model_tenant_scope.py）。
+TENANT_ID = 1
+
 
 @pytest.fixture()
 def db():
@@ -61,7 +66,8 @@ def test_create_takes_dimension_from_catalog(db: Session):
     """目录里有这个模型：维度取目录里的值。"""
     choice = model_catalog.VENDOR_MODELS["qwen"][MODEL_TYPE_EMBEDDING][0]
     record = ai_model_service.create(
-        db, embedding_payload(model_name=choice.value, name="目录里的向量模型")
+        db, embedding_payload(model_name=choice.value, name="目录里的向量模型"),
+        tenant_id=TENANT_ID,
     )
     assert record.dimension == choice.dimension
     assert record.dimension > 0
@@ -79,6 +85,7 @@ def test_local_model_dimension_comes_from_catalog(db: Session):
             api_base="http://127.0.0.1:9997/v1",
             api_key="",
         ),
+        tenant_id=TENANT_ID,
     )
     assert record.dimension == model_catalog.LOCAL_EMBEDDING_MODELS[0].dimension
 
@@ -95,13 +102,17 @@ def test_client_dimension_ignored_for_catalog_models(db: Session):
         "api_key": "sk-test",
         "dimension": 999,
     }
-    record = ai_model_service.create(db, AiModelCreate(**raw))
+    record = ai_model_service.create(db, AiModelCreate(**raw), tenant_id=TENANT_ID)
     # text-embedding-v3 在目录里是 1024 维，不是请求里的 999
     assert record.dimension == 1024
 
 
 def _legacy_manual_record(db: Session, name: str = "存量手填模型") -> AiModel:
-    """直接落一条目录外模型名的存量记录（手动填写还在的年代登记的）。"""
+    """直接落一条目录外模型名的存量记录（手动填写还在的年代登记的）。
+
+    显式给 tenant_id：列上的 DEFAULT 0 是**平台级**哨兵值（全平台共享），
+    存量语义是「登记它的那个组织的模型」，所以这里必须写成真实租户。
+    """
     record = AiModel(
         name=name,
         model_type=MODEL_TYPE_EMBEDDING,
@@ -114,6 +125,7 @@ def _legacy_manual_record(db: Session, name: str = "存量手填模型") -> AiMo
         is_default=False,
         enabled=True,
         remark="",
+        tenant_id=TENANT_ID,
     )
     db.add(record)
     db.commit()
@@ -123,7 +135,8 @@ def _legacy_manual_record(db: Session, name: str = "存量手填模型") -> AiMo
 def test_update_rederives_dimension_from_new_model_name(db: Session):
     """目录里的模型换成另一个目录模型 → 维度跟着换成新模型的目录值。"""
     record = ai_model_service.create(
-        db, embedding_payload(model_name="text-embedding-v3")
+        db, embedding_payload(model_name="text-embedding-v3"),
+        tenant_id=TENANT_ID,
     )
     assert record.dimension == 1024
 
@@ -137,7 +150,7 @@ def test_update_rederives_dimension_from_new_model_name(db: Session):
 
 def test_update_rejects_model_name_outside_catalog(db: Session):
     """换模型名时同样只认目录候选：改成目录外的名字直接被拦。"""
-    record = ai_model_service.create(db, embedding_payload())
+    record = ai_model_service.create(db, embedding_payload(), tenant_id=TENANT_ID)
     with pytest.raises(ai_model_service.ModelValidationError):
         ai_model_service.update_model(
             db, record, AiModelUpdate(model_name="another-endpoint-id")
@@ -160,7 +173,9 @@ def test_update_keeps_legacy_dimension_and_allows_other_edits(db: Session):
 
 def test_update_ignores_dimension_field_for_catalog_models(db: Session):
     """目录里查得到的模型：更新里塞 dimension 也不作数，仍以目录为准。"""
-    record = ai_model_service.create(db, embedding_payload(name="更新用"))
+    record = ai_model_service.create(
+        db, embedding_payload(name="更新用"), tenant_id=TENANT_ID
+    )
     before = record.dimension
     updated = ai_model_service.update_model(
         db,
@@ -184,6 +199,7 @@ def test_non_embedding_model_has_no_dimension(db: Session):
             api_base="https://example.com/v1",
             api_key="sk-test",
         ),
+        tenant_id=TENANT_ID,
     )
     assert record.dimension is None
 
@@ -251,6 +267,7 @@ def test_create_derives_the_documented_dimension(db: Session):
             model_name="embedding-3",
             api_base="https://open.bigmodel.cn/api/paas/v4",
         ),
+        tenant_id=TENANT_ID,
     )
     assert record.dimension == 2048
 

@@ -5,12 +5,15 @@
 """
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Optional
 
 from app.core.config import settings
 from app.services.storage.base import BaseStorage, StoredObject
+
+log = logging.getLogger(__name__)
 
 # 分块读写大小：与上传端点既有口径一致（1MB）
 _IO_CHUNK = 1024 * 1024
@@ -117,6 +120,41 @@ class LocalStorage(BaseStorage):
                     break
                 remaining -= len(piece)
                 yield piece
+
+    def localize(self, key: str) -> Optional[Path]:
+        """本地驱动零拷贝：文件在本机就返回原路径，不在则返回 None。"""
+        try:
+            path = self.local_path(key)
+        except ValueError:
+            return None
+        return path if path.is_file() else None
+
+    def delete_prefix(self, prefix: str) -> int:
+        """删除整个前缀（目录语义）。
+
+        与 `_resolve_within` 同口径：解析结果必须落在存储根之内，且不得是根本身，
+        否则一个空前缀就会把整个存储目录端掉。
+        """
+        normalized = prefix.strip("/")
+        if not normalized:
+            return 0
+        try:
+            target = self.local_path(normalized).resolve()
+        except ValueError:
+            log.warning("拒绝删除越界的存储前缀：%s", prefix)
+            return 0
+        root = self.root.resolve()
+        if target == root or root not in target.parents:
+            log.warning("跳过越界的前缀删除：%s（存储根 %s）", target, root)
+            return 0
+        if target.is_dir():
+            removed = sum(1 for item in target.rglob("*") if item.is_file())
+            shutil.rmtree(target, ignore_errors=True)
+            return removed
+        if target.is_file():
+            target.unlink()
+            return 1
+        return 0
 
     def health(self) -> dict[str, Any]:
         writable = True

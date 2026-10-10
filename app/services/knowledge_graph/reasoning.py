@@ -288,7 +288,7 @@ async def gap_analysis(
         from app.core.workflow_engine.executors.llm import chat_completion
         from app.services.rag_chat_service import resolve_chat_llm
 
-        llm = resolve_chat_llm(db)
+        llm = resolve_chat_llm(db, tenant_id=tenant_id)
         prompt = _REASONING_PROMPT.format(
             evidence=json.dumps(evidence_bundle, ensure_ascii=False, indent=1),
             question=question,

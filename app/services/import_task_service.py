@@ -45,11 +45,13 @@ from app.models.import_task import (
     IMPORT_STATUS_PENDING,
     IMPORT_STATUS_PROCESSING,
     IMPORT_STATUS_SUCCESS,
+    IMPORT_STATUS_UNFINISHED,
     KnowledgeImportTask,
+    TASK_TYPE_REINDEX,
 )
 from app.models.url_source import UrlPage, UrlSource
 
-from app.services import ai_model_service, embedding_client, milvus_client
+from app.services import ai_model_service, embedding_client, milvus_client, parsed_store
 from app.services.embedding_client import EmbeddingConfig
 
 if TYPE_CHECKING:  # 只为类型标注，运行时不 import docling
@@ -100,8 +102,8 @@ def create_task(
     task_id: str,
     filename: str,
     file_size: int,
-    source_path: Path,
-    output_dir: Path,
+    source_path: str | Path,
+    output_dir: str | Path,
     config: str,
     url_source_id: Optional[int] = None,
     source_url: Optional[str] = None,
@@ -120,6 +122,9 @@ def create_task(
 
     权限标签（tenant/owner/scope/visibility）与存储标签（storage_key/driver）
     均可选：不传时按旧行为落 NULL，由读取侧兜底。
+
+    `source_path` / `output_dir` 传**字符串**：新任务传对象存储 key（`parsed/...`），
+    存量/测试传本地路径。一律 `str()` 化，绝不反向 `Path()` 解析（Windows 会引入反斜杠）。
     """
     task = KnowledgeImportTask(
         task_id=task_id,
@@ -180,9 +185,8 @@ def create_url_parent_task(
         return existing
 
     parent_task_id = uuid.uuid4().hex
-    parent_dir = (
-        Path(settings.PARSED_DIR) / f"url_{source.id}" / f"parent_{parent_task_id}"
-    )
+    # 父任务只是个占位（没有实体文件），目录也用对象 key 表示，与子任务同构
+    parent_dir = parsed_store.url_parent_prefix(source.id, parent_task_id)
     # 权限标签跟随知识库（URL 来源自身没有范围概念）；owner 不标，
     # 读取侧按「跟随库可见性」处理
     from app.models.knowledge import KnowledgeBase as _KB
@@ -195,7 +199,7 @@ def create_url_parent_task(
         task_id=parent_task_id,
         filename=f"URL: {source.root_url}"[:255],
         file_size=0,
-        source_path=parent_dir / "source.url",
+        source_path=f"{parent_dir}/source.url",
         output_dir=parent_dir,
         config=source.config,
         url_source_id=source.id,
@@ -336,7 +340,8 @@ def get_by_task_id(db: Session, task_id: str) -> Optional[KnowledgeImportTask]:
 def resolve_source_path(task: KnowledgeImportTask) -> Optional[Path]:
     """任务原文档的**本地可读**路径——解析管线 / 原文件下载 / 媒体播放共用。
 
-    三态兼容（零破坏）：
+    四态兼容（零破坏）：
+    0. source_path 是解析产物 key（URL 抓取的页面/附件，`parsed/...`）：按需取回；
     1. storage_driver=minio：从对象存储下载到本地缓存（存在即复用）；
     2. storage_driver=local：按 storage_key 在本地存储根下取路径；
     3. 无存储标签（存量旧数据）：直接用 source_path 记录的绝对路径。
@@ -346,6 +351,13 @@ def resolve_source_path(task: KnowledgeImportTask) -> Optional[Path]:
     from app.services.storage.base import StorageError
 
     try:
+        if parsed_store.is_parsed_key(getattr(task, "source_path", None)):
+            localized = parsed_store.localize(task.source_path)
+            if localized is not None:
+                return localized
+            # 取不到（对象不存在 / 驱动不可用）时**继续往下走本地兜底**：
+            # 「对象存储里没有」不等于「文件不存在」，存量 URL 任务的产物
+            # 就还躺在本地 parsed/ 下
         key = getattr(task, "storage_key", None)
         driver = getattr(task, "storage_driver", None)
         if key and driver == "minio":
@@ -403,17 +415,31 @@ def _remove_task_files(task: KnowledgeImportTask) -> None:
             get_storage().delete(key)
         except Exception:  # noqa: BLE001 - 清理失败不阻塞
             log.warning("存储对象删除失败：key=%s", key, exc_info=True)
-    # 存量数据 / local 双保险：绝对路径仍可能存在（老数据没有 storage_key）
-    source = _resolve_within(task.source_path, Path(settings.UPLOAD_DIR))
-    if source and source.is_file():
+    # 解析产物：整目录按 key 前缀删（对象存储里没有「目录」，靠前缀表达）
+    if parsed_store.is_parsed_key(getattr(task, "output_dir", None)):
         try:
-            source.unlink()
-        except OSError:
-            log.warning("上传文件删除失败：%s", source, exc_info=True)
+            parsed_store.delete_prefix(task.output_dir)
+        except Exception:  # noqa: BLE001 - 清理失败不阻塞
+            log.warning("解析产物删除失败：prefix=%s", task.output_dir, exc_info=True)
+    # 存量数据 / local 双保险：绝对路径仍可能存在（老数据没有 storage_key）。
+    # ⚠️ 只处理**绝对路径**：新数据的 source_path 是对象 key（`tenants/...`，
+    # 相对串），对象已经由上面的 storage_key 删掉；再把它当本地路径 resolve
+    # 只会打一条误导性的「跳过越界路径」warning，而这条 warning 每删一次任务
+    # 就刷一次，会把真正越界的日志淹掉。
+    if task.source_path and Path(task.source_path).is_absolute():
+        source = _resolve_within(task.source_path, Path(settings.UPLOAD_DIR))
+        if source and source.is_file():
+            try:
+                source.unlink()
+            except OSError:
+                log.warning("上传文件删除失败：%s", source, exc_info=True)
 
-    output = _resolve_within(task.output_dir, Path(settings.PARSED_DIR))
-    if output and output.is_dir():
-        shutil.rmtree(output, ignore_errors=True)
+    # 新数据的 output_dir 是对象 key（上面已按前缀删过）；这里只处理存量的
+    # 本地绝对路径。key 是相对串，误当本地路径 resolve 会打到 cwd/parsed 下
+    if not parsed_store.is_parsed_key(getattr(task, "output_dir", None)):
+        output = _resolve_within(task.output_dir, Path(settings.PARSED_DIR))
+        if output and output.is_dir():
+            shutil.rmtree(output, ignore_errors=True)
 
 
 @dataclass
@@ -696,11 +722,17 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             # 模型中心登记的那条记录 —— 接口地址与密钥都用记录里用户填的值，
             # 不再要求用户去配 VLM_<厂商>_* 环境变量（解析链路见 document_parser）
             vlm_model = _resolve_import_vlm_model(db, task)
-            result = _parse_document(
+            result, work_dir = _parse_document(
                 task,
                 progress=_progress_callback(db, task),
                 vlm_record=vlm_model,
             )
+            # 产物先落本地工作目录（解析器只认本地文件），上传到对象存储后立刻删本地。
+            # 后续向量化 / 摘要 / 图谱都只吃内存里的 result，不再回读文件
+            try:
+                result = _persist_parsed_artifacts(task, result, work_dir)
+            finally:
+                parsed_store.remove_work_dir(work_dir)
             audio_outcome = _index_audio_segments(
                 db, task, result, embedding_config, chunk_permission
             )
@@ -759,6 +791,8 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         else:
             task.stage_message = "导入完成（无内容可向量化）"
         task.error_message = None
+        # _persist_parsed_artifacts 已把这两个位置改写为对象存储 key（字符串），
+        # 直接落库；不要再 str(Path(...))，Windows 会引入反斜杠导致 key 对不上
         task.markdown_path = str(result.markdown_path)
         task.image_paths_json = json.dumps(
             [str(p) for p in result.image_paths], ensure_ascii=False
@@ -767,6 +801,232 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         db.commit()
         _refresh_url_page_after_task(db, task, success=True)
         _refresh_url_parent(db, task)
+        return RESULT_SUCCESS
+    finally:
+        db.close()
+
+
+# ── 按知识库重建索引（重新向量化）────────────────────────────────────────
+# 背景：知识库可随时改绑向量模型，但 Milvus 集合里不记录向量出自哪个模型，
+# 换模型后存量向量与新查询不在同一向量空间 —— 同维度换模型时检索质量静默崩溃，
+# 异维度换模型时旧文档直接搜不到。这里提供「用当前模型重新向量化」的能力。
+#
+# ⚠️ 一期只做**文档 / 图片的轻量重建**（读已落盘的正文 → 重新分块 → 重新向量化）。
+# 音视频的 segments 只活在解析期的内存里、不落库，无法轻量重建
+# （见 docs/kb-reindex-design.md 约束 1），需重新上传或等二期。
+#
+# ⚠️ 顺序不可颠倒：`milvus_client.delete_by_task` 不传 dim 时会遍历**所有**候选集合，
+# 先写后删会把刚写进去的新向量一起删掉。
+
+
+class ReindexError(RuntimeError):
+    """重建索引无法发起（由端点转 400 并给出人话原因）。"""
+
+
+@dataclass
+class ReindexPlan:
+    """一次重建的登记结果（投递由调用方做）。"""
+
+    batch_id: str
+    task_ids: list[str]
+    skipped_media: int  # 音视频：一期不支持，前端已明示需重新上传
+    total: int
+
+
+def has_running_reindex(db: Session, kb_id: int) -> bool:
+    """该知识库是否已有未结束的重建批次（端点的 409 保护）。"""
+    count = db.scalar(
+        select(func.count())
+        .select_from(KnowledgeImportTask)
+        .where(
+            KnowledgeImportTask.kb_id == kb_id,
+            KnowledgeImportTask.task_type == TASK_TYPE_REINDEX,
+            KnowledgeImportTask.status.in_(IMPORT_STATUS_UNFINISHED),
+        )
+    )
+    return bool(count)
+
+
+def reindex_knowledge_base(db: Session, kb_id: int) -> ReindexPlan:
+    """为知识库下所有已成功导入的文档登记重建任务（不负责投递）。
+
+    ⚠️ **整库一次性登记**：重建期间检索结果不完整（异维度时旧集合不再被查询），
+    所以要让整批尽快跑完，不能做成「逐个文档慢慢来」。
+    登记在一个事务里提交，端点随后把这批 task_id 全部投给 Celery。
+    """
+    sources = list(
+        db.scalars(
+            select(KnowledgeImportTask)
+            .where(
+                KnowledgeImportTask.kb_id == kb_id,
+                KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
+                KnowledgeImportTask.task_type != TASK_TYPE_REINDEX,
+            )
+            .order_by(KnowledgeImportTask.id.asc())
+        ).all()
+    )
+    if not sources:
+        raise ReindexError("该知识库还没有可重建的文档")
+
+    from app.services.document_formats import is_audio, is_video
+
+    batch_id = uuid.uuid4().hex
+    task_ids: list[str] = []
+    skipped_media = 0
+    for source in sources:
+        # 音视频无法轻量重建：跳过并计数，端点把「需重新上传」的提示带回前端
+        if is_audio(source.filename) or is_video(source.filename):
+            skipped_media += 1
+            continue
+        new_task_id = uuid.uuid4().hex
+        create_task(
+            db,
+            kb_id=kb_id,
+            batch_id=batch_id,
+            task_id=new_task_id,
+            filename=source.filename,
+            file_size=source.file_size or 0,
+            # 重建任务自己不解析，这几个字段只作展示/溯源，不参与读取
+            source_path=source.source_path or "",
+            output_dir=source.output_dir or "",
+            config=source.config or "{}",
+            parent_task_id=source.task_id,
+            task_type=TASK_TYPE_REINDEX,
+            # 权限标签必须与原任务一致，否则重建后检索的可见范围会变
+            tenant_id=source.tenant_id,
+            owner_id=source.owner_id,
+            scope_type=source.scope_type,
+            scope_id=source.scope_id,
+            visibility=source.visibility,
+            storage_key=source.storage_key,
+            storage_driver=source.storage_driver,
+        )
+        task_ids.append(new_task_id)
+    db.commit()
+    return ReindexPlan(
+        batch_id=batch_id,
+        task_ids=task_ids,
+        skipped_media=skipped_media,
+        total=len(sources),
+    )
+
+
+def _reindex_one_document(
+    db: Session,
+    task: KnowledgeImportTask,
+    source_task: KnowledgeImportTask,
+    embedding_config: Optional[EmbeddingConfig],
+) -> int:
+    """路径 A：用已落盘的正文重新分块 + 重新向量化（不重新解析）。返回分块数。
+
+    正文从**原任务**的 `markdown_path` 取（重建任务自己不落产物），
+    `task_markdown_file` 已带受控目录校验与约定路径兜底。
+    """
+    from app.services import document_indexer
+
+    md_file = task_markdown_file(source_task)
+    if md_file is None:
+        raise RuntimeError("原始正文已丢失（解析产物不在），请重新上传该文件")
+    try:
+        markdown = md_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise RuntimeError(f"读取解析产物失败：{exc}") from exc
+    if not markdown.strip():
+        raise RuntimeError("解析产物是空的，没有可向量化的正文")
+
+    update_progress(
+        db,
+        task,
+        stage=IMPORT_STAGE_CHUNKING,
+        progress=30,
+        message="正在重新切分并向量化",
+    )
+
+    # ⚠️ 先删后写（见本节顶部说明）。删的是**原任务**的 task_id —— 向量是按它写的
+    if settings.MILVUS_URI.strip():
+        milvus_client.delete_by_task(source_task.task_id)
+
+    result = document_indexer.index_markdown(
+        kb_id=task.kb_id,
+        task_id=source_task.task_id,  # ← 写回原 task_id：删除/重投/增量都按它定位
+        filename=task.filename,
+        markdown=markdown,
+        config=_parse_config(task),  # 分块策略沿用原任务，只换模型
+        progress=_progress_callback(db, task),
+        embedding_config=embedding_config,
+        permission=_task_chunk_permission(db, task),
+    )
+    return int(getattr(result, "chunk_count", 0) or 0)
+
+
+def process_reindex_task(task_id: str, *, worker_id: str) -> str:
+    """Celery 执行体：跑完一条重建任务。返回值只用于日志，业务状态以库为准。"""
+    db = SessionLocal()
+    try:
+        outcome = claim_task(db, task_id, worker_id=worker_id)
+        if outcome != CLAIM_OK:
+            return outcome
+
+        task = get_by_task_id(db, task_id)
+        if task is None:  # 理论不可达：刚刚才 UPDATE 成功
+            return CLAIM_NOT_FOUND
+
+        try:
+            from app.services.document_formats import is_audio, is_video
+
+            if is_audio(task.filename) or is_video(task.filename):
+                # 防御性：一期不登记音视频重建任务，走到这里说明有人手工插了行
+                raise RuntimeError(
+                    "音视频资料需重新上传（重建索引二期支持），当前无法重建"
+                )
+
+            source_task = get_by_task_id(db, task.parent_task_id or "")
+            if source_task is None:
+                raise RuntimeError("找不到被重建的原任务记录，无法定位解析产物")
+
+            embedding_model = ai_model_service.resolve_kb_embedding_model(db, task.kb_id)
+            embedding_config = (
+                embedding_client.config_from_model(embedding_model)
+                if embedding_model is not None
+                else None
+            )
+            # 重建的目的就是让数据可检索，链路没就绪就直接失败，不静默跳过
+            if not _vectorization_ready(task, embedding_config):
+                raise RuntimeError(
+                    "向量化链路未就绪（向量模型 / 向量库未配置），无法重建"
+                )
+
+            chunks = _reindex_one_document(db, task, source_task, embedding_config)
+            task.result_json = json.dumps(
+                {
+                    "chunk_count": chunks,
+                    "reindex_of": source_task.task_id,
+                    "embedding_model": (
+                        embedding_model.model_name if embedding_model else None
+                    ),
+                },
+                ensure_ascii=False,
+            )
+        except SoftTimeLimitExceeded:
+            log.error("重建索引超时：task_id=%s", task_id)
+            _mark_task_failed(
+                db,
+                task,
+                f"重建超时（超过 {settings.CELERY_TASK_SOFT_TIME_LIMIT} 秒）",
+            )
+            return RESULT_TIMEOUT
+        except Exception as exc:  # noqa: BLE001 - 任何异常都落到任务状态上
+            log.exception("重建索引失败：task_id=%s", task_id)
+            _mark_task_failed(db, task, f"{type(exc).__name__}: {exc}")
+            return RESULT_FAILED
+
+        task.status = IMPORT_STATUS_SUCCESS
+        task.current_stage = IMPORT_STAGE_SUCCESS
+        task.progress = 100
+        task.stage_message = "重建完成"
+        task.error_message = None
+        task.finished_at = datetime.now()
+        db.commit()
         return RESULT_SUCCESS
     finally:
         db.close()
@@ -788,7 +1048,11 @@ def _resolve_import_vlm_model(
     if not model_name:
         return None
     return ai_model_service.resolve_registered_model(
-        db, MODEL_TYPE_VLM, vendor=vendor, model_name=model_name
+        db,
+        MODEL_TYPE_VLM,
+        tenant_id=ai_model_service.kb_tenant_id(db, getattr(task, "kb_id", None)),
+        vendor=vendor,
+        model_name=model_name,
     )
 
 
@@ -922,46 +1186,61 @@ def extract_picture_texts(markdown: str) -> list[dict[str, Optional[str]]]:
 
 
 def _conventional_markdown_paths(task: KnowledgeImportTask) -> list[str]:
-    """按约定推出的 Markdown 位置，用于 markdown_path 缺失的存量任务。
+    """按约定推出的 Markdown 位置，用于 markdown_path 缺失的任务。
 
-    早期导入的任务没有写 markdown_path 这一列，但产物确实按当时的约定落盘了。
-    新布局是 parsed/kb_<kb_id>/<task_id>/content.md，更早还有扁平的
-    parsed/<task_id>/content.md，两个都试一遍。
+    新布局是对象存储 key：parsed/kb_<kb_id>/<task_id>/content.md；
+    存量任务没有写 markdown_path 这一列，产物按当时约定落在本地
+    parsed/kb_<kb_id>/<task_id>/content.md，更早还有扁平的
+    parsed/<task_id>/content.md。三种都试一遍。
     """
     base = Path(settings.PARSED_DIR)
     candidates: list[str] = []
     kb_id = getattr(task, "kb_id", None)
     if kb_id is not None:
+        candidates.append(
+            f"{parsed_store.task_prefix(kb_id=kb_id, task_id=task.task_id)}/content.md"
+        )
         candidates.append(str(base / f"kb_{kb_id}" / task.task_id / "content.md"))
     candidates.append(str(base / task.task_id / "content.md"))
     return candidates
 
 
+def _resolve_artifact(value: Optional[str]) -> Optional[Path]:
+    """把一个产物位置解析成本地可读文件：新数据是对象 key，存量是本地路径。
+
+    key 走存储适配器（minio 会下载到缓存，local 直取）；绝对路径继续走
+    受控目录校验，防越界读取。
+    """
+    if parsed_store.is_parsed_key(value):
+        return parsed_store.localize(value)
+    path = _resolve_within(value or "", Path(settings.PARSED_DIR))
+    return path if path and path.is_file() else None
+
+
 def task_markdown_file(task: KnowledgeImportTask) -> Optional[Path]:
-    """把任务记录的 Markdown 路径解析成受控目录内真实存在的文件，防越界读取。
+    """把任务记录的 Markdown 位置解析成本地可读文件。
 
     markdown_path 可能是空的（早期导入的任务没写这一列），也可能指向已经不在的
     位置。这两种情况都不该直接判定为「没有正文」——先按约定路径兜底找一遍，
     找不到才返回 None。
     """
-    path = _resolve_within(task.markdown_path, Path(settings.PARSED_DIR))
-    if path and path.is_file():
+    path = _resolve_artifact(task.markdown_path)
+    if path:
         return path
     for candidate in _conventional_markdown_paths(task):
-        resolved = _resolve_within(candidate, Path(settings.PARSED_DIR))
-        if resolved and resolved.is_file():
+        resolved = _resolve_artifact(candidate)
+        if resolved:
             log.info("markdown_path 缺失或失效，按约定路径兜底命中：%s", resolved)
             return resolved
     return None
 
 
 def task_image_file(task: KnowledgeImportTask, index: int) -> Optional[Path]:
-    """按序号取任务的图片产物，同样限制在受控目录内。"""
+    """按序号取任务的图片产物（对象 key 或存量本地路径）。"""
     paths = task.image_paths
     if index < 0 or index >= len(paths):
         return None
-    path = _resolve_within(paths[index], Path(settings.PARSED_DIR))
-    return path if path and path.is_file() else None
+    return _resolve_artifact(paths[index])
 
 
 def task_source_file(task: KnowledgeImportTask) -> Optional[Path]:
@@ -1065,6 +1344,7 @@ def _summarize_document(
             filename=task.filename,
             markdown=result.markdown,
             model_id=overview_model_id,
+            tenant_id=ai_model_service.kb_tenant_id(db, task.kb_id),
         )
         if outcome.status == summary_service.SUMMARY_STATUS_BUILT:
             task.summary = summary_text
@@ -1125,8 +1405,12 @@ def _parse_document(
     *,
     progress: Optional[Callable[[str, int, str], None]] = None,
     vlm_record: object = None,
-) -> "ParseResult":
-    """执行文档解析，返回解析结果。
+) -> tuple["ParseResult", Path]:
+    """执行文档解析，返回 (解析结果, 本地工作目录)。
+
+    产物落在一个**一次性本地工作目录**里（docling / FunASR / ffmpeg 只认本地
+    Path），目录由本函数创建并返回，调用方上传到对象存储后负责删除它。
+    解析中途失败时本函数自己删掉工作目录再抛，不给调用方留半套产物。
 
     docling 体积较大，放在函数内部导入以免拖慢 API 进程启动。
     vlm_record 是模型中心登记的那条视觉模型记录，供画面理解取接口地址与密钥。
@@ -1141,12 +1425,47 @@ def _parse_document(
             f"原文档不可读（存储介质上找不到）：task_id={task.task_id} "
             f"key={getattr(task, 'storage_key', None)}"
         )
-    return document_parser.parse_document(
-        local_source,
-        Path(task.output_dir),
-        _parse_config(task),
-        progress=progress,
-        vlm_record=vlm_record,
+    work_dir = parsed_store.new_work_dir(str(task.output_dir))
+    try:
+        result = document_parser.parse_document(
+            local_source,
+            work_dir,
+            _parse_config(task),
+            progress=progress,
+            vlm_record=vlm_record,
+        )
+    except BaseException:  # noqa: BLE001 - 含超时/中断，清理后原样抛出
+        parsed_store.remove_work_dir(work_dir)
+        raise
+    return result, work_dir
+
+
+def _persist_parsed_artifacts(
+    task: KnowledgeImportTask,
+    result: "ParseResult",
+    work_dir: Path,
+) -> "ParseResult":
+    """把工作目录里的解析产物整目录上传到对象存储，并把结果里的路径改写为 key。
+
+    整目录**递归**上传：视频抽帧在 `frames/` 子目录里，按已知文件清单会上漏。
+    上传失败时 `upload_dir` 会先回滚已传对象再向上抛，交给 process_task 落成
+    任务失败原因，不留半套产物。
+
+    返回的 ParseResult 上 `markdown_path` / `image_paths` 已是 key **字符串**
+    （不是 Path：Windows 下 str(Path) 会引入反斜杠，见 parsed_store 模块说明）。
+    """
+    from dataclasses import replace
+
+    prefix = str(task.output_dir)
+    parsed_store.upload_dir(work_dir, prefix=prefix)
+
+    def to_key(path: Path) -> str:
+        return parsed_store.key_for(prefix, Path(path).relative_to(work_dir))
+
+    return replace(
+        result,
+        markdown_path=to_key(result.markdown_path),
+        image_paths=[to_key(p) for p in result.image_paths],
     )
 
 

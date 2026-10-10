@@ -57,10 +57,15 @@ _SUMMARY_PROMPT = """你是高校教学诊断专家。下面是全校教学资�
 """
 
 
-def _resolve_llm(db):
+def _resolve_llm(db, *, tenant_id: Optional[int] = None):
+    """簇摘要用的大模型。
+
+    `tenant_id` 决定归属：摘要写进的是租户自己的全局图谱，模型也得是
+    本租户可用的（平台级模型仍然人人可用），避免串用别组织的 API Key。
+    """
     from app.services.rag_chat_service import resolve_chat_llm
 
-    return resolve_chat_llm(db)
+    return resolve_chat_llm(db, tenant_id=tenant_id)
 
 
 def _chat_text(messages: list[dict], *, api_base: str, api_key: str,
@@ -157,7 +162,7 @@ def summarize_clusters(
         else:
             try:
                 if llm is None:
-                    llm = _resolve_llm(db)
+                    llm = _resolve_llm(db, tenant_id=tenant_id)
                 sample = _sample_members(members)
                 summary = _chat_text(
                     [{"role": "user", "content": _SUMMARY_PROMPT.format(
@@ -260,7 +265,7 @@ def build_community_hierarchy(
             body = children_text
             try:
                 if llm is None:
-                    llm = _resolve_llm(db)
+                    llm = _resolve_llm(db, tenant_id=tenant_id)
                 body = _chat_text(
                     [{"role": "user", "content":
                       f"把以下 {level - 1} 级社区报告要点融合成一段 300 字以内的"

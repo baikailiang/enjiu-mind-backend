@@ -87,6 +87,29 @@ class TestLocalStorage:
         got = b"".join(local_store.iterate_range("k/r", 100, 299))
         assert got == data[100:300] and len(got) == 200
 
+    def test_save_bytes_and_localize(self, local_store):
+        stored = local_store.save_bytes("parsed/url_1/snapshots/x.html", b"<html/>")
+        assert stored.size == 7 and stored.driver == "local"
+        assert local_store.localize("parsed/url_1/snapshots/x.html") == local_store.local_path(
+            "parsed/url_1/snapshots/x.html"
+        )
+        # 不存在返回 None，不抛异常（对应 404 语义）
+        assert local_store.localize("parsed/url_1/snapshots/missing.html") is None
+
+    def test_delete_prefix_scope(self, local_store):
+        local_store.save_bytes("parsed/kb_7/t1/content.md", b"a")
+        local_store.save_bytes("parsed/kb_7/t1/picture_1.png", b"b")
+        local_store.save_bytes("parsed/kb_7/t10/content.md", b"c")
+        # 前缀以 "/" 规范化：t1 不会误删同级的 t10
+        assert local_store.delete_prefix("parsed/kb_7/t1") == 2
+        assert not local_store.exists("parsed/kb_7/t1/content.md")
+        assert local_store.exists("parsed/kb_7/t10/content.md")
+        assert local_store.delete_prefix("parsed/kb_7/nope") == 0
+
+    def test_delete_prefix_rejects_out_of_root(self, local_store):
+        assert local_store.delete_prefix("..") == 0
+        assert local_store.delete_prefix("..\\..") == 0
+
     def test_key_traversal_rejected(self, local_store):
         for bad in ("../etc/passwd", "/abs/path", "a/../../b"):
             with pytest.raises(ValueError):
@@ -143,7 +166,14 @@ class FakeMinioClient:
     def put_object(self, bucket, key, data, length, part_size=0, content_type=""):
         payload = data.read() if hasattr(data, "read") else data
         self.objects[key] = payload
-        return SimpleNamespace(size=len(payload))
+        # ⚠️ 真实 minio SDK 的 put_object 返回 ObjectWriteResult，字段只有
+        # bucket_name / object_name / version_id / etag / http_headers /
+        # last_modified / location —— **没有 size**。
+        # 这里绝不能凭空补一个 size：2026-10-09 就是因为替身返回了
+        # `SimpleNamespace(size=...)`，让「驱动里访问 result.size」这个
+        # 真机上必然抛错的 bug 被测试放了过去（对象其实已上传成功）。
+        return SimpleNamespace(bucket_name=bucket, object_name=key,
+                               etag="fake-etag", version_id=None)
 
     def get_object(self, bucket, key, offset=0, length=None):
         data = self.objects[key]
@@ -184,6 +214,11 @@ class FakeMinioClient:
         if key not in self.objects:
             raise KeyError(key)
         return SimpleNamespace(size=len(self.objects[key]))
+
+    def list_objects(self, bucket, prefix="", recursive=False):
+        for key in sorted(self.objects):
+            if key.startswith(prefix):
+                yield SimpleNamespace(object_name=key)
 
 
 @pytest.fixture
@@ -243,6 +278,18 @@ class TestMinioStorage:
         minio_store.save_stream(io.BytesIO(data), key="t/1/r.bin", length=len(data))
         got = b"".join(minio_store.iterate_range("t/1/r.bin", 10, 49))
         assert got == data[10:50]
+
+    def test_save_bytes_localize_and_delete_prefix(self, minio_store):
+        minio_store.save_bytes("parsed/url_1/t1/page.txt", b"hi")
+        minio_store.save_bytes("parsed/url_1/t2/page.txt", b"yo")
+        # localize 下载到缓存并可读；不存在返回 None
+        path = minio_store.localize("parsed/url_1/t1/page.txt")
+        assert path is not None and path.read_bytes() == b"hi"
+        assert minio_store.localize("parsed/url_1/missing.txt") is None
+        # 前缀删除只命中 t1，不动 t2
+        assert minio_store.delete_prefix("parsed/url_1/t1") == 1
+        assert not minio_store.exists("parsed/url_1/t1/page.txt")
+        assert minio_store.exists("parsed/url_1/t2/page.txt")
 
 
 # ═══════════════════════ API 集成（local 模式：上传→打标→读取→删除） ═════
@@ -346,7 +393,28 @@ class TestUploadThroughAdapter:
     def test_delete_task_removes_stored_object(self, api_env, monkeypatch):
         from types import SimpleNamespace as NS
 
+        from app.services import import_task_service
+        from app.services.knowledge_graph import ingestion as kg_ingestion
+
         monkeypatch.setattr(knowledge_router, "run_import_task", NS(delay=lambda *a, **kw: NS()))
+        # ⚠️ 删除接口是「记录同步删、产物异步清」：清理要打对象存储 / Milvus /
+        # 图谱，同步做会把接口卡住，所以它走 Celery。这里把投递换成**同步执行**，
+        # 才能断言「清理跑完之后存储对象真的没了」；顺带盯住 payload 里带了
+        # storage_key —— 行删掉之后就回查不到了，这是异步拆分最容易漏的一处。
+        dispatched: list[dict] = []
+
+        def run_cleanup_now(payload):
+            dispatched.append(payload)
+            import_task_service.cleanup_task_artifacts(
+                import_task_service.TaskCleanupPayload.from_dict(payload)
+            )
+
+        monkeypatch.setattr(knowledge_router, "cleanup_deleted_task",
+                            NS(delay=run_cleanup_now))
+        # 清理里的向量 / 图谱两侧都是真实网络调用，与本用例断言无关，挡掉
+        monkeypatch.setattr(settings, "MILVUS_URI", "")
+        monkeypatch.setattr(kg_ingestion, "cleanup_task", lambda *a, **kw: None)
+
         files = {"files": ("del.pdf", io.BytesIO(b"%PDF-del"), "application/pdf")}
         resp = api_env.client.post("/knowledge/7/documents", files=files, data={"config": "{}"})
         task_id = resp.json()["tasks"][0]["task_id"]
@@ -356,6 +424,12 @@ class TestUploadThroughAdapter:
             key = task.storage_key
         assert (api_env.root / key).is_file()
         assert api_env.client.delete(f"/knowledge/7/import-tasks/{task_id}").status_code == 204
+
+        # 任务行同步就没了（列表要立刻少一条），清理信息是删行之前抓下来的
+        with api_env.session_factory() as db:
+            assert db.scalar(select(KnowledgeImportTask).where(
+                KnowledgeImportTask.task_id == task_id)) is None
+        assert [p["storage_key"] for p in dispatched] == [key]
         assert not (api_env.root / key).exists()
 
     def test_minio_upload_unavailable_returns_503(self, tmp_path, monkeypatch, api_env):
@@ -408,3 +482,57 @@ class TestRangeAfterUpload:
             got = b"".join(store.iterate_range(task.storage_key, 0, 9))
             assert got == payload[:10]
             assert store.stat(task.storage_key)["size"] == len(payload)
+
+
+# ═════════ 存量数据兼容：Windows 反斜杠相对路径（2026-10-09 回归） ═════════
+
+
+class TestLegacyRelativePathCompat:
+    """存量任务的产物位置是 **Windows 相对路径**（反斜杠），必须仍走本地分支读到。
+
+    2026-10-09 回归：`is_parsed_key` 曾先做反斜杠归一化再判前缀，于是
+    `parsed\\kb_2\\<tid>\\content.md` 被当成对象 key —— 读取全部落到对象存储，
+    本地明明有文件却返回 None；连 `_conventional_markdown_paths` 的兜底候选
+    （也以 `parsed` 开头）都被一起误判，等于没有任何退路。
+    """
+
+    def test_backslash_relative_path_is_not_an_object_key(self):
+        from app.services import parsed_store
+
+        assert parsed_store.is_parsed_key(r"parsed\kb_2\t1\content.md") is False
+        assert parsed_store.is_parsed_key(r"parsed\kb_2\t1") is False
+        assert parsed_store.is_parsed_key(r"parsed\kb_2\t1\picture_1.png") is False
+        # 正斜杠的才是对象 key
+        assert parsed_store.is_parsed_key("parsed/kb_2/t1/content.md") is True
+        assert parsed_store.is_parsed_key("parsed") is True
+        # 绝对路径同样不是 key
+        assert parsed_store.is_parsed_key(r"D:/proj/parsed/kb_2/x.md") is False
+        # 原文档的 key 前缀不同，本来就不该被当成解析产物
+        assert parsed_store.is_parsed_key(
+            "tenants/1/knowledge_bases/2/documents/x.docx") is False
+
+    def test_legacy_markdown_and_image_still_resolve_locally(
+        self, tmp_path, monkeypatch
+    ):
+        from app.services import import_task_service
+
+        # 存量相对路径是相对**进程工作目录**解析的，切到临时目录里造布局
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(settings, "PARSED_DIR", "parsed")
+        legacy = tmp_path / "parsed" / "kb_7" / "legacy"
+        legacy.mkdir(parents=True)
+        (legacy / "content.md").write_text("# 存量正文", encoding="utf-8")
+        (legacy / "picture_1.png").write_bytes(b"\x89PNG")
+
+        task = SimpleNamespace(
+            task_id="legacy", kb_id=7,
+            markdown_path=r"parsed\kb_7\legacy\content.md",
+            output_dir=r"parsed\kb_7\legacy",
+            image_paths=[r"parsed\kb_7\legacy\picture_1.png"],
+        )
+        md = import_task_service.task_markdown_file(task)
+        assert md is not None, "存量反斜杠相对路径必须仍能读到正文"
+        assert md.read_text(encoding="utf-8") == "# 存量正文"
+
+        img = import_task_service.task_image_file(task, 0)
+        assert img is not None and img.name == "picture_1.png"

@@ -16,4 +16,4 @@ from app.models.workflow import (  # noqa: F401
     WfWorkflowRun,
     WfWorkflowVersion,
 )
-from app.models.tenant import OrgUnit, Tenant, UserOrgUnit  # noqa: F401
+from app.models.tenant import OrgUnit, Tenant, TenantMember, UserOrgUnit  # noqa: F401

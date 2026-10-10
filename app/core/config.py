@@ -328,7 +328,11 @@ class Settings(BaseSettings):
     # 未知长度流式上传的分片大小（字节）
     STORAGE_MINIO_PART_SIZE: int = 16 * 1024 * 1024
     # minio 模式下解析/播放用的本地缓存目录（下载一次反复复用）
-    STORAGE_CACHE_DIR: str = "parsed/storage_cache"
+    # 刻意放在 parsed/ 命名空间之外：解析产物本身也走对象存储，缓存坐在里面易混淆
+    STORAGE_CACHE_DIR: str = ".cache/parsed"
+    # 解析期间的本地临时工作目录根（空则用系统 temp 下的 enjiu-mind-parsed）。
+    # 解析管线只认本地 Path，产物落齐后整目录上传到对象存储并删除该目录
+    PARSED_WORK_ROOT: str = ""
 
     # 智能问答（多模态 RAG 流式接口，见 app/services/rag_chat_service.py）
     # 注入 prompt 的历史轮数（一轮 = 一问一答，超出的旧轮次丢弃）
@@ -409,9 +413,16 @@ class Settings(BaseSettings):
     # 抽取用的大模型：按模型名匹配「模型中心 → 深度思考」里登记并启用的记录，
     # 留空则用该用途下标记为默认的那条。没有可用记录时 KG 任务记失败（不影响主流程）
     KG_LLM_MODEL: str = ""
-    # 单次抽取调用的超时（秒）与失败重试次数（网络抖动兜底）
-    KG_LLM_TIMEOUT: int = 120
+    # 单次抽取调用的超时（秒）与失败重试次数（网络抖动兜底）。
+    # 默认 300 而不是 120：图谱抽取的输出是一段完整的 JSON，用推理模型时
+    # 光思考就要一两百秒（实测 qwen3.8-max 对 1400 字正文单批约 170 秒），
+    # 120 秒会让抽取**必然超时失败**。慢模型 / 长文档可以再调大。
+    KG_LLM_TIMEOUT: int = 300
     KG_LLM_MAX_RETRIES: int = 2
+    # 单次调用的输出上限（token）。**0 表示不传该参数**，保持原有行为：
+    # 推理模型的思考 token 也算在里面，压得太低会把 JSON 截断成解析失败，
+    # 所以默认不设；只有在需要硬性兜住 Token 账单时才调它。
+    KG_LLM_MAX_TOKENS: int = 0
     # 单次调用拼接的正文长度（字符）：相邻分块攒够这么多再发给模型，控制调用次数
     KG_CHARS_PER_CALL: int = 1600
     # 单个文档最多调用多少次抽取（超出部分跳过），兜住 Token 账单

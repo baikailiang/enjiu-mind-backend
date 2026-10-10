@@ -131,6 +131,43 @@ class UserOrgUnit(Base):
     )
 
 
+class TenantMember(Base):
+    """组织内成员的自治权绑定（谁在哪个组织里有 admin 权限）。
+
+    历史上这个表的角色由 wf_tenant_members 兼任（工作流模块内部表被跨模块复用），
+    现已拆分成独立的 tenant_members —— 那张 wf_tenant_members 表**仅属工作流模块**
+    （WfTenant.id 体系，自动开个人工作空间时塞的 owner 记录）；
+    本类 TenantMember 承载平台级 Tenant.id 体系下的组织内成员关系。
+
+    列与 wf_tenant_members 完全一致（id / tenant_id / user_id / role / created_at），
+    唯一区别是 tenant_id 指向 Tenant.id（组织/租户）而不是 WfTenant.id（工作空间）。
+    """
+
+    __tablename__ = "tenant_members"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "user_id", name="uq_tenant_member"),
+        Index("ix_tenant_members_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键")
+    tenant_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("tenants.id"), nullable=False, comment="组织（Tenant.id）"
+    )
+    user_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id"), nullable=False, comment="用户"
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False, default="member", comment="组织内角色：owner / admin / member")
+    #: 成员在本组织持有的「模型角色」（org 域角色的 code）。为空 = 未显式指定，
+    #: 模型权限回落按 role（owner/admin/member）的硬编码映射（见 permission_service）。
+    org_role_code: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True,
+        comment="模型（组织域）角色 code；空=回落组织角色映射",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False, comment="加入时间"
+    )
+
+
 # 知识库内的角色（租户内的细粒度写权限）
 KB_ROLE_EDITOR = "editor"
 KB_ROLE_VIEWER = "viewer"
@@ -205,6 +242,12 @@ class Role(Base):
     name: Mapped[str] = mapped_column(String(64), nullable=False)
     description: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     is_builtin: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: 作用域：kb=知识库角色（只承载 kb.*），org=模型/组织角色（只承载 model.*）。
+    #: 两个作用域的角色互不通用，分配入口也分开。
+    scope: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="kb", server_default="kb",
+        comment="作用域：kb / org",
+    )
 
 
 class RolePermission(Base):

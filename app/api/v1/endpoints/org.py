@@ -30,6 +30,17 @@ from app.services import permission_service
 
 router = APIRouter(prefix="/org", tags=["组织与租户"])
 
+#: 每个角色作用域允许承载的资源类型。用于建/改角色时校验权限不越域
+#: （kb 域只能放 kb / document，org 域只能放 model）。
+_SCOPE_RESOURCES: dict[str, tuple[str, ...]] = {
+    permission_service.ROLE_SCOPE_KB: ("kb", "document"),
+    permission_service.ROLE_SCOPE_ORG: ("model",),
+}
+
+
+def _scope_allowed_resources(scope: str) -> tuple[str, ...]:
+    return _SCOPE_RESOURCES.get(scope, ())
+
 
 class OrgContextResponse(BaseModel):
     """当前用户的钥匙包快照。"""
@@ -42,6 +53,10 @@ class OrgContextResponse(BaseModel):
     tenant_role: Optional[str] = None
     # 用户持有的组织钥匙（含祖先链），组织 id 集合
     org_scopes: list[int]
+    # 用户对模型中心持有的权限码（model.read / create / update / delete）。
+    # 模型是全局资源，判定轴是本组织角色，前端据此渲染侧边栏「模型中心」
+    # 与页面内的新增 / 编辑 / 删除按钮
+    model_permissions: list[str] = []
     visibility_choices: list[dict[str, str]]
 
 
@@ -91,8 +106,18 @@ class UserTenantAssign(BaseModel):
     tenant_id: int = Field(..., ge=1)
 
 
+class TenantMemberRoleUpdate(BaseModel):
+    """设置成员在本组织的「模型角色」（org 域角色 code）。空 = 清除，回落默认映射。"""
+
+    user_id: int = Field(..., ge=1)
+    org_role_code: Optional[str] = Field(default=None, max_length=64)
+
+
 @router.get("/context", response_model=OrgContextResponse, summary="当前用户的钥匙包")
-def get_org_context(ctx: PermissionDep) -> OrgContextResponse:
+def get_org_context(
+    ctx: PermissionDep,
+    db: Annotated[Session, Depends(get_db)],
+) -> OrgContextResponse:
     """前端启动时拉一次：X-Tenant-Id 请求头的值与可见范围选择器的默认项都来自这里。"""
     return OrgContextResponse(
         user_id=ctx.user_id,
@@ -100,6 +125,7 @@ def get_org_context(ctx: PermissionDep) -> OrgContextResponse:
         is_superuser=ctx.is_superuser,
         tenant_role=ctx.tenant_role,
         org_scopes=sorted(ctx.org_scopes),
+        model_permissions=sorted(permission_service.model_permissions_for(db, ctx)),
         visibility_choices=permission_service.visibility_choices(),
     )
 
@@ -398,6 +424,8 @@ class RoleOut(BaseModel):
     name: str
     description: str
     is_builtin: bool
+    #: 作用域：kb=知识库角色（只承载 kb.*），org=模型角色（只承载 model.*）
+    scope: str = "kb"
     permissions: list[str] = Field(default_factory=list)
     #: 有多少条授权在用这个角色。界面靠它回答「这个角色能不能删」
     #: （delete_role 在还有授权时会拒），也顺带说明「改了权限会影响多少人」
@@ -409,6 +437,8 @@ class RoleCreate(BaseModel):
                       description="角色标识，同一租户内唯一")
     name: str = Field(..., min_length=1, max_length=64)
     description: str = Field(default="", max_length=255)
+    #: 角色作用域，决定能承载哪类权限、在哪个入口被分配。默认 kb（知识库角色）
+    scope: Literal["kb", "org"] = "kb"
     permissions: list[str] = Field(default_factory=list,
                                    description="权限码列表，取自 GET /org/permissions")
 
@@ -437,15 +467,27 @@ class PermissionOut(BaseModel):
 def list_permissions(
     _: Annotated[User, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
+    scope: Optional[str] = Query(
+        default=None, description="按作用域过滤：kb（含 document）/ org（model）"
+    ),
 ) -> list[PermissionOut]:
-    """系统里一共有哪些权限。前端做「角色 → 权限」勾选矩阵的数据源。"""
+    """系统里一共有哪些权限。前端做「角色 → 权限」勾选矩阵的数据源。
+
+    `scope=kb` → 只回 kb / document 资源；`scope=org` → 只回 model 资源；
+    不传 → 全部。
+    """
     from app.models.tenant import Permission
+
+    stmt = select(Permission)
+    if scope == permission_service.ROLE_SCOPE_KB:
+        stmt = stmt.where(Permission.resource.in_(("kb", "document")))
+    elif scope == permission_service.ROLE_SCOPE_ORG:
+        stmt = stmt.where(Permission.resource == "model")
 
     return [
         PermissionOut(code=p.code, resource=p.resource, action=p.action,
                       description=p.description)
-        for p in db.scalars(select(Permission).order_by(Permission.resource,
-                                                       Permission.action)).all()
+        for p in db.scalars(stmt.order_by(Permission.resource, Permission.action)).all()
     ]
 
 
@@ -454,14 +496,18 @@ def list_roles(
     ctx: PermissionDep,
     _: Annotated[User, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
+    scope: Optional[str] = Query(
+        default=None, description="按作用域过滤：kb / org；不传返回全部"
+    ),
 ) -> list[RoleOut]:
-    """内置角色（所有租户共用）+ 本租户自定义的角色。"""
+    """内置角色（所有租户共用）+ 本租户自定义的角色。可按作用域过滤。"""
     from app.models.tenant import Grant, Role, RolePermission
 
+    conds = [or_(Role.tenant_id.is_(None), Role.tenant_id == ctx.tenant_id)]
+    if scope:
+        conds.append(Role.scope == scope)
     rows = db.scalars(
-        select(Role).where(
-            or_(Role.tenant_id.is_(None), Role.tenant_id == ctx.tenant_id)
-        ).order_by(Role.tenant_id.isnot(None), Role.id)
+        select(Role).where(*conds).order_by(Role.tenant_id.isnot(None), Role.id)
     ).all()
     perms_by_role: dict[int, list[str]] = {}
     for rp in db.scalars(select(RolePermission)).all():
@@ -479,6 +525,7 @@ def list_roles(
         RoleOut(
             id=int(r.id), code=str(r.code), name=str(r.name),
             description=str(r.description or ""), is_builtin=bool(r.is_builtin),
+            scope=str(getattr(r, "scope", "kb") or "kb"),
             permissions=sorted(perms_by_role.get(int(r.id), [])),
             usage_count=usage_by_role.get(int(r.id), 0),
         )
@@ -502,14 +549,21 @@ def create_role(
     taken = db.scalar(select(Role).where(Role.code == body.code))
     if taken is not None:
         raise HTTPException(status_code=409, detail=f"角色标识「{body.code}」已被占用")
-    known = {p.code for p in db.scalars(select(Permission)).all()}
-    unknown = [c for c in body.permissions if c not in known]
+    perms_by_code = {p.code: str(p.resource) for p in db.scalars(select(Permission)).all()}
+    unknown = [c for c in body.permissions if c not in perms_by_code]
     if unknown:
         raise HTTPException(status_code=400,
                             detail=f"未知的权限码：{'、'.join(unknown)}")
+    allowed = _scope_allowed_resources(body.scope)
+    out_of_scope = [c for c in body.permissions if perms_by_code.get(c) not in allowed]
+    if out_of_scope:
+        raise HTTPException(
+            status_code=400,
+            detail=f"以下权限不属于该角色作用域（{body.scope}）：{'、'.join(out_of_scope)}",
+        )
 
     role = Role(tenant_id=ctx.tenant_id, code=body.code, name=body.name,
-                description=body.description, is_builtin=False)
+                description=body.description, is_builtin=False, scope=body.scope)
     db.add(role)
     db.commit()
     db.refresh(role)
@@ -519,12 +573,12 @@ def create_role(
 
     permission_service.record_audit(
         db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id, action="create_role",
-        target=f"role:{role.id}", detail={"code": body.code,
+        target=f"role:{role.id}", detail={"code": body.code, "scope": body.scope,
                                           "permissions": sorted(set(body.permissions))},
     )
     return RoleOut(id=int(role.id), code=str(role.code), name=str(role.name),
                    description=str(role.description or ""), is_builtin=False,
-                   permissions=sorted(set(body.permissions)))
+                   scope=str(role.scope), permissions=sorted(set(body.permissions)))
 
 
 @router.patch("/roles/{role_id}", response_model=RoleOut, summary="编辑自定义角色（管理员）")
@@ -560,10 +614,20 @@ def update_role(
     db.commit()
 
     if body.permissions is not None:
-        known = {p.code for p in db.scalars(select(Permission)).all()}
-        unknown = [c for c in body.permissions if c not in known]
+        role_scope = str(getattr(role, "scope", "kb") or "kb")
+        perms_by_code = {p.code: str(p.resource)
+                         for p in db.scalars(select(Permission)).all()}
+        unknown = [c for c in body.permissions if c not in perms_by_code]
         if unknown:
             raise HTTPException(status_code=400, detail=f"未知的权限码：{'、'.join(unknown)}")
+        allowed = _scope_allowed_resources(role_scope)
+        out_of_scope = [c for c in body.permissions
+                        if perms_by_code.get(c) not in allowed]
+        if out_of_scope:
+            raise HTTPException(
+                status_code=400,
+                detail=f"以下权限不属于该角色作用域（{role_scope}）：{'、'.join(out_of_scope)}",
+            )
         # 先清后插：整份覆盖
         for rp in db.scalars(
             select(RolePermission).where(RolePermission.role_id == role_id)
@@ -592,6 +656,7 @@ def update_role(
     return RoleOut(
         id=int(role.id), code=str(role.code), name=str(role.name),
         description=str(role.description or ""), is_builtin=False,
+        scope=str(getattr(role, "scope", "kb") or "kb"),
         permissions=codes,
     )
 
@@ -674,10 +739,57 @@ def list_org_tenant_members(
             "user_id": int(u.id),
             "username": str(u.username),
             "role": str(m.role),
+            "org_role_code": m.org_role_code,
             "created_at": m.created_at.isoformat() if m.created_at else None,
         }
         for m, u in rows
     ]
+
+
+@router.patch("/tenant-members", summary="设置成员的模型（组织域）角色（管理员）")
+def set_tenant_member_org_role(
+    body: TenantMemberRoleUpdate,
+    ctx: OrgAdminDep,
+    db: Annotated[Session, Depends(get_db)],
+) -> dict:
+    """给本组织成员指定「模型角色」（org 域角色的 code）。
+
+    - `org_role_code` 为空 → 清除，模型权限回落 `tenant_role` 硬编码映射；
+    - 非空 → 必须是存在且 `scope='org'` 的角色（内置或本租户自定义），否则 400；
+    - 目标用户不在本组织成员表 → 404（跨组织一律看不到）。
+    """
+    from app.models.tenant import Role, TenantMember
+
+    code = (body.org_role_code or "").strip()
+    if code:
+        role = db.scalar(
+            select(Role).where(
+                Role.code == code,
+                Role.scope == permission_service.ROLE_SCOPE_ORG,
+                or_(Role.tenant_id.is_(None), Role.tenant_id == ctx.tenant_id),
+            )
+        )
+        if role is None:
+            raise HTTPException(status_code=400, detail="模型角色不存在或不属于本组织")
+
+    member = db.scalar(
+        select(TenantMember).where(
+            TenantMember.user_id == body.user_id,
+            TenantMember.tenant_id == ctx.tenant_id,
+        )
+    )
+    if member is None:
+        raise HTTPException(status_code=404, detail="该用户不在本组织成员名单中")
+
+    member.org_role_code = code or None
+    db.commit()
+    permission_service.record_audit(
+        db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id,
+        action="set_org_role", target=f"tenant_member:{body.user_id}",
+        detail={"org_role_code": member.org_role_code},
+    )
+    return {"ok": True, "user_id": int(body.user_id),
+            "org_role_code": member.org_role_code}
 
 @router.get("/permission-audit", summary="权限变更审计（管理员）")
 def list_permission_audit(

@@ -10,9 +10,13 @@
 
 对象 key 规范（多租户隔离路径）：
     tenants/{tenant_id}/knowledge_bases/{kb_id}/documents/{task_id}_{safe_name}
+
+解析产物同样走本适配器，key 以 `parsed/` 开头（见 app/services/parsed_store.py），
+与上面原文档的命名空间并列，互不覆盖。
 """
 from __future__ import annotations
 
+import io
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -94,6 +98,30 @@ class BaseStorage(ABC):
     @abstractmethod
     def iterate_range(self, key: str, start: int, end: int) -> Iterator[bytes]:
         """按字节区间流式读取（音视频 Range 206 的数据源，禁止全量入内存）。"""
+
+    def save_bytes(self, key: str, data: bytes, content_type: str = "") -> StoredObject:
+        """小文件写入（快照 HTML / 抓取的页面文本 / 附件）。
+
+        默认实现包一层 save_stream：已知长度走单请求上传，两个驱动零实现即可复用。
+        """
+        return self.save_stream(
+            io.BytesIO(data), key=key, length=len(data), content_type=content_type
+        )
+
+    @abstractmethod
+    def localize(self, key: str) -> Optional[Path]:
+        """确保对象本地可读并返回本地路径；对象不存在返回 None（不抛异常）。
+
+        与 download_to 的区别：download_to 面向「必须拿到」的解析输入（缺失抛错），
+        localize 面向「可能不在」的按需读取（对应 HTTP 404 语义），调用方无需 try。
+        """
+
+    @abstractmethod
+    def delete_prefix(self, prefix: str) -> int:
+        """删除整个 key 前缀（目录语义），返回被删对象数；不存在返回 0。
+
+        prefix 会规范化为以 "/" 结尾后再匹配，避免 "…/t1" 误删 "…/t10"。
+        """
 
     def health(self) -> dict[str, Any]:
         return {"driver": self.driver, "ok": True}

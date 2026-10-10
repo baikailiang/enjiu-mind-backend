@@ -20,9 +20,12 @@ OpenAI 兼容接口，也能走这里。
 
 其他模块的接法（模型中心登记 → 解析 → 调用），与知识库解析文本向量同一条路：
 
-    record = ai_model_service.get_default_embedding_model(db)
+    record = ai_model_service.get_default_embedding_model(db, tenant_id=tenant_id)
     config = dashscope_embedding_client.config_from_model(record)
     vectors = dashscope_embedding_client.embed_texts(["一段文本"], config)
+
+`tenant_id` 是归属参数（与另三条链路同约定）：向量写进哪个租户的集合，就必须用
+哪个租户的模型。拿不到租户时不要省略它去「随便取一条默认」，那只认平台级记录。
 """
 import logging
 from http import HTTPStatus

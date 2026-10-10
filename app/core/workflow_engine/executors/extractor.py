@@ -82,6 +82,7 @@ class ParameterExtractorExecutor(NodeExecutor):
             # 只在模型中心配了密钥的部署里提取器也能直接跑
             model_type=str(ctx.get("model_type") or ""),
             node_id=ctx.node.id,
+            tenant_id=ctx.tenant_id,
         )
         raw, usage, _ = await chat_completion(
             cfg,

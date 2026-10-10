@@ -12,6 +12,7 @@ from app.models.import_task import (
     IMPORT_STATUS_SUCCESS,
     IMPORT_STATUS_UNFINISHED,
     KnowledgeImportTask,
+    TASK_TYPE_REINDEX,
 )
 from app.models.knowledge import KnowledgeBase
 from app.schemas.knowledge import KnowledgeBaseCreate, KnowledgeBaseUpdate
@@ -282,13 +283,21 @@ def get_doc_stats(
 
 
 def _validate_embedding_model(
-    db: Session, model_id: Optional[int], *, required: bool = False
+    db: Session,
+    model_id: Optional[int],
+    *,
+    tenant_id: Optional[int] = None,
+    required: bool = False,
 ) -> None:
-    """知识库配置的向量模型必须是模型中心里启用中的向量模型。
+    """知识库配置的向量模型必须是**本租户可用的、启用中的**向量模型。
 
     校验放在服务层而不是接口层：创建和编辑两条路径共用同一条规则。
     创建时向量模型是必选项（required=True，不选不能建库）；编辑路径
     model_id 为 None 表示「显式清除本库配置、回退模型中心默认」，放行。
+
+    `tenant_id` 必须传真实租户：模型是组织私有资源，不传就等于放行任意
+    id —— 建库时逐个试 id 就能绑上别的组织登记的向量模型（连同对方的
+    接口地址与密钥）去入库。
     """
     if model_id is None:
         if required:
@@ -296,11 +305,15 @@ def _validate_embedding_model(
                 "请选择向量模型：知识库必须绑定一个向量模型"
             )
         return
-    ai_model_service.get_valid_embedding_model(db, model_id)
+    ai_model_service.get_valid_embedding_model(db, model_id, tenant_id=tenant_id)
 
 
-def create(db: Session, kb_in: KnowledgeBaseCreate) -> KnowledgeBase:
-    _validate_embedding_model(db, kb_in.embedding_model_id, required=True)
+def create(
+    db: Session, kb_in: KnowledgeBaseCreate, *, tenant_id: Optional[int] = None
+) -> KnowledgeBase:
+    _validate_embedding_model(
+        db, kb_in.embedding_model_id, tenant_id=tenant_id, required=True
+    )
     kb = KnowledgeBase(
         name=kb_in.name,
         description=kb_in.description,
@@ -319,8 +332,14 @@ def update(db: Session, db_kb: KnowledgeBase, kb_in: KnowledgeBaseUpdate) -> Kno
 
     embedding_model_id 只在请求里带了才动：显式 null 表示清除本库配置、
     回退到模型中心的默认向量模型，不带表示维持原状。
+
+    向量模型的归属校验用**知识库自己的** tenant_id，不取调用方的 —— 编辑路径
+    上两个值本来就该一致，用库上的那份更稳（这个字段是资源的属性，不该随
+    谁来调它而变）。
     """
-    _validate_embedding_model(db, kb_in.embedding_model_id)
+    _validate_embedding_model(
+        db, kb_in.embedding_model_id, tenant_id=getattr(db_kb, "tenant_id", None)
+    )
     db_kb.name = kb_in.name
     db_kb.description = kb_in.description
     db_kb.icon = kb_in.icon
@@ -331,7 +350,35 @@ def update(db: Session, db_kb: KnowledgeBase, kb_in: KnowledgeBaseUpdate) -> Kno
     return db_kb
 
 
+
 def delete(db: Session, db_kb: KnowledgeBase) -> None:
     db_kb.is_deleted = True
     db_kb.deleted_at = func.now()
     db.commit()
+
+
+def needs_reindex_after_update(
+    db: Session, db_kb: KnowledgeBase, *, previous_model_id: Optional[int]
+) -> bool:
+    """改绑向量模型后是否建议重建索引（供编辑接口回填 `needs_reindex`）。
+
+    判据：**库内有已成功导入的文档** 且 **向量模型发生了变化**。
+
+    维度是否相同不重要 —— 同维度换模型（如智谱 ↔ 百炼各自的 1024 档）向量空间也变了，
+    检索会**静默**给出无意义的结果，比异维度那种「旧文档直接搜不到」更难发现。
+
+    调用方必须在 `update` **之前**把旧的 `embedding_model_id` 记下来传进来：
+    update 之后 ORM 对象上已经是新值了。
+    """
+    if previous_model_id == db_kb.embedding_model_id:
+        return False
+    has_docs = db.scalar(
+        select(func.count())
+        .select_from(KnowledgeImportTask)
+        .where(
+            KnowledgeImportTask.kb_id == db_kb.id,
+            KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
+            KnowledgeImportTask.task_type != TASK_TYPE_REINDEX,
+        )
+    )
+    return bool(has_docs)

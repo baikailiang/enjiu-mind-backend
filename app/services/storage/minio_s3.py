@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Optional
 
@@ -114,7 +115,18 @@ class MinioStorage(BaseStorage):
                     part_size=settings.STORAGE_MINIO_PART_SIZE,
                     content_type=content_type or "application/octet-stream",
                 )
-            return StoredObject(key=key, size=int(result.size or 0), driver=self.driver)
+            # ⚠️ 不能用 result.size：minio SDK 的 ObjectWriteResult 只有
+            # bucket_name / object_name / version_id / etag / http_headers /
+            # last_modified / location，**没有 size** —— 访问它会抛 AttributeError，
+            # 而那时对象其实已经写进桶里了，于是「上传成功却报失败」，
+            # 调用方（upload_dir）还会因为 keys 尚未记录而不回滚，留下垃圾对象。
+            # 长度已知时直接用入参；只有分片上传（length 未知）才回查一次。
+            if length is not None:
+                size = int(length)
+            else:
+                info = self._client.stat_object(self.bucket, key)
+                size = int(info.size or 0)
+            return StoredObject(key=key, size=size, driver=self.driver)
         except StorageError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -197,6 +209,35 @@ class MinioStorage(BaseStorage):
             raise
         except Exception as exc:  # noqa: BLE001
             raise StorageError(f"MinIO 区间读取失败（{key}）：{exc}") from exc
+
+    def localize(self, key: str) -> Optional[Path]:
+        """按需取回本地（命中缓存直接复用）；对象不存在返回 None。"""
+        try:
+            return self.download_to(key, self._cache_path(key))
+        except (StorageError, ValueError):
+            return None
+
+    def delete_prefix(self, prefix: str) -> int:
+        """删除整个前缀下的所有对象，并清掉对应的本地缓存子树。
+
+        前缀规范化成以 "/" 结尾再匹配——否则 list_objects("…/t1") 会连
+        "…/t10/…" 一起删掉。
+        """
+        normalized = prefix.strip("/")
+        if not normalized:
+            return 0
+        match_prefix = normalized + "/"
+        removed = 0
+        try:
+            for obj in self._client.list_objects(
+                self.bucket, prefix=match_prefix, recursive=True
+            ):
+                self._client.remove_object(self.bucket, obj.object_name)
+                removed += 1
+        except Exception:  # noqa: BLE001 - 批量清理失败只记日志，不阻塞删记录
+            log.warning("MinIO 前缀删除失败：prefix=%s", match_prefix, exc_info=True)
+        shutil.rmtree(self.cache_dir / normalized, ignore_errors=True)
+        return removed
 
     def health(self) -> dict[str, Any]:
         try:

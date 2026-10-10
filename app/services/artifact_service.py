@@ -374,23 +374,30 @@ def clean_output(kind: str, raw: str) -> str:
     return cleaner(raw) if cleaner else (raw or "").strip()
 
 
-def resolve_llm(db: Session, model_id: Optional[int] = None) -> Any:
+def resolve_llm(
+    db: Session, model_id: Optional[int] = None, *, tenant_id: Optional[int] = None
+) -> Any:
     """解析作答模型；模型中心没配就抛异常，由调用方转成 skipped。
 
     给了 model_id 就用模型中心里那一条「深度思考」记录（用户在弹窗里选的），
     否则沿用默认记录 —— 与 RAG 问答同源，不另起一套选择规则。
+
+    `tenant_id` 决定归属：显式指定的那条同样要过归属校验，否则传一个别组织的
+    id 就能用对方的接口地址与密钥生成产物。
     """
     if model_id is None:
         from app.services.rag_chat_service import resolve_chat_llm
 
-        return resolve_chat_llm(db)
+        return resolve_chat_llm(db, tenant_id=tenant_id)
 
     from app.core.workflow_engine.executors.llm import LlmConfig
     from app.models.ai_model import MODEL_TYPE_LLM, AiModel
-    from app.services import vlm_client
+    from app.services import ai_model_service, vlm_client
 
     record = db.get(AiModel, int(model_id))
     if record is None or record.model_type != MODEL_TYPE_LLM:
+        raise RuntimeError(f"模型中心里找不到这条深度思考模型：id={model_id}")
+    if not ai_model_service.usable_by(record, tenant_id):
         raise RuntimeError(f"模型中心里找不到这条深度思考模型：id={model_id}")
     if not record.enabled:
         raise RuntimeError(f"模型「{record.name}」已停用，请到模型中心启用或换一个")
@@ -420,9 +427,13 @@ def generate_artifact(
     filename: str,
     markdown: str,
     kind: str,
+    tenant_id: Optional[int] = None,
 ) -> ArtifactOutcome:
     """按需生成一种产物。语义与知识概览一致：环境未就绪返回 skipped，
     生成失败返回 failed，都不抛异常。调用方负责缓存判定与落库。
+
+    `tenant_id` 决定用哪个组织登记的大模型 —— 同一套模型解析在这里也必须
+    带租户，否则甲组织的文档会被乙组织登记的模型（以及密钥）处理。
     """
     label = ARTIFACT_LABELS.get(kind, kind)
     if kind not in _PROMPTS:
@@ -437,7 +448,7 @@ def generate_artifact(
     from app.services.rag_chat_service import resolve_chat_llm
 
     try:
-        llm = resolve_chat_llm(db)
+        llm = resolve_chat_llm(db, tenant_id=tenant_id)
     except Exception as exc:  # noqa: BLE001 - 模型未配置属环境未就绪
         log.info("%s跳过（无可用大模型）：%s task_id=%s", label, exc, task_id)
         return ArtifactOutcome(kind=kind, status=SUMMARY_STATUS_SKIPPED,

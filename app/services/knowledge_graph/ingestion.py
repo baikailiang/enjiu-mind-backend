@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
+import httpx
+
 from app.core.config import settings
 from app.services.knowledge_graph.ontology import (
     AlignmentResult,
@@ -54,7 +56,7 @@ KG_STATUS_DISABLED = "disabled"
 
 _MAX_NAME_CHARS = 80
 
-_SYSTEM_PROMPT = """你是产教融合课程知识图谱的抽取引擎。从给定的文档（培养方案/课程大纲/实训指导书）中抽取课程结构化信息。
+_SYSTEM_PROMPT = """你是产教融合课程知识图谱的抽取引擎。从给定的材料（培养方案 / 课程大纲 / 实训指导书 / 音视频转写文稿）中抽取课程结构化信息。
 
 【实体与关系（只能用这些，不得发明新类型）】
 实体：
@@ -81,11 +83,19 @@ _SYSTEM_PROMPT = """你是产教融合课程知识图谱的抽取引擎。从给
 1. 只抽取文档明确表达的内容，不推测；文档是单门课程时 courses 只输出一门。
 2. 实体名用规范简称（去掉编号与修饰）；同一实体只输出一次。
 3. 关系两端的实体名必须能在对应列表中找到。
-4. 没有可抽取内容时输出 {"courses": [], "knowledge_points": [], "practicums": [], "tools": [], "prerequisites": []}。"""
+4. 没有可抽取内容时输出 {"courses": [], "knowledge_points": [], "practicums": [], "tools": [], "prerequisites": []}。
+5. 材料可能是音视频的语音转写文稿：行首的 `[时间戳]`、说话人标签（如「张三：」）以及「画面描述」「关键帧」表格都只是来源标记，不是课程内容，实体名里不得包含它们；转写是口语，同一知识点被反复提到时只输出一次。"""
+
+
+# 转写文稿的行首时间戳（`[00:01:23]` / `00:01:23`）。音视频导入时正文是
+# `[时间戳] 说话人：正文` 的形式，LLM 偶尔会把时间戳连同正文一起当名字返回；
+# 实体名不可能以时间戳开头，所以在入库前无条件剥掉，不依赖提示词的遵从度
+_TIMESTAMP_PREFIX = re.compile(r"^\[?\d{1,2}:\d{2}(?::\d{2})?\]?\s*")
 
 
 def _norm_name(raw: object) -> str:
     text = str(raw or "").strip().strip("《》\"'“”‘’()（）")
+    text = _TIMESTAMP_PREFIX.sub("", text)
     text = re.sub(r"\s+", "", text)
     return text[:_MAX_NAME_CHARS]
 
@@ -93,12 +103,14 @@ def _norm_name(raw: object) -> str:
 # ═══════════════════════ LLM 抽取（动态层结构） ═══════════════════════════
 
 
-def _resolve_llm(db, config: Optional[dict] = None):
+def _resolve_llm(db, config: Optional[dict] = None, *, tenant_id: Optional[int] = None):
     """图谱抽取用的大模型。
 
     导入向导里用户可以给「知识图谱」单独指定一个深度思考模型
-    （config 的 kg_model_id）；不指定就用全局默认记录 ——
+    （config 的 kg_model_id）；不指定就用默认记录 ——
     和知识概览同一个约定，模型被删/停用时由 resolve_chat_llm 回落默认。
+
+    `tenant_id` 决定归属：图谱写进的是租户自己的库，模型也得用同租户的。
     """
     from app.services.rag_chat_service import resolve_chat_llm
 
@@ -108,13 +120,11 @@ def _resolve_llm(db, config: Optional[dict] = None):
     except (TypeError, ValueError):
         # 值不合法就当没指定：走默认记录，比让整个图谱抽取失败划算
         model_id = None
-    return resolve_chat_llm(db, model_id)
+    return resolve_chat_llm(db, model_id, tenant_id=tenant_id)
 
 
 def _chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str) -> str:
     """同步对话调用：按地址路由三家 SDK / OpenAI 兼容端点（与摘要服务同构）。"""
-    import httpx
-
     from app.services import dashscope_client, volces_client, zhipu_client
 
     for probe in (dashscope_client.is_dashscope_native_base, zhipu_client.is_zhipu_base,
@@ -131,12 +141,17 @@ def _chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str)
             )
             return text
     endpoint = api_base.rstrip("/") + "/chat/completions"
+    body: dict = {"model": model, "messages": messages, "stream": False,
+                  "temperature": 0.1}
+    # 只在显式配置了上限时才带 max_tokens：推理模型的思考 token 也算在额度里，
+    # 压得太低会把 JSON 截断成解析失败，默认不设（见 config.KG_LLM_MAX_TOKENS）
+    if settings.KG_LLM_MAX_TOKENS > 0:
+        body["max_tokens"] = settings.KG_LLM_MAX_TOKENS
     response = httpx.post(
         endpoint,
         headers={"Content-Type": "application/json",
                  "Authorization": f"Bearer {api_key}"},
-        json={"model": model, "messages": messages, "stream": False,
-              "temperature": 0.1},
+        json=body,
         timeout=settings.KG_LLM_TIMEOUT,
     )
     response.raise_for_status()
@@ -272,13 +287,14 @@ def _build_batches(markdown: str, config: dict) -> list[str]:
 def extract_course_structure(
     db, *, task_id: str, filename: str, markdown: str, config: dict,
     progress: Optional[Callable] = None,
+    tenant_id: Optional[int] = None,
 ) -> tuple[CourseExtraction, str]:
     """LLM 抽取课程结构，返回（干净化结果, 模型名）。失败抛异常由上层兜底。"""
     batches = _build_batches(markdown, config)
     if not batches:
         raise RuntimeError("文档没有可抽取的正文")
 
-    llm = _resolve_llm(db, config)
+    llm = _resolve_llm(db, config, tenant_id=tenant_id)
     merged = CourseExtraction()
     failures = 0
     for index, batch in enumerate(batches, start=1):
@@ -302,7 +318,11 @@ def extract_course_structure(
                 merged.prerequisites.extend(partial.prerequisites)
                 last_error = None
                 break
-            except (RuntimeError, ValueError) as exc:
+            except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+                # httpx 的异常链是 ReadTimeout -> TimeoutException -> TransportError
+                # -> HTTPError -> Exception，**不是 RuntimeError 也不是 ValueError**，
+                # 只写前两者的话「网络抖动兜底」形同虚设：抖一次直接失败，
+                # 一次重试都不会发生（KG_LLM_MAX_RETRIES 成了死配置）
                 last_error = exc
                 time.sleep(1)
         if last_error is not None:
@@ -365,6 +385,20 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
                   kb_name: str, extraction: CourseExtraction,
                   alignments: list[AlignmentResult], key: dict,
                   counts: dict) -> None:
+    """把一次抽取写进 Neo4j（幂等）。
+
+    **写入字段必须与 Mock 路径（`_ingest_mock`）逐项一致**，这里踩过两次坑：
+
+    1. **关系上要写 tenant_id**：读取侧 `Neo4jGraph.all_rels` 按 `r.tenant_id = $t`
+       过滤，只写 task_id 的关系会「写得进、读不出」——图里明明有边，接口却返回空，
+       前端只能看到一堆孤立的点。
+    2. **节点上要写 task_id**：任务级图谱接口（`GET /knowledge/{kb}/import-tasks/
+       {task}/graph`）是按 `n.task_id` 挑出本任务节点的，没有这个属性就一个节点都
+       选不出来；按 provenance 的清理也依赖它回收孤立节点。
+
+    这两处都是 Mock 驱动本来就对的（`kg_rels` 有 tenant_id 列、节点 props 带
+    task_id），所以只跑 Mock 的用例看不见 —— 改动时务必对照 `_ingest_mock`。
+    """
     # 幂等清理：只删本任务 provenance 的关系，孤立动态节点一并回收
     graph.run(
         "MATCH ()-[r {task_id: $t}]->() DELETE r WITH count(r) AS _ "
@@ -373,23 +407,23 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
     # 专业（动态层 MERGE）
     graph.run(
         f"MERGE (p:{LABEL_PROGRAM_MAJOR} {{id: $id, tenant_id: $tn}}) "
-        "SET p.name = $name, p.grade_year = $grade",
+        "SET p.name = $name, p.grade_year = $grade, p.task_id = $task",
         id=key["major"].format(kb=kb_id, name=""), tn=tenant_id,
-        name=kb_name or f"知识库 {kb_id}", grade="",
+        name=kb_name or f"知识库 {kb_id}", grade="", task=task_id,
     )
     counts["nodes"] += 1
 
     for course in extraction.courses:
         graph.run(
             f"MERGE (c:{LABEL_COURSE_INSTANCE} {{id: $id, tenant_id: $tn}}) "
-            "SET c.name=$name, c.course_code=$code, c.credit=$credit",
+            "SET c.name=$name, c.course_code=$code, c.credit=$credit, c.task_id=$task",
             id=f"kb{kb_id}:course:{course['name']}", tn=tenant_id,
             name=course["name"], code=course.get("course_code", ""),
-            credit=course.get("credit"))
+            credit=course.get("credit"), task=task_id)
         graph.run(
             f"MATCH (p:{LABEL_PROGRAM_MAJOR} {{id: $pid, tenant_id: $tn}}) "
             f"MATCH (c:{LABEL_COURSE_INSTANCE} {{id: $cid, tenant_id: $tn}}) "
-            f"MERGE (p)-[r:{REL_HAS_COURSE}]->(c) SET r.task_id=$task",
+            f"MERGE (p)-[r:{REL_HAS_COURSE}]->(c) SET r.task_id=$task, r.tenant_id=$tn",
             pid=key["major"].format(kb=kb_id, name=""),
             cid=f"kb{kb_id}:course:{course['name']}", tn=tenant_id, task=task_id)
         counts["nodes"] += 1
@@ -398,12 +432,13 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
     for kp in extraction.knowledge_points:
         graph.run(
             f"MERGE (k:{LABEL_KNOWLEDGE_POINT} {{id: $id, tenant_id: $tn}}) "
-            "SET k.name=$name",
-            id=f"kb{kb_id}:kp:{kp['name']}", tn=tenant_id, name=kp["name"])
+            "SET k.name=$name, k.task_id=$task",
+            id=f"kb{kb_id}:kp:{kp['name']}", tn=tenant_id, name=kp["name"],
+            task=task_id)
         graph.run(
             f"MATCH (c:{LABEL_COURSE_INSTANCE} {{id: $cid, tenant_id: $tn}}) "
             f"MATCH (k:{LABEL_KNOWLEDGE_POINT} {{id: $kid, tenant_id: $tn}}) "
-            f"MERGE (c)-[r:{REL_CONTAINS}]->(k) SET r.task_id=$task",
+            f"MERGE (c)-[r:{REL_CONTAINS}]->(k) SET r.task_id=$task, r.tenant_id=$tn",
             cid=f"kb{kb_id}:course:{kp['course']}",
             kid=f"kb{kb_id}:kp:{kp['name']}", tn=tenant_id, task=task_id)
         counts["nodes"] += 1
@@ -412,13 +447,14 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
     for practicum in extraction.practicums:
         graph.run(
             f"MERGE (pp:{LABEL_PRACTICUM_PROJECT} {{id: $id, tenant_id: $tn}}) "
-            "SET pp.name=$name, pp.duration_hours=$hours",
+            "SET pp.name=$name, pp.duration_hours=$hours, pp.task_id=$task",
             id=f"kb{kb_id}:practicum:{practicum['name']}", tn=tenant_id,
-            name=practicum["name"], hours=practicum.get("duration_hours"))
+            name=practicum["name"], hours=practicum.get("duration_hours"),
+            task=task_id)
         graph.run(
             f"MATCH (c:{LABEL_COURSE_INSTANCE} {{id: $cid, tenant_id: $tn}}) "
             f"MATCH (pp:{LABEL_PRACTICUM_PROJECT} {{id: $pid, tenant_id: $tn}}) "
-            f"MERGE (c)-[r:{REL_PRACTICED_BY}]->(pp) SET r.task_id=$task",
+            f"MERGE (c)-[r:{REL_PRACTICED_BY}]->(pp) SET r.task_id=$task, r.tenant_id=$tn",
             cid=f"kb{kb_id}:course:{practicum['course']}",
             pid=f"kb{kb_id}:practicum:{practicum['name']}",
             tn=tenant_id, task=task_id)
@@ -428,13 +464,13 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
     for tool in extraction.tools:
         graph.run(
             f"MERGE (t:{LABEL_TOOL_TECHNOLOGY} {{id: $id, tenant_id: $tn}}) "
-            "SET t.name=$name, t.version=$version",
+            "SET t.name=$name, t.version=$version, t.task_id=$task",
             id=f"kb{kb_id}:tool:{tool['name']}", tn=tenant_id,
-            name=tool["name"], version=tool.get("version", ""))
+            name=tool["name"], version=tool.get("version", ""), task=task_id)
         graph.run(
             f"MATCH (pp:{LABEL_PRACTICUM_PROJECT} {{id: $pid, tenant_id: $tn}}) "
             f"MATCH (t:{LABEL_TOOL_TECHNOLOGY} {{id: $tid, tenant_id: $tn}}) "
-            f"MERGE (pp)-[r:{REL_USES}]->(t) SET r.task_id=$task",
+            f"MERGE (pp)-[r:{REL_USES}]->(t) SET r.task_id=$task, r.tenant_id=$tn",
             pid=f"kb{kb_id}:practicum:{tool['practicum']}",
             tid=f"kb{kb_id}:tool:{tool['name']}", tn=tenant_id, task=task_id)
         counts["nodes"] += 1
@@ -444,7 +480,7 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
         graph.run(
             f"MATCH (a:{LABEL_COURSE_INSTANCE} {{id: $aid, tenant_id: $tn}}) "
             f"MATCH (b:{LABEL_COURSE_INSTANCE} {{id: $bid, tenant_id: $tn}}) "
-            f"MERGE (a)-[r:{REL_PREREQUISITE_OF}]->(b) SET r.task_id=$task",
+            f"MERGE (a)-[r:{REL_PREREQUISITE_OF}]->(b) SET r.task_id=$task, r.tenant_id=$tn",
             aid=f"kb{kb_id}:course:{pre['course']}",
             bid=f"kb{kb_id}:course:{pre['next']}", tn=tenant_id, task=task_id)
         counts["edges"] += 1
@@ -458,7 +494,7 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
             f"MATCH (c:IndustrySkillConcept {{id: $cid, tenant_id: $tn}}) "
             f"MATCH (k:{LABEL_KNOWLEDGE_POINT} {{id: $kid, tenant_id: $tn}}) "
             f"MERGE (k)-[r:{REL_RESOLVED_TO}]->(c) "
-            "SET r.task_id=$task, r.similarity=$sim",
+            "SET r.task_id=$task, r.tenant_id=$tn, r.similarity=$sim",
             cid=alignment.concept_id, kid=alignment.kp_node_id,
             tn=tenant_id, task=task_id, sim=alignment.similarity)
         counts["aligned"] += 1
@@ -558,7 +594,8 @@ def build_for_task(
     try:
         extraction, model = extract_course_structure(
             db, task_id=task.task_id, filename=task.filename,
-            markdown=markdown, config=config, progress=progress)
+            markdown=markdown, config=config, progress=progress,
+            tenant_id=tenant_id)
 
         # 对齐桥梁：知识点文本 -> IndustrySkillConcept（>= 阈值命中）
         kp_texts = [kp["name"] for kp in extraction.knowledge_points]

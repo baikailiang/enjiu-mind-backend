@@ -115,7 +115,7 @@ def _stub_llm(monkeypatch, counter=None):
 
     monkeypatch.setattr(
         "app.services.rag_chat_service.resolve_chat_llm",
-        lambda db: LlmConfig("zhipu", "glm-4", "https://x", "k"))
+        lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"))
     from app.services.global_graph import summarizer as sz
 
     calls = counter if counter is not None else {"n": 0}
@@ -259,7 +259,7 @@ class TestMacroAnalysis:
 
         monkeypatch.setattr(
             "app.services.rag_chat_service.resolve_chat_llm",
-            lambda db: LlmConfig("zhipu", "glm-4", "https://x", "k"))
+            lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"))
 
         async def fake_chat(cfg, messages, **kw):
             prompt = messages[0]["content"]
@@ -282,7 +282,7 @@ class TestMacroAnalysis:
     def test_degraded_without_llm(self, workspace, monkeypatch):
         self._built_graph(workspace, monkeypatch)
 
-        def no_model(db):
+        def no_model(db, *a, **kw):
             raise RuntimeError("模型中心里没有可用的大语言模型")
 
         from app.services import rag_chat_service

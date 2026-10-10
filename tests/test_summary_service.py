@@ -126,7 +126,7 @@ def _stub_llm(monkeypatch, reply_or_exc):
 
     monkeypatch.setattr(
         "app.services.rag_chat_service.resolve_chat_llm",
-        lambda db: LlmConfig("zhipu", "glm-4", "https://x", "k"),
+        lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"),
     )
 
     def fake_chat(messages, *, api_base, api_key, model):
@@ -238,7 +238,7 @@ def test_summarize_document_skips_when_disabled(monkeypatch):
 
 
 def test_summarize_document_skips_without_llm(monkeypatch):
-    def no_model(db):
+    def no_model(db, *a, **kw):
         raise RuntimeError("模型中心里没有可用的大语言模型")
 
     monkeypatch.setattr("app.services.rag_chat_service.resolve_chat_llm", no_model)
@@ -419,7 +419,7 @@ def test_generate_artifact_skips_empty_markdown():
 
 
 def test_generate_artifact_skips_without_llm(monkeypatch):
-    def no_model(db):
+    def no_model(db, *a, **kw):
         raise RuntimeError("模型中心里没有可用的大语言模型")
 
     monkeypatch.setattr("app.services.rag_chat_service.resolve_chat_llm", no_model)
@@ -441,7 +441,7 @@ def test_generate_artifact_success(monkeypatch, kind, reply, expect_prefix):
 
     monkeypatch.setattr(
         "app.services.rag_chat_service.resolve_chat_llm",
-        lambda db: LlmConfig("zhipu", "glm-4", "https://x", "k"),
+        lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"),
     )
     monkeypatch.setattr(
         artifact_service, "chat_text", lambda messages, **kw: reply)
@@ -459,7 +459,7 @@ def test_generate_artifact_failed_after_retries(monkeypatch):
 
     monkeypatch.setattr(
         "app.services.rag_chat_service.resolve_chat_llm",
-        lambda db: LlmConfig("zhipu", "glm-4", "https://x", "k"),
+        lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"),
     )
     monkeypatch.setattr(
         artifact_service, "chat_text",
@@ -511,7 +511,7 @@ def test_clean_output_delegates_per_kind():
 
 def test_resolve_llm_propagates_missing_model(monkeypatch):
     """模型中心没配时抛异常，由端点转成 error 事件——不能静默返回空产物。"""
-    def no_model(db):
+    def no_model(db, *a, **kw):
         raise RuntimeError("模型中心里没有可用的大语言模型")
 
     monkeypatch.setattr("app.services.rag_chat_service.resolve_chat_llm", no_model)
@@ -534,7 +534,9 @@ def test_pipeline_summarize_writes_summary_and_points(monkeypatch):
     monkeypatch.setattr(
         summary_service, "summarize_document",
         lambda db, **kw: (outcome, "新概览", points_json))
-    task = SimpleNamespace(task_id="tp1", filename="课程.pdf",
+    # 任务替身要带上真实的两个字段：`_summarize_document` 会读 config（向导里的
+    # overview_model_id / enable_overview）和 kb_id（拿知识库所属租户去解析模型）
+    task = SimpleNamespace(task_id="tp1", filename="课程.pdf", config="{}", kb_id=None,
                            summary="旧概览", key_points_json='["旧点"]')
     payload = import_task_service._summarize_document(
         None, task, SimpleNamespace(markdown="# 正文\n内容"))
@@ -555,7 +557,7 @@ def test_pipeline_summarize_without_points_writes_null(monkeypatch):
     monkeypatch.setattr(
         summary_service, "summarize_document",
         lambda db, **kw: (outcome, "纯段落", ""))
-    task = SimpleNamespace(task_id="tp1b", filename="课程.pdf",
+    task = SimpleNamespace(task_id="tp1b", filename="课程.pdf", config="{}", kb_id=None,
                            summary=None, key_points_json=None)
     import_task_service._summarize_document(
         None, task, SimpleNamespace(markdown="正文"))
@@ -572,7 +574,7 @@ def test_pipeline_summarize_failure_clears_stale_and_never_raises(monkeypatch):
         summary="", error="RuntimeError: 模型 429")
     monkeypatch.setattr(
         summary_service, "summarize_document", lambda db, **kw: (outcome, "", ""))
-    task = SimpleNamespace(task_id="tp2", filename="课程.pdf",
+    task = SimpleNamespace(task_id="tp2", filename="课程.pdf", config="{}", kb_id=None,
                            summary="旧概览", key_points_json='["旧点"]')
     payload = import_task_service._summarize_document(
         None, task, SimpleNamespace(markdown="# 正文\n内容"))
@@ -584,7 +586,7 @@ def test_pipeline_summarize_failure_clears_stale_and_never_raises(monkeypatch):
 
     monkeypatch.setattr(summary_service, "summarize_document", explode)
     payload = import_task_service._summarize_document(
-        None, SimpleNamespace(task_id="tp3", filename="f.pdf",
+        None, SimpleNamespace(task_id="tp3", filename="f.pdf", config="{}", kb_id=None,
                               summary=None, key_points_json=None),
         SimpleNamespace(markdown="正文"))
     assert payload["status"] == summary_service.SUMMARY_STATUS_FAILED

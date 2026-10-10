@@ -85,10 +85,33 @@ class KnowledgeBase(BaseModel):
     scope_id: Optional[int] = None
     owner_id: Optional[int] = None
     visibility: Optional[str] = None
-    # 当前用户能否编辑/删除（owner 或管理员）；由接口层按钥匙包填充
+    # 当前用户能否管理该知识库本身（改名 / 删除 / 成员管理）：owner 或超管。
+    # 由接口层按钥匙包填充
     can_manage: bool = False
+    # 当前用户能否往库里写内容（上传文档 / 触发 URL 抓取）。
+    # **与 can_manage 是两回事**：editor 成员能写内容、但不能管库。
+    # 前端据此决定「导入知识」这类内容写入口是否可见 —— 只看 can_manage 会把
+    # editor 的入口一起藏掉，完全不看则会把 viewer 的入口放出来（点进去才 403）。
+    can_write: bool = False
+    # 改绑向量模型后是否建议重建索引：库内已有已导入文档、且向量模型发生变化时为
+    # True（同维度换模型同样为 True —— 那种情况下检索是**静默**失效的，最隐蔽）。
+    # 只有编辑接口会填 True，其它读取场景恒为 False。
+    needs_reindex: bool = False
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ReindexResponse(BaseModel):
+    """按知识库重建索引的受理结果（202）。"""
+
+    batch_id: str = Field(description="本次重建批次标识，可用于轮询进度")
+    total: int = Field(description="纳入重建的文档数（不含被跳过的音视频）")
+    dispatched: int = Field(description="已成功投递给 worker 的任务数")
+    skipped_media: int = Field(
+        default=0,
+        description="因音视频需重新解析而跳过的数量；一期不支持，前端需明示用户"
+        "「音视频资料需重新上传或等待二期支持」",
+    )
 
 
 class KnowledgeBaseListResponse(BaseModel):

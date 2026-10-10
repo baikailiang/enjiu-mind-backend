@@ -292,6 +292,7 @@ def summarize_document(
     filename: str,
     markdown: str,
     model_id: Optional[int] = None,
+    tenant_id: Optional[int] = None,
 ) -> tuple[SummaryOutcome, str, str]:
     """生成知识概览与结构化知识点，返回 (结果, 概览文本, 知识点 JSON)。
 
@@ -299,7 +300,9 @@ def summarize_document(
     JSON 写进 key_points 列、把 to_result() 合进 result_json。本函数对「环境
     未就绪」返回 skipped（不出错），对生成失败返回 failed；都不抛异常。
 
-    `model_id` 是导入向导里用户指定的深度思考模型；不给就用全局默认记录。
+    `model_id` 是导入向导里用户指定的深度思考模型；不给就用默认记录。
+    `tenant_id` 决定「默认记录」按哪个组织解析 —— 不带就会落到平台级，
+    组织自己配的模型反而用不上，甚至用到别家的。
     """
     if not settings.SUMMARY_ENABLED:
         return (
@@ -318,7 +321,7 @@ def summarize_document(
     from app.services.rag_chat_service import resolve_chat_llm
 
     try:
-        llm = resolve_chat_llm(db, model_id)
+        llm = resolve_chat_llm(db, model_id, tenant_id=tenant_id)
     except Exception as exc:  # noqa: BLE001 - 模型未配置属环境未就绪，跳过而非失败
         log.info("知识概览跳过（无可用大模型）：%s task_id=%s", exc, task_id)
         return (

@@ -21,10 +21,15 @@ from app.api.v1.endpoints import knowledge as knowledge_router
 from app.core.config import settings
 from app.db.base_class import Base
 from app.models.knowledge import KnowledgeBase
-from app.models.tenant import OrgUnit, Tenant, UserOrgUnit
+from app.models.tenant import KbMember, OrgUnit, Role, RolePermission, Tenant, UserOrgUnit
 from app.models.user import User
 from app.services import permission_service
-from app.services.permission_service import PermissionContext
+from app.services.permission_service import (
+    KB_PERM_CONTENT_WRITE,
+    KB_PERM_MANAGE,
+    KB_PERM_READ,
+    PermissionContext,
+)
 
 
 # ═════════════════════════ 钥匙包判定矩阵 ═════════════════════════════════
@@ -300,7 +305,7 @@ class TestKnowledgeApiIsolation:
         from app.services import knowledge_service
 
         monkeypatch.setattr(knowledge_service, "_validate_embedding_model",
-                            lambda db, model_id, required=False: None)
+                            lambda db, model_id, **kw: None)
         resp = env.client.post("/knowledge", json={
             "name": "新库", "description": "d", "embedding_model_id": None,
         })
@@ -309,6 +314,36 @@ class TestKnowledgeApiIsolation:
             kb = db.scalar(select(KnowledgeBase).where(KnowledgeBase.name == "新库"))
             assert kb.tenant_id == 1 and kb.owner_id == 3
             assert kb.visibility == "PUBLIC_TENANT"  # 默认 = 旧行为
+
+    def test_add_kb_owner_as_member_is_rejected(self):
+        """创建者不该被加为成员。
+
+        他对库有全部权限（has_kb_permission 里 owner_id 一票通过），加进来只会让
+        成员列表多出一个「可改角色 / 可移除」的伪成员，而他的权限其实来自
+        owner_id、跟这条记录毫无关系 —— 自相矛盾且误导。
+        前端选人下拉已排除他，这里是后端防线（防直接调接口）。
+        """
+        env = _api_env()
+        env.state["user_id"] = 1  # alice = 公开库A 的创建者（owner_id=1）
+        resp = env.client.post(
+            "/knowledge/1/members", json={"user_id": 1, "role": "viewer"}
+        )
+        assert resp.status_code == 400
+        assert "创建者" in resp.json()["detail"]
+
+    def test_add_regular_member_still_works(self):
+        """对照组：非创建者照常能加 —— 别把校验写宽了（挡住所有人才是 bug）。"""
+        env = _api_env()
+        from app.models.tenant import Role
+
+        with env.session_factory() as db:
+            db.add(Role(id=1, code="viewer", name="只读", is_builtin=True, scope="kb"))
+            db.commit()
+        env.state["user_id"] = 1  # alice 管自己的库
+        resp = env.client.post(
+            "/knowledge/1/members", json={"user_id": 3, "role": "viewer"}
+        )
+        assert resp.status_code == 201, resp.text
 
     def test_can_manage_flag_in_list_response(self):
         env = _api_env()
@@ -327,6 +362,11 @@ class TestKnowledgeApiIsolation:
         env.state["user_id"] = 1
         monkeypatch.setattr(settings, "UPLOAD_DIR", str(tmp_path))
         monkeypatch.setattr(settings, "PARSED_DIR", str(tmp_path / "parsed"))
+        # .env 默认已切到真实 MinIO；本用例统一退回本地存储，避免上传打真实对象存储
+        monkeypatch.setattr(settings, "STORAGE_TYPE", "local")
+        from app.services.storage import reset_storage
+
+        reset_storage()
         # 队列不可用会 503：直接打桩投递
         from app.api.v1.endpoints import knowledge as kr
         from types import SimpleNamespace as NS

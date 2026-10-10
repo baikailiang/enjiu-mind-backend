@@ -3,13 +3,14 @@
 
 **这里多了一块「租户归属」的维护逻辑，值得说明为什么放在服务层。**
 
-本项目里「一个人属于哪个租户」有**两套记录**：
-- `users.tenant_id` —— 后端权限判定读它（如 `add_kb_member` 的跨租户防线）；
-- `wf_tenant_members` —— 界面的选人下拉读它（组织管理、知识库成员）。
+本项目里「一个人属于哪个租户」有**两处**需要同步维护：
+- `users.tenant_id`       —— 后端权限判定读它（如 `add_kb_member` 的跨租户防线）；
+- `tenant_members`        —— 组织内自治权的成员表（设置页选人下拉、权限判定都读它）。
 
-只要两处不同步，就会出现「界面上选不到这个人」或「选到了却被后端拒绝」。
-所以凡是要动租户归属的地方（建人、改租户），都走这里的函数，
-把两套记录一起维护 —— 而不是让每个调用方自己记得写两遍。
+workflow 模块的 wf_tenant_members 表与本服务无关，由 workflow_service 懒初始化，
+各用各的 tenant_id 体系（Tenant.id vs WfTenant.id）。
+
+凡是要动租户归属的地方（建人、改租户），都走这里的函数 —— 调用方不需要记得写两遍。
 """
 from typing import Optional, Tuple
 
@@ -17,8 +18,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import get_password_hash, verify_password
+from app.models.tenant import TenantMember
 from app.models.user import User
-from app.models.workflow import WfTenantMember
 from app.schemas.user import UserCreate, UserUpdate
 
 
@@ -33,38 +34,36 @@ def get_by_id(db: Session, user_id: int) -> Optional[User]:
 def _ensure_tenant_member(
     db: Session, *, tenant_id: int, user_id: int, role: str = "member"
 ) -> None:
-    """确保 `wf_tenant_members` 里有 (tenant_id, user_id) 这条记录。
+    """确保 `tenant_members` 里有 (tenant_id, user_id) 这条记录。
 
-    没有复用 `workflow_service.add_tenant_member`：那个函数在「已存在」时抛 400，
-    而这里要的是**幂等** —— 建人、改租户都可能重跑，不该因为记录已在而报错。
-
-    不 commit：让调用方和主变更一起提交，避免出现「用户建好了但成员记录没落」的中间态。
+    幂等：建人、改租户都可能重跑，不该因为记录已在而报错。
+    不 commit：让调用方和主变更一起提交，避免中间态。
     """
     row = db.scalar(
-        select(WfTenantMember).where(
-            WfTenantMember.tenant_id == tenant_id,
-            WfTenantMember.user_id == user_id,
+        select(TenantMember).where(
+            TenantMember.tenant_id == tenant_id,
+            TenantMember.user_id == user_id,
         )
     )
     if row is None:
-        db.add(WfTenantMember(tenant_id=tenant_id, user_id=user_id, role=role))
+        db.add(TenantMember(tenant_id=tenant_id, user_id=user_id, role=role))
 
 
 def _move_tenant(db: Session, *, db_user: User, new_tenant: Optional[int]) -> None:
-    """把用户搬到另一个租户，或从租户里搬出来（new_tenant 为 None）。
+    """把用户搬到另一个组织，或从组织里搬出来（new_tenant 为 None）。
 
-    **必须清掉旧租户的成员记录**：否则他会一直留在旧租户的选人下拉里，
-    而权限判定（读 `users.tenant_id`）已经不认他了 —— 界面和后端各说各话。
+    **必须清掉旧组织的成员记录**：否则他会一直留在旧组织的选人下拉里，
+    而权限判定（读 `tenant_members`）已经不认他了 —— 界面和后端各说各话。
 
-    只清 `users.tenant_id` 指向的那一个租户的记录。若该用户在别的租户
-    还有成员记录，那些是**独立的归属**，不动。
+    只清 `users.tenant_id` 指向的那一个组织的记录。若该用户在别的组织
+    还有成员记录，那些是独立的归属，不动。
     """
     old_tenant = db_user.tenant_id
     if old_tenant is not None:
         for row in db.scalars(
-            select(WfTenantMember).where(
-                WfTenantMember.user_id == db_user.id,
-                WfTenantMember.tenant_id == old_tenant,
+            select(TenantMember).where(
+                TenantMember.user_id == db_user.id,
+                TenantMember.tenant_id == old_tenant,
             )
         ).all():
             db.delete(row)
@@ -76,8 +75,8 @@ def _move_tenant(db: Session, *, db_user: User, new_tenant: Optional[int]) -> No
 def create(db: Session, user_in: UserCreate) -> User:
     """创建用户。
 
-    给了 `tenant_id` 就一并落租户归属（`users.tenant_id` + `wf_tenant_members`），
-    省得建完还要再走一遍「加租户成员」。`tenant_role` 只在写成员表时用。
+    给了 `tenant_id` 就一并落租户归属（`users.tenant_id` + `tenant_members`），
+    省得建完还要再走一遍「加成员」。`tenant_role` 只在写成员表时用。
     """
     user = User(
         username=user_in.username,
@@ -124,7 +123,7 @@ def admin_update(
 
     比 `update` 多两件事：
 
-    1. **允许改租户归属**，并连带维护 `wf_tenant_members`（理由见模块顶部）。
+    1. **允许改租户归属**，并连带维护 `tenant_members`（理由见模块顶部）。
     2. **返回实际变更的字段名**，供写审计 —— 审计里只记「改了哪些字段」，
        **绝不落密码明文**，所以返回值是字段名列表而不是新旧值。
 

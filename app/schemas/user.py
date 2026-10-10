@@ -90,6 +90,8 @@ class UserAdminOut(User):
     tenant_name: Optional[str] = None
     #: 在 wf_tenant_members 里的角色；None 表示不在租户成员表里
     tenant_role: Optional[str] = None
+    #: 显式指定的「模型角色」（org 域角色 code）；None = 未指定，模型权限回落 tenant_role
+    org_role_code: Optional[str] = None
 
 
 class UserInDB(User):
