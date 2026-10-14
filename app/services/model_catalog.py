@@ -10,6 +10,7 @@
 """
 from dataclasses import dataclass, field
 
+from app.core.config import settings
 from app.models.ai_model import (
     DEPLOY_TYPE_LOCAL,
     MODEL_TYPE_EMBEDDING,
@@ -511,8 +512,11 @@ LOCAL_EMBEDDING_MODELS = [
     ModelChoice("bge-m3", "bge-m3（推荐，多语言）", 1024),
 ]
 
-# 本地部署时的地址示例，填进输入框当占位符
-LOCAL_API_BASE_PLACEHOLDER = "http://127.0.0.1:9997/v1"
+# 本地部署时的地址：新增本地向量模型时由前端自动带进表单并直接提交，
+# 界面上不露面（用户既不用填也不用核对）。
+# 地址本身不写在这里——它是部署信息，换机器 / 换端口只改配置项
+# LOCAL_EMBEDDING_API_BASE（环境变量同名），代码不动
+LOCAL_API_BASE_PLACEHOLDER = settings.LOCAL_EMBEDDING_API_BASE
 
 
 def _choice_payload(choice: ModelChoice) -> dict:

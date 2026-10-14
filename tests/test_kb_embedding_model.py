@@ -9,7 +9,12 @@ from app.core.config import settings
 from app.models.ai_model import AiModel
 from app.models.knowledge import KnowledgeBase
 from app.schemas.knowledge import KnowledgeBaseCreate
-from app.services import ai_model_service, embedding_client, knowledge_service
+from app.services import (
+    ai_model_service,
+    embedding_client,
+    knowledge_service,
+    model_catalog,
+)
 from app.services.embedding_client import EmbeddingConfig
 
 
@@ -30,23 +35,51 @@ def test_config_from_model_uses_record_fields():
     assert embedding_client.config_from_model(record_with_dim).dimension == 768
 
 
-def test_is_configured_config_overrides_settings(monkeypatch):
-    monkeypatch.setattr(settings, "EMBEDDING_API_BASE", "")
-    # settings 没配地址：无配置时不可用；带知识库解析出的模型配置则可用
+def test_is_configured_requires_explicit_config():
+    """没有配置就按「未接向量化」处理（让导入流程走完、状态标成未向量化）。"""
     assert embedding_client.is_configured() is False
+    assert (
+        embedding_client.is_configured(
+            EmbeddingConfig(api_base="", api_key="", model="m", dimension=1024)
+        )
+        is False
+    )
+    assert (
+        embedding_client.is_configured(
+            EmbeddingConfig(api_base="http://x/v1", api_key="", model="m", dimension=1024)
+        )
+        is True
+    )
+
+
+def test_active_config_has_no_env_fallback():
+    """环境变量兜底已删除：拿不到配置就报错，不再回落 settings 里的地址。"""
+    with pytest.raises(RuntimeError, match="没有解析到向量模型"):
+        embedding_client._active_config(None)
+
     config = EmbeddingConfig(
         api_base="http://x/v1", api_key="", model="m", dimension=1024
     )
-    assert embedding_client.is_configured(config) is True
+    assert embedding_client._active_config(config) is config
 
 
-def test_active_config_falls_back_to_settings(monkeypatch):
-    monkeypatch.setattr(settings, "EMBEDDING_API_BASE", " http://env/v1 ")
-    monkeypatch.setattr(settings, "EMBEDDING_MODEL", "env-model")
-    active = embedding_client._active_config(None)
-    assert active.api_base == "http://env/v1"
-    assert active.model == "env-model"
-    assert active.dimension == settings.EMBEDDING_DIM
+def test_embed_texts_without_config_raises():
+    """没解析到模型时直接报错，不会偷偷换个地址把向量算出来。"""
+    with pytest.raises(RuntimeError, match="模型中心"):
+        embedding_client.embed_texts(["一段文本"])
+
+    from app.services import embedding_router
+
+    with pytest.raises(RuntimeError, match="没有解析到向量模型"):
+        embedding_router.embed_texts(["一段文本"])
+
+
+def test_local_model_config_points_at_local_bge_m3():
+    """全局共享的那几条链路（本体概念向量、概念对齐、宏观图谱）用本地 bge-m3。"""
+    config = embedding_client.local_model_config()
+    assert config.api_base == settings.LOCAL_EMBEDDING_API_BASE
+    assert config.model == model_catalog.LOCAL_EMBEDDING_MODELS[0].value
+    assert config.dimension == model_catalog.LOCAL_EMBEDDING_MODELS[0].dimension
 
 
 @pytest.fixture()

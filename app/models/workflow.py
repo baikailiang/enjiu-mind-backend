@@ -180,8 +180,10 @@ class WfWorkflowRun(Base):
 
 
 class WfNodeExecutionLog(Base):
-    """节点级执行明细与排错日志表（诊断主表，一次运行中每个节点尝试一行）。
+    """节点级执行明细与排错日志表（诊断主表，一次运行中**每个节点一行**）。
 
+    重试过程不另起行：同一 (run_id, node_id) 复用一行，过程记录在
+    `retry_count`（重试次数）与 `step_logs`（逐条打点）里。
     与 wf_node_executions（紧凑状态表，供运行详情 API）并行写入：
     本表承载深度排错所需的全量诊断数据——入参/出参快照、错误分类、
     堆栈、排错建议、打点日志（step_logs）、重试计数等。

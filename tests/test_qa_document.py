@@ -215,8 +215,16 @@ class _FakeMilvus:
         self.ensured_dims.append(dim)
         return self.collection
 
-    def delete_by_task(self, task_id: str, dim: int | None = None) -> None:
-        # 导入路径知道自己刚写的是哪一档，删除时会把维度一起带上
+    def delete_by_task(
+        self,
+        task_id: str,
+        dim: int | None = None,
+        media_types: list[str] | None = None,
+    ) -> None:
+        # 导入路径知道自己刚写的是哪一档，删除时会把维度一起带上；
+        # media_types 是「只清自己那一类」的限定（音视频与文档共用一个集合，
+        # 不带限定会把同任务里别的媒体类型的行也删掉）。假实现必须跟
+        # milvus_client.delete_by_task 的签名保持一致，否则真机会 TypeError。
         self.deleted.append(task_id)
 
     def insert_rows(self, rows: list[dict]) -> int:

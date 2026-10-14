@@ -291,18 +291,37 @@ def ensure_collection(dim: Optional[int] = None) -> str:
     return name
 
 
-def delete_by_task(task_id: str, dim: Optional[int] = None) -> None:
+def delete_by_task(
+    task_id: str,
+    dim: Optional[int] = None,
+    media_types: Optional[Sequence[str]] = None,
+) -> None:
     """删掉某个导入任务已写入的记录。
 
     任务失败重投会重跑解析，不先清一遍就会在库里留下两份同样的分块。
+
+    media_types 把删除限定到某几类记录，这是**必须**的：音频 / 视频 / 文档共用
+    同一个集合，而导入的索引顺序是「先音视频、后文档」（见 import_task_service）。
+    若文档索引按 task_id 无条件清空，会把同一任务刚写进去的 audio / video 行
+    整批删掉（真库实测：音视频任务只剩 media_type=document 的行，前端因此永远
+    拿不到 media_url / start_time，「跳转到时间点」从根上不可达）。给了
+    media_types 就只删这些类型，各索引器只清自己那一类，互不覆盖。
+    为 None 时保持原有语义——删除该任务的**所有**行（任务级清理依赖它，见
+    haystack/components.py 与 import_task_service 的删除路径）。
 
     dim 给了就只清那个维度的集合（导入路径知道自己刚写的是哪一档）；不给则
     把本项目名下所有候选集合（原名 + 各维度后缀）都清一遍——删除任务的地方
     （import_task_service）只知道 task_id，不知道当初写进了哪一档，按 task_id
     过滤删不到就是 0 条，无害。
     """
+    # 保留原有的 task_id 正则校验语义：build_filter 也会校验 task_id，但它对空串
+    # 是「过滤掉、不报错」，而本函数原先对空串是拒绝（会拼出 `task_id in []` 这种
+    # 非法表达式），所以这里先显式挡一道，语义与改动前一致
     if not _SAFE_ID_RE.match(task_id or ""):
         raise RuntimeError(f"task_id 不是合法标识，拒绝拼过滤表达式：{task_id!r}")
+    # 复用 build_filter 拼表达式：media_type 走它的白名单校验，避免在这里手拼
+    # 出注入面（它内部同样对 task_id 过正则，这里只是多一道）
+    expression = build_filter(task_ids=[task_id], media_types=media_types)
     client = _get_client()
     if dim is not None:
         names = [collection_name_for(dim)]
@@ -312,7 +331,7 @@ def delete_by_task(task_id: str, dim: Optional[int] = None) -> None:
     for name in names:
         client.delete(
             collection_name=name,
-            filter=f'task_id == "{task_id}"',
+            filter=expression,
         )
 
 
@@ -470,17 +489,18 @@ def search(
         task_ids=task_ids,
         permission=permission,
     )
-    # 旧 schema 集合没有权限字段：注入过滤会让 Milvus 报字段不存在。此时
-    # 降级为不过滤（保持升级前的检索行为），并记 warning 提示跑迁移脚本——
-    # 兼容优先（存量数据不可查比隔离缺口更伤），迁移完成即恢复强制隔离
+    # 旧 schema 集合没有权限字段：注入过滤会让 Milvus 报字段不存在。以前这里
+    # 降级为「不过滤 + 记 warning」（兼容优先）——但那等于在**无租户过滤**的情况下
+    # 检索，是隔离红线不允许的 fail-open：只要集合没迁移，任何人都能查到别人租户
+    # 的数据。改为直接抛错拒绝检索，把「兼容」的责任交给迁移脚本，而不是牺牲隔离。
     output_fields = list(SEARCH_OUTPUT_FIELDS)
     if permission and not _collection_has_permission_fields(name):
-        log.warning(
-            "集合 %s 尚未迁移到权限 schema，本次检索未注入租户过滤"
-            "（请运行 scripts/migrate_milvus_permissions.py）",
-            name,
+        raise RuntimeError(
+            f"集合 {name} 尚未迁移到权限 schema，拒绝在无租户过滤的情况下检索"
+            "（请运行 scripts/migrate_milvus_permissions.py）"
         )
-        permission = None
+    # permission 为 None 的内部维护场景仍可能落到旧 schema 集合：输出字段里剔除
+    # 权限字段，否则 Milvus 会因「请求了不存在的字段」直接报错
     if not _collection_has_permission_fields(name):
         output_fields = [
             f for f in output_fields if f not in _PERMISSION_FIELDS

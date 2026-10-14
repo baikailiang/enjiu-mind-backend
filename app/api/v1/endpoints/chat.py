@@ -263,7 +263,8 @@ def _parse_range(value: str, size: int) -> Optional[tuple[int, int]]:
     """解析单区间 `Range: bytes=start-end`。
 
     支持 `bytes=a-b` / `bytes=a-` / `bytes=-n`（末尾 n 字节）；多区间或格式
-    非法返回 None（调用方回退 200 全量返回）。
+    非法返回 None（调用方回退 200 全量返回）。注意开区间 `bytes=a-` 即便起点
+    越界（a >= 文件大小）也照常返回 `(a, size-1)`，越界交给调用方的 416 分支处理。
     """
     if not value.lower().startswith("bytes="):
         return None
@@ -283,10 +284,17 @@ def _parse_range(value: str, size: int) -> Optional[tuple[int, int]]:
         start = int(first)
         if start < 0:
             return None
-        end = int(last) if last else size - 1
-        if end < start:
-            return None
-        return (start, end)
+        if last:
+            end = int(last)
+            if end < start:
+                # 显式给了 end 却小于 start：这是格式非法，回退 200 全量
+                return None
+            return (start, end)
+        # 开区间 bytes=a-：end 由文件大小决定，一律放行——哪怕 start 已经越过文件
+        # 末尾（size-1 < start）也不在这里判非法。否则 bytes=999999999- 会被当成
+        # 「解析失败」，调用方回退成 200 全量返回；正确语义应是交给调用方统一的
+        # `start >= size -> 416` 判定（两个调用方都有这个分支）
+        return (start, size - 1)
     except ValueError:
         return None
 
@@ -309,8 +317,26 @@ async def rag_chat_stream(
     """
     started = time.monotonic()
 
+    # kb_id 可见性校验必须在**进入流之前**完成：流一旦开始就只能走 SSE error 事件，
+    # 回不了 HTTP 404。这里直接对 kb 行做钥匙包判定，而不是把安全全押在 Milvus
+    # 前置过滤上——旧 schema 集合曾会 fail-open（见 milvus_client），过滤可能形同虚设。
+    if body.kb_id is not None:
+        from app.services import knowledge_service
+
+        kb = knowledge_service.get_by_id(db, body.kb_id)
+        if kb is None or not ctx.can_read_row(
+            tenant_id=kb.tenant_id,
+            visibility=kb.visibility,
+            scope_id=kb.scope_id,
+            owner_id=kb.owner_id,
+        ):
+            # 用 404 而不是 403：不泄露「这个 kb 存在但你看不到」
+            raise HTTPException(status_code=404, detail="知识库不存在")
+
     # ── 检索与引用源组装（线程池里跑，Milvus/向量服务都是同步客户端）──
-    embedding_config = rag_chat_service.resolve_kb_embedding(db, body.kb_id)
+    embedding_config = rag_chat_service.resolve_kb_embedding(
+        db, body.kb_id, tenant_id=ctx.tenant_id
+    )
     retrieval_error: Optional[str] = None
     hits: list[dict[str, Any]] = []
     try:
@@ -326,7 +352,13 @@ async def rag_chat_stream(
         )
     except Exception as exc:  # noqa: BLE001 - 检索失败转 error 事件，不让连接挂掉
         log.exception("RAG 检索失败：kb_id=%s", body.kb_id)
-        retrieval_error = f"{type(exc).__name__}: {exc}"
+        # 只报一句「向量化服务不可达」用户无法定位，这里补上库名/模型名/地址与出路
+        retrieval_error = rag_chat_service.retrieval_failure_detail(
+            db,
+            kb_id=body.kb_id,
+            embedding_config=embedding_config,
+            raw=f"{type(exc).__name__}: {exc}",
+        )
 
     sources = [rag_chat_service.hit_to_source(hit) for hit in hits]
     source_payloads = [source.to_dict() for source in sources]

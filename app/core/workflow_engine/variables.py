@@ -29,16 +29,27 @@ class VariablePool:
     def __init__(self) -> None:
         self._store: dict[str, dict[str, Any]] = {}
         self._sources: dict[str, str] = {}  # aggregator 命中来源：输出节点 -> 上游节点ID
+        #: 失败但开了容错（continue_on_error）的节点：其引用一律解析为「空值」，
+        #: 而不是「变量不存在」——这样下游引用失败节点输出时容错才真正成立（审计 A1）
+        self._failed: set[str] = set()
 
     # ---- 写入 ----
     def set_node_outputs(self, node_id: str, outputs: dict[str, Any]) -> None:
         self._store[node_id] = outputs or {}
+        self._failed.discard(node_id)
+
+    def set_failed(self, node_id: str) -> None:
+        """标记节点失败（容错放行场景）：其输出引用解析为 None / 空串。"""
+        self._store.pop(node_id, None)
+        self._failed.add(node_id)
 
     def set_source(self, node_id: str, source_node_id: str) -> None:
         self._sources[node_id] = source_node_id
 
     # ---- 读取 ----
     def get_node_outputs(self, node_id: str) -> dict[str, Any]:
+        if node_id in self._failed:
+            return {}
         return self._store.get(node_id, {})
 
     def raw(self) -> dict[str, dict[str, Any]]:
@@ -50,6 +61,8 @@ class VariablePool:
         if "." not in ref:
             return False, None
         node_id, _, path = ref.partition(".")
+        if node_id in self._failed:
+            return True, None  # 失败且容错的节点：引用解析为空值
         outputs = self._store.get(node_id)
         if outputs is None:
             return False, None

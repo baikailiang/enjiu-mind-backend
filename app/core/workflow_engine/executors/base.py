@@ -35,6 +35,10 @@ class NodeExecutionContext:
     node: NodeSpec
     graph: GraphSpec
     pool: VariablePool
+    #: **发起这次运行的人**（端点上的 `user.id`）。节点要按"调用方"做数据权限过滤时靠它
+    #: —— 例如知识检索节点必须用**调用方的钥匙包**拼 Milvus 前置过滤，而不是"库自己的租户"
+    #: （后者对任何调用方都恒成立，等于这条路径上隔离失效）。单节点试跑/程序化调用可能为 None。
+    user_id: Optional[int] = None
     inputs: dict[str, Any] = field(default_factory=dict)
     # LLM 流式增量回调（整图流式运行时由引擎注入）
     emit_delta: Callable[[str], None] = lambda _text: None

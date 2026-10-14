@@ -66,6 +66,11 @@ class ActiveRun:
 # 进行中的运行注册表（进程内）：run_id -> ActiveRun
 _ACTIVE_RUNS: dict[int, ActiveRun] = {}
 
+#: 并发上限的 check-then-act 收口锁（审计 D2）：并发请求可能同时穿过
+#: `len(_ACTIVE_RUNS) >= limit` 的检查，短暂超限。用它把「检查 → 建 run 行 →
+#: 登记进 _ACTIVE_RUNS」串成临界区，保证上限真正生效（单进程内）。
+_START_LOCK: asyncio.Lock = asyncio.Lock()
+
 #: 运行任务的强引用。asyncio 的文档明确要求保存 create_task 的返回值 ——
 #: 只把任务丢给事件循环、自己不持引用，任务可能在执行到一半被 GC 掉；
 #: 顺带也能挂完成回调，把「引擎异常」这类静默失败记进日志。
@@ -249,14 +254,19 @@ async def _drive_run(
     persist_queue: asyncio.Queue[Any] = asyncio.Queue()
     # 队列关闭哨兵：消费者收到它就退出（不能用 None 之外的普通值，事件是对象）
     _sentinel = object()
+    # 是否已看到引擎发出的终态事件（审计 B7：引擎本就发 stopped，这里据此省掉重复补发）
+    saw_terminal = False
 
     def on_event(event: WorkflowEvent) -> None:
+        nonlocal saw_terminal
         # 给持久化事件补 tenant_id（node 事件里没有）
         if event.type.startswith("node."):
             event.payload.setdefault("tenant_id", tenant_id)
         handle.queue.put_nowait(event)
         if event.type != "node.delta":
             persist_queue.put_nowait(event)
+        if event.type in ("workflow.completed", "workflow.failed", "workflow.stopped"):
+            saw_terminal = True
 
     async def _consume_persist_queue() -> None:
         """单消费者：事件一到就落库，而不是等整次运行结束后再一次性排空。
@@ -281,8 +291,9 @@ async def _drive_run(
     try:
         try:
             result = await engine.run()
-            # 兜底落库最终状态（stop 场景 engine.run 内部也发 stopped 事件）
-            if result.status == "stopped":
+            # 兜底落库最终状态：只在引擎因异常没发终态事件时才补发，
+            # stop 场景 engine.run 内部已经发过 stopped（审计 B7，不再双发）
+            if result.status == "stopped" and not saw_terminal:
                 persist_queue.put_nowait(
                     WorkflowEvent("workflow.stopped", {
                         "run_id": handle.run_id, "status": "stopped",
@@ -352,28 +363,33 @@ async def start_run(
     graph = parse_graph(graph_dsl)
     # 并发上限（审计 #11）：先拦下来，别先建 run 行再失败 —— 否则运行历史里会
     # 留下一堆永远停在 running 的空记录。0 / 负数表示不限制。
-    limit = int(getattr(settings, "WORKFLOW_MAX_CONCURRENT_RUNS", 0) or 0)
-    if limit > 0 and len(_ACTIVE_RUNS) >= limit:
-        raise WorkflowRunLimitError(
-            f"同时进行的运行数已达上限（{limit}），请等现有运行结束后再试"
+    # 用 _START_LOCK 把「检查 → 建行 → 登记」串成临界区（审计 D2），并发请求
+    # 不会再同时穿过检查造成短暂超限。
+    async with _START_LOCK:
+        limit = int(getattr(settings, "WORKFLOW_MAX_CONCURRENT_RUNS", 0) or 0)
+        if limit > 0 and len(_ACTIVE_RUNS) >= limit:
+            raise WorkflowRunLimitError(
+                f"同时进行的运行数已达上限（{limit}），请等现有运行结束后再试"
+            )
+        run_id = await asyncio.to_thread(
+            _db_create_run,
+            tenant_id, workflow_id, user_id, source, trigger,
+            inputs, len(graph.nodes), workflow_version_id,
         )
-    run_id = await asyncio.to_thread(
-        _db_create_run,
-        tenant_id, workflow_id, user_id, source, trigger,
-        inputs, len(graph.nodes), workflow_version_id,
-    )
-    handle = ActiveRun(run_id)
-    # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退
-    engine_cls = LangGraphEngine if settings.WORKFLOW_ENGINE == "langgraph" else GraphEngine
-    engine = engine_cls(
-        graph,
-        inputs,
-        run_id=str(run_id),
-        tenant_id=tenant_id,
-        stream=stream,
-    )
-    handle.engine = engine
-    _ACTIVE_RUNS[run_id] = handle
+        handle = ActiveRun(run_id)
+        # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退
+        engine_cls = LangGraphEngine if settings.WORKFLOW_ENGINE == "langgraph" else GraphEngine
+        engine = engine_cls(
+            graph,
+            inputs,
+            run_id=str(run_id),
+            tenant_id=tenant_id,
+            # 发起人：节点要按「调用方」做数据权限过滤时用它（知识检索节点必须）
+            user_id=user_id,
+            stream=stream,
+        )
+        handle.engine = engine
+        _ACTIVE_RUNS[run_id] = handle
     task = asyncio.create_task(_drive_run(handle, engine, tenant_id))
     _DRIVE_TASKS.add(task)
     task.add_done_callback(_on_drive_done)
@@ -388,6 +404,8 @@ async def test_node(
     data: dict[str, Any],
     inputs: dict[str, Any],
     *,
+    tenant_id: Optional[int] = None,
+    user_id: Optional[int] = None,
     stream: bool = False,
 ) -> dict[str, Any]:
     from app.core.workflow_engine.dsl import GraphSpec, NodeSpec
@@ -410,7 +428,8 @@ async def test_node(
 
     ctx = NodeExecutionContext(
         run_id="node-test",
-        tenant_id=None,
+        tenant_id=tenant_id,
+        user_id=user_id,
         node=node,
         graph=graph,
         pool=pool,
@@ -418,11 +437,21 @@ async def test_node(
         emit_delta=deltas.append,
         stream_enabled=stream,
     )
+    # 试跑与整图口径一致：用节点配置的 timeout（默认 120s、上限 600s），
+    # 而不是写死 180s（审计 A5）
+    from app.core.workflow_engine.engine import DEFAULT_NODE_TIMEOUT, MAX_NODE_TIMEOUT
+
+    try:
+        timeout = float(data.get("timeout"))
+    except (TypeError, ValueError):
+        timeout = DEFAULT_NODE_TIMEOUT
+    timeout = max(1.0, min(timeout, MAX_NODE_TIMEOUT))
+
     t0 = time.monotonic()
     try:
-        result = await asyncio.wait_for(executor.execute(ctx), timeout=180.0)
+        result = await asyncio.wait_for(executor.execute(ctx), timeout=timeout)
     except asyncio.TimeoutError:
-        raise TimeoutError("节点试跑超时（180 秒）")
+        raise TimeoutError(f"节点试跑超时（{timeout:g} 秒）")
     except ClassifiedError as exc:
         from app.core.workflow_engine.errors import capture_stack
 

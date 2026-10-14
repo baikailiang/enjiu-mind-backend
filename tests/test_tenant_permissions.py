@@ -283,6 +283,34 @@ class TestKnowledgeApiIsolation:
         assert env.client.get("/knowledge/4").status_code == 404  # 租户2的库
         assert env.client.get("/knowledge/2").status_code == 404  # 无钥匙的 SCOPE 库
 
+    def test_graph_endpoint_requires_kb_visibility(self):
+        """整库图谱接口与其它知识库接口同一道闸：不可见一律 404。
+
+        以前它只判「库是否存在」，任何登录用户换个 id 就能读到别人租户的课程图谱
+        （任务级图谱接口一直是有校验的，只有整库这个漏了）。
+        """
+        env = _api_env()
+        env.state["user_id"] = 1  # alice：可见 公开库A(1)，看不到班级库B(2)/私有库C(3)/租户2的库(4)
+        assert env.client.get("/knowledge/2/graph").status_code == 404
+        assert env.client.get("/knowledge/3/graph").status_code == 404
+        assert env.client.get("/knowledge/4/graph").status_code == 404
+        # 可见的那个库不该被权限挡住（图库连不上是 503，那是另一回事）
+        assert env.client.get("/knowledge/1/graph").status_code != 404
+
+    def test_graph_endpoint_requires_kb_visibility(self):
+        """整库图谱接口与其它知识库接口同一道闸：不可见一律 404。
+
+        以前它只判「库是否存在」，任何登录用户换个 id 就能读到别人租户的课程图谱
+        （任务级图谱接口一直是有校验的，只有整库这个漏了）。
+        """
+        env = _api_env()
+        env.state["user_id"] = 1  # alice：可见 公开库A(1)，看不到班级库B(2)/私有库C(3)/租户2的库(4)
+        assert env.client.get("/knowledge/2/graph").status_code == 404
+        assert env.client.get("/knowledge/3/graph").status_code == 404
+        assert env.client.get("/knowledge/4/graph").status_code == 404
+        # 可见的那个库不该被权限挡住（图库连不上是 503，那是另一回事）
+        assert env.client.get("/knowledge/1/graph").status_code != 404
+
     def test_owner_can_manage_others_cannot(self):
         """可见但不可管 → 403；不可见 → 404（不暴露存在性，404 优先）。"""
         env = _api_env()
@@ -326,7 +354,7 @@ class TestKnowledgeApiIsolation:
         env = _api_env()
         env.state["user_id"] = 1  # alice = 公开库A 的创建者（owner_id=1）
         resp = env.client.post(
-            "/knowledge/1/members", json={"user_id": 1, "role": "viewer"}
+            "/knowledge/1/members", json={"user_id": 1, "role": "editor"}
         )
         assert resp.status_code == 400
         assert "创建者" in resp.json()["detail"]
@@ -337,11 +365,11 @@ class TestKnowledgeApiIsolation:
         from app.models.tenant import Role
 
         with env.session_factory() as db:
-            db.add(Role(id=1, code="viewer", name="只读", is_builtin=True, scope="kb"))
+            db.add(Role(id=1, code="editor", name="可编辑", is_builtin=True, scope="kb"))
             db.commit()
         env.state["user_id"] = 1  # alice 管自己的库
         resp = env.client.post(
-            "/knowledge/1/members", json={"user_id": 3, "role": "viewer"}
+            "/knowledge/1/members", json={"user_id": 3, "role": "editor"}
         )
         assert resp.status_code == 201, resp.text
 
@@ -353,8 +381,12 @@ class TestKnowledgeApiIsolation:
         assert flags["私有库C"] is True   # 本人
         assert flags["公开库A"] is False  # 他人公开库：可读不可管
 
-    def test_upload_form_scope_params_stored_on_task(self, tmp_path, monkeypatch):
-        """上传接口的可见范围 Form 参数落到任务行（向后兼容：不传为空）。"""
+    def test_upload_ignores_task_level_scope_form_args(self, tmp_path, monkeypatch):
+        """上传接口**已无**任务级可见范围参数：传了也不生效，任务行保持「跟随知识库」。
+
+        原先向导能逐批指定范围（可指定得比知识库更宽），该入口已移除。
+        这里钉住"传了也落不到任务行"，防止以后误以为它还在、或把它当兼容入口。
+        """
         from app.models.import_task import KnowledgeImportTask
 
         env = _api_env()
@@ -374,13 +406,16 @@ class TestKnowledgeApiIsolation:
         files = {"files": ("课程.pdf", b"%PDF-1.4 test", "application/pdf")}
         resp = env.client.post(
             "/knowledge/1/documents", files=files,
-            data={"config": "{}", "visibility": "PRIVATE"},
+            data={"config": "{}", "visibility": "PRIVATE",
+                  "scope_type": "class", "scope_id": "5"},
         )
         assert resp.status_code == 202, resp.text
         with env.session_factory() as db:
             task = db.scalar(select(KnowledgeImportTask).where(
                 KnowledgeImportTask.kb_id == 1))
-            assert task.visibility == "PRIVATE"
+            # 三个范围字段一律不写 → 读取侧按「跟随知识库」处理
+            assert task.visibility is None
+            assert task.scope_id is None and task.scope_type is None
             assert task.tenant_id == 1 and task.owner_id == 1
 
 

@@ -50,6 +50,18 @@ class KnowledgeBaseUpdate(BaseModel):
 
     embedding_model_id 传 null 表示清除本库配置、回退到模型中心的默认向量模型；
     不传表示不改动。
+
+    ⚠️ **这里没有可见范围字段（`visibility` / `scope_type` / `scope_id`）**：
+    可见范围**只在建库时可设，之后不可修改**。
+
+    原因：向量与图谱的权限标签是**导入那一刻的快照**（见
+    `import_task_service._task_chunk_permission`），而检索侧用的是这些标签 ——
+    把库改窄**不会**收回已入库内容的可检索范围，表现是"我明明改成仅自己了，
+    别人在智能问答里还搜得到"。要真正收回，得同时重写存量向量（动 Milvus），
+    代价远大于收益。所以选择在入口上就不给改：少一个入口，就少一类
+    "界面显示的可见范围和实际生效范围不一致"的问题。
+
+    传了这三个字段也会被忽略（pydantic 默认忽略未声明字段），不会报错。
     """
 
     name: str = Field(..., min_length=1, max_length=128, description="知识库名称")
@@ -91,7 +103,7 @@ class KnowledgeBase(BaseModel):
     # 当前用户能否往库里写内容（上传文档 / 触发 URL 抓取）。
     # **与 can_manage 是两回事**：editor 成员能写内容、但不能管库。
     # 前端据此决定「导入知识」这类内容写入口是否可见 —— 只看 can_manage 会把
-    # editor 的入口一起藏掉，完全不看则会把 viewer 的入口放出来（点进去才 403）。
+    # editor 的入口一起藏掉，完全不看则会把无写权限成员的入口放出来（点进去才 403）。
     can_write: bool = False
     # 改绑向量模型后是否建议重建索引：库内已有已导入文档、且向量模型发生变化时为
     # True（同维度换模型同样为 True —— 那种情况下检索是**静默**失效的，最隐蔽）。

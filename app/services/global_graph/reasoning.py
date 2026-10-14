@@ -134,7 +134,7 @@ def build_status(tenant_id: int) -> dict[str, Any]:
     from app.services.global_graph import pipeline
 
     store = get_global_store()
-    centroids = pipeline.load_centroids()
+    centroids = pipeline.load_centroids(tenant_id)
     reports = store.list_reports(tenant_id=tenant_id, limit=1000)
     alerts = store.list_alerts(tenant_id=tenant_id)
     levels: dict[int, int] = {}
@@ -142,7 +142,7 @@ def build_status(tenant_id: int) -> dict[str, Any]:
         level = report.get("level")
         levels[int(level)] = levels.get(int(level), 0) + 1
     return {
-        "workspace": str(pipeline.workspace_dir()),
+        "workspace": str(pipeline.workspace_dir(tenant_id)),
         "centroids": {"k": int(centroids.shape[0]),
                       "dim": int(centroids.shape[1])} if centroids is not None
                 else None,

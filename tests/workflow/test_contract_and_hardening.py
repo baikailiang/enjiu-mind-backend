@@ -310,7 +310,7 @@ async def test_tool_node_private_host_is_classified(monkeypatch):
         await ToolCallExecutor().execute(build_ctx(node))
 
     info = classify(excinfo.value, "tool_call")
-    assert info.code == ErrorCode.TOOL_RESPONSE_PARSE_ERROR
+    assert info.code == ErrorCode.TOOL_INVALID_REQUEST
     assert "私网" in info.message
 
 

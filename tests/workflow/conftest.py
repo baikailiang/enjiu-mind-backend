@@ -101,6 +101,7 @@ from app.api.deps import get_current_active_user, get_db
 from app.api.v1.endpoints import workflows as workflows_router
 from app.core.workflow_engine import runner as wf_runner
 from app.db.base_class import Base
+from app.models.tenant import Tenant, TenantMember
 from app.models.user import User
 
 
@@ -122,8 +123,21 @@ def _make_api_env():
 
     Base.metadata.create_all(bind=engine)
     with TestingSession() as db:
-        db.add(User(id=1, username="alice", hashed_password="x", is_active=True, is_superuser=True))
-        db.add(User(id=2, username="bob", hashed_password="x", is_active=True, is_superuser=False))
+        # 工作流租户 = 主系统组织（`Tenant.id`）。用户归属由 `users.tenant_id` 决定，
+        # 组织内角色由 `tenant_members` 决定 —— 与主系统同一套（见 workflows.get_tenant_context）。
+        # alice：组织1 / owner（平台超管，但**不**因此跨组织）；carol：组织1 / member；
+        # bob：组织2 / admin（有管理权，用于验证跨组织仍 404）。
+        db.add(Tenant(id=1, name="组织A"))
+        db.add(Tenant(id=2, name="组织B"))
+        db.add(User(id=1, username="alice", hashed_password="x", is_active=True,
+                    is_superuser=True, tenant_id=1))
+        db.add(User(id=2, username="bob", hashed_password="x", is_active=True,
+                    is_superuser=False, tenant_id=2))
+        db.add(User(id=3, username="carol", hashed_password="x", is_active=True,
+                    is_superuser=False, tenant_id=1))
+        db.add(TenantMember(tenant_id=1, user_id=1, role="owner"))
+        db.add(TenantMember(tenant_id=2, user_id=2, role="admin"))
+        db.add(TenantMember(tenant_id=1, user_id=3, role="member"))
         db.commit()
 
     def override_get_db():

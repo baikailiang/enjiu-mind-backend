@@ -58,7 +58,7 @@ def is_volces_base(api_base: str) -> bool:
 
 def is_configured(config: Optional[EmbeddingConfig] = None) -> bool:
     """与 embedding_client 同一口径：接口地址为空就当没接向量化服务。"""
-    return bool(_active_config(config).api_base)
+    return bool(config is not None and config.api_base)
 
 
 def _get_client(config: EmbeddingConfig):
@@ -113,8 +113,8 @@ def embed_texts(
 ) -> list[list[float]]:
     """把一批文本换成向量（火山多模态路径），顺序与入参一致。
 
-    config 是知识库（或模型中心默认）解析出的模型配置；不传时沿用 settings
-    的 EMBEDDING_* 环境配置，与另两条链路同一套兜底。
+    config 是知识库（或模型中心默认）解析出的模型配置，必传（拿不到就报错，
+    与另几条链路同一约束）。
 
     火山一次调用只出一条向量（对整组输入融合），所以逐条调用——每块各发一次
     请求。批大小参数（EMBEDDING_BATCH_SIZE）在这里不生效；文本切块归上游

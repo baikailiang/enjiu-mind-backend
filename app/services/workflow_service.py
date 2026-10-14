@@ -5,6 +5,10 @@
 - 所有查询必须携带 tenant_id 过滤（本文件统一收口）；
 - 跨租户访问一律 404（不暴露资源存在性）；
 - 上下文由 get_tenant_context 依赖解析，禁止在 endpoint 里自行查 tenant。
+
+租户体系：工作流模块**不再自建租户**，直接复用主系统组织（`Tenant.id`）。
+`wf_*.tenant_id` 全部指向 `tenants.id`；租户与角色由 `app.api.deps.get_permission_context`
+（`users.tenant_id` + `tenant_members`）解析，见 `workflows.get_tenant_context`。
 """
 from typing import Any, Optional
 from datetime import datetime
@@ -15,17 +19,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.workflow_engine import WorkflowDSLError, parse_graph
-from app.models.user import User
+from app.models.tenant import Tenant
 from app.models.workflow import (
     WfNodeExecution,
     WfNodeExecutionLog,
-    WfTenant,
-    WfTenantMember,
     WfWorkflow,
     WfWorkflowRun,
     WfWorkflowVersion,
 )
-from app.services import user_service
 
 DSL_ENVELOPE_KIND = "enjiu-workflow"
 DSL_ENVELOPE_VERSION = "1.0"
@@ -35,120 +36,25 @@ DSL_ENVELOPE_VERSION = "1.0"
 # 租户上下文
 # ============================================================
 class TenantContext:
-    def __init__(self, tenant: WfTenant, role: str) -> None:
+    """当前请求的工作流租户上下文。
+
+    `tenant` 是主系统组织（`app.models.tenant.Tenant`），`tenant_id` 即 `Tenant.id`；
+    `role` 是用户在 `tenant_members` 里的组织内角色（owner / admin / member）。
+    工作流模块**不再自建租户**，上下文由 `workflows.get_tenant_context` 从主系统解析。
+    """
+
+    def __init__(self, tenant: Tenant, role: str) -> None:
         self.tenant = tenant
         self.role = role
 
     @property
     def tenant_id(self) -> int:
-        return self.tenant.id
+        return int(self.tenant.id)
 
-
-def _tenant_code_for_user(user: User) -> str:
-    return f"ws-{user.id}-{user.username}"[:64]
-
-
-def get_or_create_tenant(db: Session, user: User) -> TenantContext:
-    """解析用户当前租户；无绑定则自动开通个人工作空间（owner）。"""
-    memberships = (
-        db.execute(
-            select(WfTenantMember).where(WfTenantMember.user_id == user.id).order_by(WfTenantMember.id)
-        )
-        .scalars()
-        .all()
-    )
-    if not memberships:
-        code = _tenant_code_for_user(user)
-        existing = db.execute(select(WfTenant).where(WfTenant.code == code)).scalar_one_or_none()
-        if existing is None:
-            tenant = WfTenant(name=f"{user.username} 的工作空间", code=code, created_by=user.id)
-            db.add(tenant)
-            db.flush()
-        else:
-            tenant = existing
-        db.add(WfTenantMember(tenant_id=tenant.id, user_id=user.id, role="owner"))
-        db.commit()
-        db.refresh(tenant)
-        return TenantContext(tenant, "owner")
-    first = memberships[0]
-    tenant = db.get(WfTenant, first.tenant_id)
-    if tenant is None:  # 数据不一致时自愈：重建绑定
-        db.delete(first)
-        db.commit()
-        return get_or_create_tenant(db, user)
-    return TenantContext(tenant, first.role)
-
-
-def switch_tenant(db: Session, user: User, tenant_id: int) -> TenantContext:
-    """校验用户属于目标租户，返回其上下文（用于 X-Tenant-Id 切换）。"""
-    membership = (
-        db.execute(
-            select(WfTenantMember).where(
-                WfTenantMember.user_id == user.id, WfTenantMember.tenant_id == tenant_id
-            )
-        )
-        .scalar_one_or_none()
-    )
-    if membership is None:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="不属于该组织，禁止访问")
-    tenant = db.get(WfTenant, tenant_id)
-    if tenant is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="组织不存在")
-    return TenantContext(tenant, membership.role)
-
-
-def list_tenant_members(db: Session, tenant_id: int) -> list[dict[str, Any]]:
-    rows = (
-        db.execute(
-            select(WfTenantMember, User)
-            .join(User, User.id == WfTenantMember.user_id)
-            .where(WfTenantMember.tenant_id == tenant_id)
-            .order_by(WfTenantMember.id)
-        )
-        .all()
-    )
-    return [
-        {"id": m.id, "user_id": u.id, "username": u.username, "role": m.role, "created_at": m.created_at}
-        for m, u in rows
-    ]
-
-
-def add_tenant_member(db: Session, tenant_id: int, username: str, role: str) -> dict[str, Any]:
-    user = user_service.get_by_username(db, username)
-    if user is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"用户 {username} 不存在")
-    exists = (
-        db.execute(
-            select(WfTenantMember).where(
-                WfTenantMember.tenant_id == tenant_id, WfTenantMember.user_id == user.id
-            )
-        )
-        .scalar_one_or_none()
-    )
-    if exists:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="该用户已是组织成员")
-    member = WfTenantMember(tenant_id=tenant_id, user_id=user.id, role=role)
-    db.add(member)
-    db.commit()
-    db.refresh(member)
-    return {"id": member.id, "user_id": user.id, "username": user.username, "role": member.role, "created_at": member.created_at}
-
-
-def remove_tenant_member(db: Session, tenant_id: int, user_id: int) -> None:
-    member = (
-        db.execute(
-            select(WfTenantMember).where(
-                WfTenantMember.tenant_id == tenant_id, WfTenantMember.user_id == user_id
-            )
-        )
-        .scalar_one_or_none()
-    )
-    if member is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="成员不存在")
-    if member.role == "owner":
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能移除空间所有者")
-    db.delete(member)
-    db.commit()
+    @property
+    def code(self) -> str:
+        """组织没有独立编码，用 `t-{id}` 占位（仅 /tenant/current 回显，前端不消费）。"""
+        return f"t-{self.tenant.id}"
 
 
 # ============================================================

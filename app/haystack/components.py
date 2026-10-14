@@ -219,7 +219,13 @@ class BgeM3DocumentEmbedder:
 
     调 `embedding_client.embed_texts`：走 OpenAI 兼容的 /embeddings 接口，
     分批、按 index 还原顺序、校验维度都在那边做好了，这里只负责把向量装回 Document。
+
+    embedding_config 是入库用的向量模型配置（知识库解析出的那一份），与
+    BgeM3TextEmbedder 同一约定：库里的向量和查询向量必须出自同一个模型。
     """
+
+    def __init__(self, embedding_config: Optional["EmbeddingConfig"] = None):
+        self.embedding_config = embedding_config
 
     @component.output_types(documents=list[Document])
     def run(self, documents: list[Document]) -> dict:
@@ -227,7 +233,7 @@ class BgeM3DocumentEmbedder:
             return {"documents": []}
 
         texts = [doc.content or "" for doc in documents]
-        vectors = embedding_client.embed_texts(texts)
+        vectors = embedding_client.embed_texts(texts, self.embedding_config)
         if len(vectors) != len(documents):
             raise RuntimeError(
                 f"向量条数与分块数不一致：分块 {len(documents)}，向量 {len(vectors)}"

@@ -45,7 +45,7 @@ from app.services.knowledge_graph.schema import (
     REL_RESOLVED_TO,
     REL_USES,
 )
-from app.services.knowledge_graph.store import MockGraph, Neo4jGraph, get_graph
+from app.services.knowledge_graph.store import Neo4jGraph, get_graph
 
 log = logging.getLogger(__name__)
 
@@ -193,6 +193,10 @@ class CourseExtraction:
     practicums: list[dict] = field(default_factory=list)
     tools: list[dict] = field(default_factory=list)
     prerequisites: list[dict] = field(default_factory=list)
+    # LLM 抽取里**逐批失败**的原因（重试完仍失败的那些批次）。
+    # 以前只写一条 warning：全部批次失败才抛异常，部分失败则完全静默 ——
+    # 用户看到图谱建出来了，并不知道它缺了几批内容。现在原样回传到任务结果里。
+    errors: list[str] = field(default_factory=list)
 
     @property
     def node_count(self) -> int:
@@ -327,6 +331,9 @@ def extract_course_structure(
                 time.sleep(1)
         if last_error is not None:
             failures += 1
+            message = (f"第 {index}/{len(batches)} 批抽取失败："
+                       f"{type(last_error).__name__}: {last_error}")
+            merged.errors.append(message[:300])
             log.warning("图谱抽取批次失败（跳过）：task_id=%s 批次=%d 原因=%s",
                         task_id, index, last_error)
     if not merged.node_count and failures == len(batches):
@@ -370,12 +377,8 @@ def ingest_extraction(
         return key["tool"].format(kb=kb_id, name=name)
 
     counts = {"nodes": 0, "edges": 0, "aligned": 0}
-    if isinstance(graph, Neo4jGraph):
-        _ingest_neo4j(graph, tenant_id, kb_id, task_id, kb_name, extraction,
-                      alignments or [], key, counts)
-    else:
-        _ingest_mock(graph, tenant_id, kb_id, task_id, kb_name, extraction,
-                     alignments or [], key, counts)
+    _ingest_neo4j(graph, tenant_id, kb_id, task_id, kb_name, extraction,
+                  alignments or [], key, counts)
     log.info("图谱 ETL 完成：tenant=%s kb=%s task=%s %s",
              tenant_id, kb_id, task_id, counts)
     return counts
@@ -387,17 +390,14 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
                   counts: dict) -> None:
     """把一次抽取写进 Neo4j（幂等）。
 
-    **写入字段必须与 Mock 路径（`_ingest_mock`）逐项一致**，这里踩过两次坑：
+    两个属性**必须写**，都是踩过坑的：
 
     1. **关系上要写 tenant_id**：读取侧 `Neo4jGraph.all_rels` 按 `r.tenant_id = $t`
        过滤，只写 task_id 的关系会「写得进、读不出」——图里明明有边，接口却返回空，
-       前端只能看到一堆孤立的点。
+       前端只能看到一堆孤立的点（实测库里有 410 条关系、接口返 0 条）。
     2. **节点上要写 task_id**：任务级图谱接口（`GET /knowledge/{kb}/import-tasks/
        {task}/graph`）是按 `n.task_id` 挑出本任务节点的，没有这个属性就一个节点都
        选不出来；按 provenance 的清理也依赖它回收孤立节点。
-
-    这两处都是 Mock 驱动本来就对的（`kg_rels` 有 tenant_id 列、节点 props 带
-    task_id），所以只跑 Mock 的用例看不见 —— 改动时务必对照 `_ingest_mock`。
     """
     # 幂等清理：只删本任务 provenance 的关系，孤立动态节点一并回收
     graph.run(
@@ -486,95 +486,19 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
         counts["edges"] += 1
 
     # 向量对齐桥梁：静态层 IndustrySkillConcept **只 MATCH**（写锁规范），
-    # 命中的知识点建 RESOLVED_TO（关系 MERGE 不对静态节点加排他锁）
+    # 命中的知识点建 RESOLVED_TO（关系 MERGE 不对静态节点加排他锁）。
+    # ⚠️ 静态本体概念全平台共享（方案 B）：MATCH c 只按 id 匹配，不限制 tenant_id；
+    # 源端知识点 k 和关系 r 严格绑定当前租户 tenant_id
     for alignment in alignments:
         if not alignment.matched or not alignment.concept_id:
             continue
         graph.run(
-            f"MATCH (c:IndustrySkillConcept {{id: $cid, tenant_id: $tn}}) "
+            f"MATCH (c:IndustrySkillConcept {{id: $cid}}) "
             f"MATCH (k:{LABEL_KNOWLEDGE_POINT} {{id: $kid, tenant_id: $tn}}) "
             f"MERGE (k)-[r:{REL_RESOLVED_TO}]->(c) "
             "SET r.task_id=$task, r.tenant_id=$tn, r.similarity=$sim",
             cid=alignment.concept_id, kid=alignment.kp_node_id,
             tn=tenant_id, task=task_id, sim=alignment.similarity)
-        counts["aligned"] += 1
-        counts["edges"] += 1
-
-
-def _ingest_mock(graph: MockGraph, tenant_id: int, kb_id: int, task_id: str,
-                 kb_name: str, extraction: CourseExtraction,
-                 alignments: list[AlignmentResult], key: dict,
-                 counts: dict) -> None:
-    graph.delete_rels_by_provenance(task_id=task_id)
-
-    major_id = key["major"].format(kb=kb_id, name="")
-    graph.upsert_node(label=LABEL_PROGRAM_MAJOR, node_id=major_id,
-                      tenant_id=tenant_id,
-                      props={"name": kb_name or f"知识库 {kb_id}",
-                             "grade_year": "", "task_id": task_id})
-    counts["nodes"] += 1
-
-    for course in extraction.courses:
-        cid = f"kb{kb_id}:course:{course['name']}"
-        graph.upsert_node(label=LABEL_COURSE_INSTANCE, node_id=cid,
-                          tenant_id=tenant_id,
-                          props={**course, "task_id": task_id})
-        graph.upsert_rel(src=(LABEL_PROGRAM_MAJOR, major_id),
-                         dst=(LABEL_COURSE_INSTANCE, cid),
-                         rel=REL_HAS_COURSE, tenant_id=tenant_id,
-                         props={"task_id": task_id})
-        counts["nodes"] += 1
-        counts["edges"] += 1
-    for kp in extraction.knowledge_points:
-        kid = f"kb{kb_id}:kp:{kp['name']}"
-        graph.upsert_node(label=LABEL_KNOWLEDGE_POINT, node_id=kid,
-                          tenant_id=tenant_id,
-                          props={"name": kp["name"], "task_id": task_id})
-        graph.upsert_rel(src=(LABEL_COURSE_INSTANCE, f"kb{kb_id}:course:{kp['course']}"),
-                         dst=(LABEL_KNOWLEDGE_POINT, kid), rel=REL_CONTAINS,
-                         tenant_id=tenant_id, props={"task_id": task_id})
-        counts["nodes"] += 1
-        counts["edges"] += 1
-    for practicum in extraction.practicums:
-        pid = f"kb{kb_id}:practicum:{practicum['name']}"
-        graph.upsert_node(label=LABEL_PRACTICUM_PROJECT, node_id=pid,
-                          tenant_id=tenant_id,
-                          props={"name": practicum["name"],
-                                 "duration_hours": practicum.get("duration_hours"),
-                                 "task_id": task_id})
-        graph.upsert_rel(src=(LABEL_COURSE_INSTANCE, f"kb{kb_id}:course:{practicum['course']}"),
-                         dst=(LABEL_PRACTICUM_PROJECT, pid),
-                         rel=REL_PRACTICED_BY, tenant_id=tenant_id,
-                         props={"task_id": task_id})
-        counts["nodes"] += 1
-        counts["edges"] += 1
-    for tool in extraction.tools:
-        tid = f"kb{kb_id}:tool:{tool['name']}"
-        graph.upsert_node(label=LABEL_TOOL_TECHNOLOGY, node_id=tid,
-                          tenant_id=tenant_id,
-                          props={"name": tool["name"],
-                                 "version": tool.get("version", ""),
-                                 "task_id": task_id})
-        graph.upsert_rel(src=(LABEL_PRACTICUM_PROJECT, f"kb{kb_id}:practicum:{tool['practicum']}"),
-                         dst=(LABEL_TOOL_TECHNOLOGY, tid), rel=REL_USES,
-                         tenant_id=tenant_id, props={"task_id": task_id})
-        counts["nodes"] += 1
-        counts["edges"] += 1
-    for pre in extraction.prerequisites:
-        graph.upsert_rel(
-            src=(LABEL_COURSE_INSTANCE, f"kb{kb_id}:course:{pre['course']}"),
-            dst=(LABEL_COURSE_INSTANCE, f"kb{kb_id}:course:{pre['next']}"),
-            rel=REL_PREREQUISITE_OF, tenant_id=tenant_id,
-            props={"task_id": task_id})
-        counts["edges"] += 1
-    for alignment in alignments:
-        if not alignment.matched or not alignment.concept_id:
-            continue
-        graph.upsert_rel(
-            src=(LABEL_KNOWLEDGE_POINT, alignment.kp_node_id),
-            dst=("IndustrySkillConcept", alignment.concept_id),
-            rel=REL_RESOLVED_TO, tenant_id=tenant_id,
-            props={"task_id": task_id, "similarity": alignment.similarity})
         counts["aligned"] += 1
         counts["edges"] += 1
 
@@ -596,6 +520,8 @@ def build_for_task(
             db, task_id=task.task_id, filename=task.filename,
             markdown=markdown, config=config, progress=progress,
             tenant_id=tenant_id)
+        # 逐批抽取失败的原因：不能只躺在日志里，要跟着任务结果一起暴露
+        errors: list[str] = list(extraction.errors)
 
         # 对齐桥梁：知识点文本 -> IndustrySkillConcept（>= 阈值命中）
         kp_texts = [kp["name"] for kp in extraction.knowledge_points]
@@ -604,6 +530,19 @@ def build_for_task(
         for kp, alignment in zip(extraction.knowledge_points, alignments):
             alignment.kp_node_id = f"kb{task.kb_id}:kp:{kp['name']}"  # type: ignore[attr-defined]
 
+        # 没命中、但拿到了候选的知识点进「待人工复核」队列（以前直接丢弃）。
+        # 入队失败不算图谱失败：它只是丢了复核线索，图本身是好的
+        pending_count: Optional[int] = None
+        try:
+            from app.services.knowledge_graph import alignment_queue
+
+            pending_count = alignment_queue.enqueue_pending(
+                db, tenant_id=tenant_id, kb_id=task.kb_id,
+                task_id=task.task_id, alignments=alignments)
+        except Exception as exc:  # noqa: BLE001 - 入队失败不拖垮图谱构建
+            log.warning("对齐候选入队失败：task_id=%s %s", task.task_id, exc)
+            errors.append(f"对齐候选入队失败：{type(exc).__name__}: {exc}"[:300])
+
         from app.models.knowledge import KnowledgeBase
 
         kb = db.get(KnowledgeBase, task.kb_id)
@@ -611,29 +550,37 @@ def build_for_task(
             tenant_id=tenant_id, kb_id=task.kb_id, task_id=task.task_id,
             kb_name=getattr(kb, "name", "") if kb is not None else "",
             extraction=extraction, alignments=alignments)
-        return {
+        payload: dict = {
             "status": KG_STATUS_BUILT,
             "node_count": counts["nodes"],
             "edge_count": counts["edges"],
             "aligned": counts["aligned"],
+            "pending_review": pending_count,
             "model": model,
             "store": get_graph().driver_name,
+            "errors": errors,
         }
+        # 全局宏观图谱：与微观图谱**同一次触发**（同一趟 enable_kg），
+        # 喂的是这次抽出来的课程结构（见 global_graph.importer 的说明）
+        from app.services.global_graph import importer as gg_importer
+
+        global_payload = gg_importer.build_for_task(
+            db, tenant_id=tenant_id, extraction=extraction)
+        if global_payload is not None:
+            payload["global"] = global_payload
+        return payload
     except Exception as exc:  # noqa: BLE001 - 图谱失败绝不拖垮主流程
         log.exception("知识图谱构建失败：task_id=%s", task.task_id)
         return {"status": KG_STATUS_FAILED,
-                "error": f"{type(exc).__name__}: {exc}"[:500]}
+                "error": f"{type(exc).__name__}: {exc}"[:500],
+                "errors": [f"{type(exc).__name__}: {exc}"[:300]]}
 
 
 def cleanup_task(task_id: str) -> None:
     """任务删除时清理它的图谱 provenance（失败只记日志）。"""
     try:
-        graph = get_graph()
-        if isinstance(graph, Neo4jGraph):
-            graph.run(
-                "MATCH ()-[r {task_id: $t}]->() DELETE r WITH count(r) AS _ "
-                "MATCH (n) WHERE n.task_id = $t AND NOT (n)--() DELETE n", t=task_id)
-        else:
-            graph.delete_rels_by_provenance(task_id=task_id)
+        get_graph().run(
+            "MATCH ()-[r {task_id: $t}]->() DELETE r WITH count(r) AS _ "
+            "MATCH (n) WHERE n.task_id = $t AND NOT (n)--() DELETE n", t=task_id)
     except Exception:  # noqa: BLE001
         log.warning("图谱 provenance 清理失败：task_id=%s", task_id, exc_info=True)

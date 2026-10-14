@@ -4,7 +4,7 @@
 面向教务处长/院长/专业带头人的全校性宏观趋势洞察与技术脱节战略分析。
 零侵入：不引用微观引擎任何模块，图存储用全新标签
 （:KnowledgeCluster / :CommunityReport / PART_OF_COMMUNITY /
-HIERARCHY_PARENT，与微观 11 类标签零交集），Mock 模式使用独立 SQLite 文件。
+HIERARCHY_PARENT，与微观 11 类标签零交集），只有 Neo4j 一种存储。
 
 ## 算法流水线
 
@@ -45,6 +45,6 @@ L2 单位模长 / d²=2−2cos 恒等式 / 模长无关聚类语义 / 去噪 /
 摘要与 3 级层次拓扑 / 哈希跳过（二次构建 LLM 调用=0）/
 ≥0.85 归簇 / <0.85 新簇+预警+centroids 扩展 / Map-Reduce 问答 /
 无 LLM 降级 / 空图提示 / 隔离三断言（不 import 微观模块、标签/关系
-与微观白名单不相交、Mock 独立文件）。
+与微观白名单不相交、租户前缀隔离）。
 
 微观引擎回归：tests/test_knowledge_graph.py 19/19 通过。

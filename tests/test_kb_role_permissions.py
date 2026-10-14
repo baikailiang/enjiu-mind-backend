@@ -1,7 +1,10 @@
 """知识库角色权限矩阵：各角色「登录后能做什么」的端到端验收。
 
-**起因（真实反馈）**：把一个用户加成**只读（viewer）**角色后，他确实删不掉、编辑不了
+**起因（真实反馈）**：把一个用户加成**只读**角色后，他确实删不掉、编辑不了
 知识库，但点进知识库详情**仍然能导入知识** —— 只读角色不该有任何写入口。
+（那个内置只读角色 `viewer` 已于 2026-10-13 下线：**「能不能读」由知识库的可见
+范围表达，成员角色只表达「能写什么」**。所以「只读成员」在生产里只能写成
+**只声明 `kb.read` 的自定义角色**，本文件就用它复现这一档。）
 
 **排查结论**：上传接口的 `can_write_kb` 判定本身是对的、也真的生效了；漏的是**同一批
 写动作里的其他入口**（按需生成产物、删除导入记录），以及前端按钮没跟权限字段对齐。
@@ -9,21 +12,26 @@
 
 矩阵（✓ 放行 / ✗ 403）：
 
-| 角色            | 读 | 导入文档 | 生成产物 | 删他人导入记录 | 改库/删库/重建索引 |
-| --------------- | -- | -------- | -------- | -------------- | ------------------ |
-| 所有者 owner    | ✓  | ✓        | ✓        | ✓              | ✓                  |
-| 编辑者 editor   | ✓  | ✓        | ✓        | ✓              | ✗                  |
-| 只读 viewer     | ✓  | ✗        | ✗        | ✗（本人的可以）| ✗                  |
-| 同租户非成员    | ✓  | ✗        | ✗        | ✗              | ✗                  |
-| 超级管理员      | ✓  | ✓        | ✓        | ✓              | ✓                  |
+| 角色                | 读 | 导入文档 | 生成产物 | 删他人导入记录 | 改库/删库/重建索引 |
+| ------------------- | -- | -------- | -------- | -------------- | ------------------ |
+| 所有者 owner        | ✓  | ✓        | ✓        | ✓              | ✓                  |
+| 编辑者 editor       | ✓  | ✓        | ✓        | ✓              | ✗                  |
+| 只读自定义角色      | ✓  | ✗        | ✗        | ✗（本人的可以）| ✗                  |
+| 同租户非成员        | ✓  | ✗        | ✗        | ✗              | ✗                  |
+| 超级管理员          | ✓  | ✓        | ✓        | ✓              | ✓                  |
+
+注意「读」这一列**不由成员角色给出**：它来自知识库自己的可见性
+（`PUBLIC_TENANT` / `SCOPE` / `PRIVATE`），本文件的库是 `PUBLIC_TENANT`，
+所以同租户的人**是不是成员都读得到**（见 `test_same_tenant_...` 那几条）。
 
 判定的语义划分（改代码前请先对齐这张表）：
 - **能不能写内容** → `can_write_kb`（`kb.content.write`：owner / editor / 超管）
 - **能不能管这个库** → `can_manage_kb`（`kb.manage`：owner / 超管）
 
-两者都是「角色 → 权限码」的数据驱动判定，但**角色本身**目前被 `kb_write_role`
-归一到 editor / viewer 两档，自定义 kb 角色还走不通（见
-`test_custom_kb_role_does_not_grant_manage`）。所以「数据驱动」现在只到权限码这一层。
+两者都是「角色 → 权限码」的数据驱动判定，**角色本身**也已经是数据驱动：
+`kb_write_role` 原样返回成员的角色 code（内置或本租户自定义），由
+`role_permissions` 查它到底有哪些权限 —— 见
+`test_custom_kb_role_grants_exactly_what_it_declares` 与它的只读对照。
 """
 from types import SimpleNamespace
 
@@ -47,13 +55,15 @@ from app.services import permission_service
 KB_ID = 1
 #: 他人（owner）上传的任务 —— 除 owner/超管外谁都不该删
 TASK_OF_OWNER = "t_owner"
-#: viewer 自己上传的任务 —— 角色被降级后仍允许自己清理
-TASK_OF_VIEWER = "t_viewer"
+#: 只读成员自己上传的任务 —— 角色被降级后仍允许自己清理
+TASK_OF_READER = "t_reader"
 
 _KB_PERMS = {
     "owner": ("kb.read", "kb.content.write", "kb.manage"),
     "editor": ("kb.read", "kb.content.write"),
-    "viewer": ("kb.read",),
+    # 只读档：生产里**没有内置只读角色** —— 能读由可见范围表达，「只读成员」
+    # 只能是一个自定义角色（只声明 kb.read，别的什么都没有）。
+    "kb_reader": ("kb.read",),
 }
 
 
@@ -69,7 +79,7 @@ def _role_env(monkeypatch, tmp_path):
 
     with SessionFactory() as db:
         for uid, name in (
-            (1, "owner_user"), (2, "editor_user"), (3, "viewer_user"), (4, "outsider"),
+            (1, "owner_user"), (2, "editor_user"), (3, "reader_user"), (4, "outsider"),
         ):
             db.add(User(id=uid, username=name, hashed_password="x", tenant_id=1))
         db.add(User(id=9, username="root", hashed_password="x", tenant_id=1,
@@ -77,9 +87,13 @@ def _role_env(monkeypatch, tmp_path):
 
         # 内置 kb 角色 + 权限：真实库里这些是**数据**，所以测试也必须落到表里，
         # 否则测的是硬编码兜底（`_BUILTIN_ROLE_PERMISSIONS`）而不是真实判定路径。
-        for rid, code, name in ((1, "owner", "所有者"), (2, "editor", "可编辑"),
-                                (3, "viewer", "只读")):
-            db.add(Role(id=rid, code=code, name=name, is_builtin=True, scope="kb"))
+        # 只读（`kb_reader`）是**自定义角色**（is_builtin=False + 本租户）——
+        # 内置只读角色已下线，摆一个内置的只会测出一个生产里根本不存在的配置。
+        for rid, code, name, builtin in ((1, "owner", "所有者", True),
+                                         (2, "editor", "可编辑", True),
+                                         (3, "kb_reader", "只读", False)):
+            db.add(Role(id=rid, code=code, name=name, is_builtin=builtin, scope="kb",
+                        tenant_id=None if builtin else 1))
             for perm in _KB_PERMS[code]:
                 db.add(RolePermission(role_id=rid, permission_code=perm))
 
@@ -89,7 +103,7 @@ def _role_env(monkeypatch, tmp_path):
         db.add(Grant(tenant_id=1, subject_type="user", subject_id=2, resource_type="kb",
                      resource_id=KB_ID, role_id=2, granted_by=1))   # editor
         db.add(Grant(tenant_id=1, subject_type="user", subject_id=3, resource_type="kb",
-                     resource_id=KB_ID, role_id=3, granted_by=1))   # viewer
+                     resource_id=KB_ID, role_id=3, granted_by=1))   # 只读（自定义角色）
 
         db.add(KnowledgeImportTask(
             task_id=TASK_OF_OWNER, batch_id="b1", kb_id=KB_ID, filename="他人上传.pdf",
@@ -97,7 +111,7 @@ def _role_env(monkeypatch, tmp_path):
             tenant_id=1, owner_id=1,
         ))
         db.add(KnowledgeImportTask(
-            task_id=TASK_OF_VIEWER, batch_id="b1", kb_id=KB_ID, filename="viewer上传.pdf",
+            task_id=TASK_OF_READER, batch_id="b1", kb_id=KB_ID, filename="只读成员上传.pdf",
             config="{}", status="success", image_paths_json="[]",
             tenant_id=1, owner_id=3,
         ))
@@ -188,7 +202,7 @@ def _reindex_kb(env) -> int:
 _WRITE_MATRIX = [
     ("owner", 1, True, True, True, True),
     ("editor", 2, True, True, True, False),
-    ("viewer", 3, False, False, False, False),
+    ("kb_reader", 3, False, False, False, False),
     ("outsider", 4, False, False, False, False),
     ("superuser", 9, True, True, True, True),
 ]
@@ -232,8 +246,12 @@ class TestKbRoleWriteMatrix:
         got = _delete_kb(env)
         assert (got == 204) is can_manage, f"{role}：删除知识库得到 {got}"
 
-    def test_viewer_sees_no_write_flags_but_can_read(self, monkeypatch, tmp_path):
-        """前端按钮的显隐依据：只读成员两个标志都为假，但库本身看得见。"""
+    def test_readonly_member_sees_no_write_flags_but_can_read(self, monkeypatch, tmp_path):
+        """前端按钮的显隐依据：只读成员两个标志都为假，但库本身看得见。
+
+        「看得见」这一半不是角色给的 —— 是本库 `PUBLIC_TENANT` 的可见范围给的，
+        所以哪怕他不是成员（见下一条）也读得到。
+        """
         env = _role_env(monkeypatch, tmp_path)
         env.state["user_id"] = 3
         resp = env.client.get(f"/knowledge/{KB_ID}")
@@ -250,30 +268,30 @@ class TestKbRoleWriteMatrix:
         assert body["can_write"] is True
         assert body["can_manage"] is False
 
-    def test_viewer_can_still_delete_own_upload(self, monkeypatch, tmp_path):
+    def test_readonly_member_can_still_delete_own_upload(self, monkeypatch, tmp_path):
         """角色被降级成只读后，自己当初传的记录还留着入口 —— 不株连存量。"""
         env = _role_env(monkeypatch, tmp_path)
         env.state["user_id"] = 3
-        assert _delete_import_task(env, TASK_OF_VIEWER) == 204
+        assert _delete_import_task(env, TASK_OF_READER) == 204
         # 他人的记录仍然删不掉
         assert _delete_import_task(env, TASK_OF_OWNER) == 403
 
-    def test_custom_kb_role_does_not_grant_manage(self, monkeypatch, tmp_path):
-        """已知边界：自定义 kb 角色目前**不参与**写 / 管权限判定。
+    def test_custom_kb_role_grants_exactly_what_it_declares(self, monkeypatch, tmp_path):
+        """自定义 kb 角色按它声明的权限生效（不再「授了等于没授」）。
 
-        `kb_write_role` 只把成员归一到 editor / viewer 两档 —— `grants` 里存的是
-        自定义 code（如 `kb_curator`）时两边都不匹配，结果是 `None`，等同于非成员。
-        所以给一个用户授「自定义的库管理员角色」，他实际拿到的仍只是 viewer 级的只读。
+        历史缺陷：`kb_write_role` 只把成员归一成写死的两个字面量（当时的 editor /
+        viewer）—— `grants` 里存自定义 code（如 `kb_curator`）时两边都不匹配，直接
+        返回 `None`，等同于非成员。表现就是「接口授角色返回 201、成员列表也显示这个
+        角色，实际却零权限」。现在角色 code 原样透传给 `role_permissions` 查表，
+        判定彻底数据驱动（那两个字面量也已换成"查表 + 本租户"）。
 
-        这不是本次改动引入的行为，记在这里是为了防止两种误判：
-        1. 以为「授了 kb.manage 就能管库」，据此写出错误的产品承诺；
-        2. 以为改 endpoints 里的 `can_manage_row` → `can_manage_kb` 会放开权限
-           —— 在 `kb_write_role` 学会认自定义角色之前，这两者完全等价。
+        下一条用例是对照：只声明 kb.read 的自定义角色仍然纯只读 ——
+        证明这是「按声明放行」，不是「授了自定义角色就全开」。
         """
         env = _role_env(monkeypatch, tmp_path)
         with env.session_factory() as db:
             db.add(Role(id=8, code="kb_curator", name="库管理员", is_builtin=False,
-                        scope="kb"))
+                        scope="kb", tenant_id=1))
             for perm in ("kb.read", "kb.content.write", "kb.manage"):
                 db.add(RolePermission(role_id=8, permission_code=perm))
             db.add(Grant(tenant_id=1, subject_type="user", subject_id=4,
@@ -282,13 +300,30 @@ class TestKbRoleWriteMatrix:
             db.commit()
 
         env.state["user_id"] = 4  # outsider 被授了自定义「库管理员」角色
-        # 公开库读得到，但写 / 管一律不放行
-        assert env.client.get(f"/knowledge/{KB_ID}").status_code == 200
         body = env.client.get(f"/knowledge/{KB_ID}").json()
-        assert body["can_manage"] is False and body["can_write"] is False
-        assert _update_kb(env) == 403
+        assert body["can_write"] is True and body["can_manage"] is True
+        assert _import_documents(env) in (200, 202)
+        assert _generate_artifact(env) == 200
+        assert _update_kb(env) == 200
+        assert _delete_kb(env) == 204
+
+    def test_custom_kb_role_readonly_declaration_stays_readonly(self, monkeypatch, tmp_path):
+        """对照：自定义角色只声明 `kb.read` 时，它的持有者依旧只能读。"""
+        env = _role_env(monkeypatch, tmp_path)
+        with env.session_factory() as db:
+            db.add(Role(id=9, code="kb_auditor", name="库审计员", is_builtin=False,
+                        scope="kb", tenant_id=1))
+            db.add(RolePermission(role_id=9, permission_code="kb.read"))
+            db.add(Grant(tenant_id=1, subject_type="user", subject_id=4,
+                         resource_type="kb", resource_id=KB_ID, role_id=9,
+                         granted_by=1))
+            db.commit()
+
+        env.state["user_id"] = 4
+        body = env.client.get(f"/knowledge/{KB_ID}").json()
+        assert body["can_write"] is False and body["can_manage"] is False
         assert _import_documents(env) == 403
-        assert _generate_artifact(env) == 403
+        assert _update_kb(env) == 403
 
 
 class TestOwnerlessKbTakeover:
@@ -366,19 +401,20 @@ class TestOwnerlessKbTakeover:
         self._make_ownerless(env)
         env.state["user_id"] = 2  # editor 授权
         assert _import_documents(env) in (200, 202)
-        env.state["user_id"] = 3  # viewer 授权
+        env.state["user_id"] = 3  # 只读授权
         assert _import_documents(env) == 403
 
 
 class TestLegacyKbMembersFallback:
     """过渡期两表 union：只写了旧表 kb_members 的授权同样生效（判定失败方向必须朝不放权）。"""
 
-    def test_legacy_kb_members_viewer_is_readonly(self, monkeypatch, tmp_path):
+    def test_legacy_kb_members_readonly_role_stays_readonly(self, monkeypatch, tmp_path):
+        """旧表里挂的只读角色同样只能读 —— 不因为「走的是旧表」就放权。"""
         env = _role_env(monkeypatch, tmp_path)
         with env.session_factory() as db:
-            # 先清掉 grants 里的 viewer 授权，只留旧表这一条
+            # 先清掉 grants 里的授权，只留旧表这一条
             db.query(Grant).filter(Grant.subject_id == 3, Grant.resource_id == KB_ID).delete()
-            db.add(KbMember(kb_id=KB_ID, user_id=3, role="viewer"))
+            db.add(KbMember(kb_id=KB_ID, user_id=3, role="kb_reader"))
             db.commit()
 
         env.state["user_id"] = 3

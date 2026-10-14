@@ -31,7 +31,8 @@ from app.api.deps import PermissionDep, get_current_active_user, get_db
 from app.models.tenant import (
     SCOPE_TYPE_TENANT,
     SCOPE_TYPE_VALUES,
-    VISIBILITY_VALUES,
+    VISIBILITY_PUBLIC_TENANT,
+    VISIBILITY_SCOPE,
 )
 from app.services import permission_service
 from app.core.config import settings
@@ -177,8 +178,20 @@ def _source_or_404(
 def _task_or_404(db: Session, kb_id: int, task_id: str, ctx) -> KnowledgeImportTask:
     """按 (kb, task) 取导入任务：不存在、跨租户或无权可见统一 404。
 
-    可见性 = 知识库可见（钥匙包）或本人上传；媒体播放、结果详情、图谱、
-    原文下载都从这里过一遍，防止拿到 task_id 就能读内容。
+    判定顺序与媒体端点 `chat._media_task_visible` 对齐（任务结果 / 原文下载 /
+    图片 / Markdown / 任务图谱都从这里过一遍，防止拿到 task_id 就能读内容）：
+
+    1. 任务必须存在且属于该知识库；
+    2. 跨租户一律 404；
+    3. **本人上传的始终可读**（归属是比可见性标签更强的凭据）；
+    4. 任务自带可见性标签（上传时选过范围）时**以任务为准**，覆盖库级设置；
+    5. 无任务级标签时才跟随知识库可见性。
+
+    第 4 步以前是漏的：只判「库可见」等于公开库里的「仅自己可见」文档对同
+    租户任何人都可读 —— 实测能列出任务、读结果详情、下载原始文件。任务行上
+    的 visibility / scope_id 是上传时用户显式选过的范围，优先级高于库级默认，
+    漏掉它 PRIVATE 就形同虚设。超管仍在本租户内全可见（`can_read_row` 自带
+    该语义，租户判定在最前面，不跨租户）。
     """
     task = import_task_service.get_by_task_id(db, task_id)
     if task is None or task.kb_id != kb_id:
@@ -188,6 +201,18 @@ def _task_or_404(db: Session, kb_id: int, task_id: str, ctx) -> KnowledgeImportT
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="导入任务不存在")
     if getattr(task, "owner_id", None) == ctx.user_id:
         return task
+    # 任务自带可见性标签（上传时选过范围）：以任务为准，覆盖库级设置。
+    # 以前这里漏了这一步，导致公开库里的「仅自己可见」文档能被同租户任何人读到。
+    if getattr(task, "visibility", None) is not None:
+        if ctx.can_read_row(
+            tenant_id=task_tenant,
+            visibility=task.visibility,
+            scope_id=getattr(task, "scope_id", None),
+            owner_id=getattr(task, "owner_id", None),
+        ):
+            return task
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="导入任务不存在")
+    # 无任务级标签：跟随知识库
     kb = knowledge_service.get_by_id(db, kb_id)
     kb_visible = kb is not None and ctx.can_read_row(
         tenant_id=kb.tenant_id, visibility=kb.visibility,
@@ -199,14 +224,21 @@ def _task_or_404(db: Session, kb_id: int, task_id: str, ctx) -> KnowledgeImportT
 
 
 def _reject_duplicate_name(
-    db: Session, name: str, *, exclude_id: Optional[int] = None
+    db: Session, name: str, *, exclude_id: Optional[int] = None,
+    tenant_id: Optional[int] = None,
 ) -> None:
     """名称重复时直接 409。
+
+    `tenant_id` 把查重范围收窄到本租户：知识库名只在组织内唯一。以前不带
+    租户，admin 建一个与他租户同名的库会被 409 挡住（跨租户无法重名），还能
+    靠「这个名字被占用没有」枚举别的组织有没有某名字的库。
 
     这里是服务层校验，并发创建同名仍有极小的竞态窗口；真要杜绝需要给
     knowledge_bases.name 加唯一索引（现有数据可能已有重名，得先清理再迁移）。
     """
-    if knowledge_service.get_by_name(db, name, exclude_id=exclude_id):
+    if knowledge_service.get_by_name(
+        db, name, exclude_id=exclude_id, tenant_id=tenant_id
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"已存在同名知识库「{name}」",
@@ -254,7 +286,7 @@ def create_knowledge_base(
     user: Annotated[User, Depends(get_current_active_user)],
     ctx: PermissionDep,
 ) -> KnowledgeBase:
-    _reject_duplicate_name(db, kb_in.name)
+    _reject_duplicate_name(db, kb_in.name, tenant_id=ctx.tenant_id)
     # 可见范围入参归一化：认不出的值回落全校公开（旧客户端不传 = 旧行为）
     kb_in.scope_type, kb_in.scope_id, kb_in.visibility = _normalize_scope_input(
         kb_in.scope_type, kb_in.scope_id, kb_in.visibility
@@ -379,7 +411,15 @@ def update_knowledge_base(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限"
         )
-    _reject_duplicate_name(db, kb_in.name, exclude_id=kb_id)
+    _reject_duplicate_name(
+        # 查重按**目标库所属租户**而不是操作者租户：改名时两者通常相同，但一旦
+        # 将来放开超管跨租户管理，用 ctx.tenant_id 会把查重范围错落到操作者租户，
+        # 漏判目标租户内的重名。kb 已加载，直接用它的归属最准确。
+        db, kb_in.name, exclude_id=kb_id,
+        tenant_id=getattr(kb, "tenant_id", None) or ctx.tenant_id,
+    )
+    # 可见范围**不在编辑里处理**：它只在建库时可设、之后不可修改（见
+    # `KnowledgeBaseUpdate` 的说明）。请求里带了这三个字段会被忽略。
     # 记下旧模型：update 之后 ORM 对象上就是新值了，重建必要性要靠它来判
     previous_model_id = kb.embedding_model_id
     try:
@@ -423,6 +463,58 @@ def delete_knowledge_base(
             status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限"
         )
     knowledge_service.delete(db, kb)
+    # 连带清理这个库的文档产物（向量 / 解析文件 / 图谱）。**必须做**：删除是软删，
+    # 而向量只按 task 删（没有 delete_by_kb）—— 不清理的话库里已经没人看得见它、
+    # 点进去也 404，但「智能问答」仍会按内容自带的权限标签把它召回并当作引用答出来。
+    _dispatch_kb_artifact_cleanup(db, kb_id)
+
+
+def _dispatch_kb_artifact_cleanup(db: Session, kb_id: int) -> None:
+    """把某知识库下所有导入任务的产物清理**投递到后台**（删库时调用）。
+
+    只投递、不在这里清：Milvus / Neo4j / 对象存储都是网络调用，一个库几十上百个
+    任务，同步清会把删除按钮卡死好几秒。所以复用已有的异步清理任务
+    （`import_tasks.cleanup_deleted_task`，与单任务删除同一条通道）。
+
+    两处刻意的取舍：
+
+    - **不做同步兜底**（单任务删除那处有）：量级完全不同 —— 那边是一个任务，
+      这边可能上百个，队列不可用时宁可记 error 日志也不卡住请求；
+    - **不删任务行**：库是软删，行留着才能反查"删了哪些东西"；清理只需要
+      `task_id` 与几个路径，`collect_cleanup_payload` 正好只取这些。
+    - 正在解析中的任务**跳过**（worker 正在读它的文件，清掉可能让它失败，
+      更糟的是它随后还会写入新向量）。跳过的 task_id 记进日志，便于补清。
+    """
+    tasks = db.scalars(
+        select(KnowledgeImportTask).where(KnowledgeImportTask.kb_id == int(kb_id))
+    ).all()
+    queued = 0
+    skipped: list[str] = []
+    failed: list[str] = []
+    for task in tasks:
+        if task.status == IMPORT_STATUS_PROCESSING:
+            skipped.append(task.task_id)
+            continue
+        payload = import_task_service.collect_cleanup_payload(task)
+        try:
+            cleanup_deleted_task.delay(payload.to_dict())
+            queued += 1
+        except Exception:  # noqa: BLE001 - 队列不可用不能拖垮删除请求
+            failed.append(task.task_id)
+            log.warning(
+                "知识库产物清理投递失败：kb_id=%s task_id=%s", kb_id, task.task_id,
+                exc_info=True,
+            )
+    log.info(
+        "知识库删除：产物清理已投递 %d / 跳过解析中 %d / 投递失败 %d（kb_id=%s）",
+        queued, len(skipped), len(failed), kb_id,
+    )
+    if skipped or failed:
+        # 这两类都不会被清理：列出来便于运维补清（比对日志 grep 这两个标记）
+        log.warning(
+            "知识库产物清理有遗漏：kb_id=%s 解析中(跳过后需补清)=%s 投递失败=%s",
+            kb_id, skipped, failed,
+        )
 
 
 @router.post(
@@ -554,41 +646,22 @@ def import_knowledge_documents(
     files: list[UploadFile] = File(default=[], description="上传的文件列表"),
     url: Optional[str] = Form(default=None, description="网页链接"),
     config: str = Form(default="{}", description="解析与索引配置（JSON 字符串）"),
-    scope_type: Optional[str] = Form(default=None, description="可见范围类型（可选，默认跟随知识库）"),
-    scope_id: Optional[int] = Form(default=None, description="范围组织 ID（可选）"),
-    visibility: Optional[str] = Form(default=None, description="可见性（可选：PUBLIC_TENANT/SCOPE/PRIVATE）"),
 ) -> ImportTaskCreateResponse:
     """接收上传文件、登记导入任务后立即返回，文档解析在后台异步执行。
 
-    可选的范围/可见性参数只作用于本批任务（不传 = 跟随知识库设置，
-    旧客户端完全兼容）；任务与后续向量/图谱写入都带同一份权限标签。
+    **可见范围只有知识库一个入口**：导入的文档一律跟随所属知识库的可见性
+    （任务行不写任何范围标签），所以这里没有 scope/visibility 参数。
+    原先那套"逐批指定范围"的入口已移除 —— 它允许指定得比知识库更宽，
+    会把一批文档放出库之外。
     """
     kb = _kb_or_404(db, kb_id, ctx)
-    # 上传是内容写操作：owner / editor 成员 / 超管；普通可见成员（viewer）只读
+    # 上传是内容写操作：owner / editor 成员 / 超管；同租户但无写权限的成员只读
+    # （"能读"来自可见范围，不是成员身份 —— 已无 viewer 这一档，见 KB_ROLE_EDITOR）
     if not permission_service.can_write_kb(db, kb, ctx):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="没有向该知识库上传文档的权限（需要所有者或编辑者角色）",
         )
-    # 上传级的范围选择优先；没传的字段落 NULL，写入侧自动回落知识库设置。
-    # 注意保留 None 与显式值的区别：None = 跟随知识库，显式值 = 本批文档独立生效
-    if visibility is not None and visibility not in VISIBILITY_VALUES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"非法的可见性 {visibility!r}，可选：{', '.join(VISIBILITY_VALUES)}",
-        )
-    if scope_type is not None and scope_type not in SCOPE_TYPE_VALUES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"非法的范围类型 {scope_type!r}",
-        )
-    if visibility == "SCOPE" and not scope_id:
-        raise HTTPException(
-            status_code=400, detail="指定组织可见时必须选择范围组织（scope_id）"
-        )
-    task_scope_type = scope_type
-    task_scope_id = scope_id if scope_type else None
-    task_visibility = visibility
 
     if not files and not (url and url.strip()):
         raise HTTPException(
@@ -732,9 +805,6 @@ def import_knowledge_documents(
                     config=file_config_json,
                     tenant_id=ctx.tenant_id,
                     owner_id=user.id,
-                    scope_type=task_scope_type,
-                    scope_id=task_scope_id,
-                    visibility=task_visibility,
                     storage_key=object_key,
                     storage_driver=storage.driver,
                 )
@@ -789,11 +859,30 @@ def import_knowledge_documents(
             )
             failed.append(task)
 
-    # 一条都没投出去，说明队列整体不可用，直接报错而不是让用户对着一屏失败任务发愁
+    # 一条都没投出去，说明队列整体不可用：**整批回滚**再报错。
+    # 任务行与上传对象都已落库/落存储（commit 在投递之前，见上），直接报 503 会把它们
+    # 留成「N 条 failed 任务 + N 个存储孤儿对象」（实测 Redis 挂掉时留下 6 条）——
+    # 既污染任务列表，又白占存储，用户还得自己删。部分成功（dispatched 非空）时**不回收**：
+    # 那时用户需要知道具体哪几个没提交上去。
     if not dispatched:
+        for task in tasks:
+            try:
+                db.delete(task)
+            except Exception:  # noqa: BLE001 - 回滚尽力而为，不能盖住原始的 503
+                log.warning("回滚失败任务行出错：task_id=%s", task.task_id, exc_info=True)
+        try:
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            log.warning("回滚失败任务行提交失败", exc_info=True)
+        for key in written_keys:
+            try:
+                storage.delete(key)
+            except Exception:  # noqa: BLE001
+                log.warning("回滚清理存储对象失败：%s", key, exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="任务队列不可用，请稍后重试或联系管理员检查 Redis / Celery worker",
+            detail="任务队列不可用，本次上传已回滚，请稍后重试或联系管理员检查 Redis / Celery worker",
         )
 
     message = "导入任务已提交，正在后台解析"
@@ -1145,7 +1234,12 @@ def list_knowledge_import_tasks(
     task_status: Optional[str] = Query(default=None, alias="status"),
     include_parent: bool = Query(default=True),
 ) -> ImportTaskListResponse:
-    """任务列表的可见性 = 知识库可见（钥匙包判定）；另允许「我上传的」始终可见。"""
+    """任务列表的可见性 = 知识库可见（钥匙包判定）；另允许「我上传的」始终可见。
+
+    库可见时**还要叠加任务级过滤**：任务上传时选过范围（visibility / scope_id
+    有值）的话，它的可见性覆盖库级设置。以前这里不加任务级条件，于是公开库里
+    的「仅自己可见」文档会出现在同租户任何人的列表里（文件名 / 元数据泄露）。
+    """
     kb = _kb_or_404(db, kb_id, ctx)
     kb_visible = ctx.can_read_row(
         tenant_id=kb.tenant_id, visibility=kb.visibility,
@@ -1155,6 +1249,25 @@ def list_knowledge_import_tasks(
     if not kb_visible:
         # 库不可见（SCOPE/PRIVATE 挡住了）：仍放行「我自己上传的文档」
         extra = [KnowledgeImportTask.owner_id == ctx.user_id]
+    elif not ctx.is_superuser:
+        # 库可见且非超管：叠加任务级可见条件 —— 公开/无标签 或 组织范围内 或
+        # 本人上传。超管不加（与 can_read_row 对超管的语义一致）。
+        from sqlalchemy import and_
+
+        task_visible = or_(
+            KnowledgeImportTask.visibility.is_(None),
+            KnowledgeImportTask.visibility == VISIBILITY_PUBLIC_TENANT,
+        )
+        if ctx.org_scopes:
+            task_visible = or_(
+                task_visible,
+                and_(
+                    KnowledgeImportTask.visibility == VISIBILITY_SCOPE,
+                    KnowledgeImportTask.scope_id.in_(ctx.org_scopes),
+                ),
+            )
+        task_visible = or_(task_visible, KnowledgeImportTask.owner_id == ctx.user_id)
+        extra = [task_visible]
 
     items, total = import_task_service.list_by_kb(
         db,
@@ -1264,7 +1377,7 @@ def generate_import_task_artifact(
     task = _task_or_404(db, kb_id, task_id, ctx)
 
     # 生成产物是内容写动作（要花大模型 Token），只读成员不能触发。
-    # _task_or_404 只校验「可见」，这里补上「可写」，否则 viewer 能靠烧 Token
+    # _task_or_404 只校验「可见」，这里补上「可写」，否则只有读权限的用户能靠烧 Token
     # 把库里的文档全生成一遍总结。
     kb = _kb_or_404(db, kb_id, ctx)
     if not permission_service.can_write_kb(db, kb, ctx):
@@ -1695,30 +1808,49 @@ def get_knowledge_base_graph(
     limit: int = Query(default=500, ge=1, le=2000, description="最多返回的关系数"),
 ) -> KbGraphResponse:
     """整个知识库抽取出的图谱子图（按关系数截断）。"""
-    if not knowledge_service.get_by_id(db, kb_id):
-        raise HTTPException(status_code=404, detail="知识库不存在")
+    # 与其它知识库接口同一道闸：不存在或**无权可见**都 404（不向无权用户暴露存在性）。
+    # 以前这里只判「库是否存在」，任何登录用户换个 id 就能读到别人租户的课程图谱
+    _kb_or_404(db, kb_id, ctx)
 
     from app.services.knowledge_graph.store import GraphError, get_graph
 
     try:
         graph = get_graph()
         prefix = f"kb{kb_id}:"
+        all_nodes = graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
+        all_rels = graph.all_rels(tenant_id=ctx.tenant_id, limit=2000)
+
+        def _is_own(uid: str) -> bool:
+            """这条 uid 是不是本知识库的节点（id 形如 `kb7:course:xxx`）。"""
+            return uid.split(":", 1)[-1].startswith(prefix)
+
+        edges = [
+            GraphEdgeOut(source=e["source"], target=e["target"], type=e["type"],
+                         properties={k: v for k, v in e.items()
+                                     if k not in ("source", "target", "type")})
+            for e in all_rels
+            if _is_own(e["source"]) or _is_own(e["target"])
+        ][:limit]
+
+        own_uids = {f"{n['label']}:{n['id']}" for n in all_nodes
+                    if str(n["id"]).startswith(prefix)}
+        # 边的另一端也要给出来（对齐关系指向的静态本体概念不带 kb 前缀），否则前端
+        # 对端点缺失的边会**静默丢弃**。但只补**被本库关系引用到**的那些 ——
+        # 以前是无条件把全部 129 个概念塞进来，空库打开就是一堵孤点墙。
+        referenced = {e.source for e in edges} | {e.target for e in edges}
+        keep = own_uids | referenced
         nodes = [
             GraphNodeOut(uid=f"{n['label']}:{n['id']}", label=n["label"],
                          name=str(n.get("name") or n["id"]),
                          properties={k: v for k, v in n.items()
                                      if k not in ("label", "id", "embedding")})
-            for n in graph.all_nodes(tenant_id=ctx.tenant_id, limit=1000)
-            if str(n["id"]).startswith(prefix) or n["label"] == "IndustrySkillConcept"
+            for n in all_nodes if f"{n['label']}:{n['id']}" in keep
         ][:limit]
-        edges = [
-            GraphEdgeOut(source=e["source"], target=e["target"], type=e["type"],
-                         properties={k: v for k, v in e.items()
-                                     if k not in ("source", "target", "type")})
-            for e in graph.all_rels(tenant_id=ctx.tenant_id, limit=2000)
-            if e["source"].split(":", 1)[-1].startswith(prefix)
-            or e["target"].split(":", 1)[-1].startswith(prefix)
-        ][:limit]
+
+        # 截断之后可能把某条边的端点挤掉，再滤一遍，保证端点都在 nodes 里
+        node_uids = {n.uid for n in nodes}
+        edges = [e for e in edges
+                 if e.source in node_uids and e.target in node_uids]
     except GraphError as exc:
         raise HTTPException(status_code=503, detail=f"图存储暂不可用：{exc}") from exc
 
@@ -1810,7 +1942,7 @@ def delete_knowledge_import_task(
         )
     # 删除导入记录是**内容写**动作：库的编辑者可以清理库内内容，
     # 本人上传的那条也允许删（含角色被降级成只读的老用户）。
-    # viewer 两者都不满足 —— 只读角色不该能删任何记录。
+    # 两者都不满足（例如只有读权限的成员） —— 不该能删任何记录。
     if not (
         permission_service.can_write_kb(db, kb, ctx)
         or getattr(task, "owner_id", None) == ctx.user_id
@@ -1841,7 +1973,7 @@ def delete_knowledge_import_task(
         import_task_service.cleanup_task_artifacts(payload)
 
 
-# ── 知识库成员与角色（owner / 超管可管理；editor 可上传，viewer 只读）─────
+# ── 知识库成员与角色（owner / 超管可管理；editor 可上传；读权限由可见范围决定）──
 
 
 class KbMemberOut(BaseModel):
@@ -1852,7 +1984,9 @@ class KbMemberOut(BaseModel):
 
 class KbMemberAdd(BaseModel):
     user_id: int = Field(..., ge=1)
-    role: str = Field(default="viewer", description="editor / viewer")
+    # 默认 editor：成员角色**只表达写权限**，"能不能读"由知识库的可见范围决定，
+    # 因此不存在「只读」这一档（2026-10-13 移除 viewer，见 KB_ROLE_EDITOR 说明）。
+    role: str = Field(default="editor", description="editor（可上传/编辑内容）")
 
 
 @router.get(
@@ -1866,7 +2000,15 @@ def list_kb_members(
     _: Annotated[User, Depends(get_current_active_user)],
     ctx: PermissionDep,
 ) -> list[KbMemberOut]:
-    """成员名单只有管理者能看（含用户名，属租户内信息）。"""
+    """成员名单只有管理者能看（含用户名，属租户内信息）。
+
+    **成员角色只授予写权限**：`kb_members.role` / `grants` 里的角色只决定
+    「能不能上传内容 / 管这个库」（见 `permission_service.has_kb_permission`），
+    **读权限由知识库可见性（visibility / scope_id / owner_id）决定**，与本名单
+    无关 —— 所以**没有「只读成员」这一档**（2026-10-13 移除 viewer：它只带
+    `kb.read`，而读判定从不查成员表，无事可做；"谁能读"由可见范围表达）。
+    收回某人权限 = 移除成员，不要引入"降级为只读"这种与移除等价的中间态。
+    """
     kb = _kb_or_404(db, kb_id, ctx)
     if not permission_service.can_manage_kb(db, kb, ctx):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
@@ -1900,8 +2042,18 @@ def list_kb_members(
         return []
 
     def effective(codes: set[str]) -> str:
-        # 权限多的优先；一样多时按角色码字典序（稳定，不随查询顺序变）
-        return sorted(codes, key=lambda c: (-len(permission_service.role_permissions(db, c)), c))[0]
+        # 权限多的优先；一样多时按角色码字典序（稳定，不随查询顺序变）。
+        # 按本库所属租户取角色权限：roles 表只在「同租户内」保证 code 唯一，
+        # 不带租户会把别家同名角色的权限一起算进来。
+        return sorted(
+            codes,
+            key=lambda c: (
+                -len(permission_service.role_permissions(
+                    db, c, tenant_id=getattr(kb, "tenant_id", None)
+                )),
+                c,
+            ),
+        )[0]
 
     users = {
         u.id: u.username
@@ -1928,6 +2080,13 @@ def add_kb_member(
     _: Annotated[User, Depends(get_current_active_user)],
     ctx: PermissionDep,
 ) -> KbMemberOut:
+    """添加 / 更新成员角色。
+
+    **只授予写权限**：`role`（editor / 自定义 kb 角色）只决定写动作
+    （能否上传内容 / 管库），**不改变读权限** —— 读由知识库可见性
+    （visibility / scope_id / owner_id）决定。要让非公开库的成员读得到，得改
+    库的可见性，光加成员没用。
+    """
     kb = _kb_or_404(db, kb_id, ctx)
     if not permission_service.can_manage_kb(db, kb, ctx):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
@@ -1945,7 +2104,7 @@ def add_kb_member(
         )
 
     # 角色校验改成查表：内置角色 + 本租户自定义角色都合法。
-    # 原来只认写死的 KB_ROLE_VALUES（editor/viewer），自定义角色加不进来。
+    # 原来只认写死的 KB_ROLE_VALUES（editor/viewer 两档），自定义角色加不进来。
     role_row = db.scalar(
         select(Role).where(
             Role.code == body.role,
@@ -1965,6 +2124,24 @@ def add_kb_member(
     member_tenant = getattr(member, "tenant_id", None) or 1
     if member_tenant != (kb.tenant_id or 1):
         raise HTTPException(status_code=400, detail="不能添加其他组织的用户为成员")
+    # 可见性防线：成员必须是**能读到这个库**的人。
+    # 读判定不看成员表（"谁能读"只由可见范围决定），而所有写接口第一步都是
+    # `_kb_or_404` —— 给一个看不到这个库的人授成员角色，他的写权限永远用不上
+    # （连库详情都 404）。所以「可见范围」就是协作边界：能授权的人只能来自范围内。
+    # 附带效果：PRIVATE 库只有创建者能读，而创建者会被上面那条 400 挡住
+    # （"创建者天然拥有全部权限，无需添加为成员"），于是 PRIVATE 库自然加不了成员
+    # —— 语义上正确（「仅自己可见」的库没有协作面）。
+    target_ctx = permission_service.resolve_permission_context(db, member)
+    if not target_ctx.can_read_row(
+        tenant_id=kb.tenant_id,
+        visibility=kb.visibility,
+        scope_id=kb.scope_id,
+        owner_id=kb.owner_id,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="该用户看不到这个知识库，添加为成员也不会生效；请先让他处于本库的可见范围内",
+        )
     row = db.scalar(
         select(KbMember).where(KbMember.kb_id == kb_id, KbMember.user_id == body.user_id)
     )
@@ -1999,6 +2176,11 @@ def remove_kb_member(
     _: Annotated[User, Depends(get_current_active_user)],
     ctx: PermissionDep,
 ) -> None:
+    """移除成员。
+
+    移除只收回**写权限**；对方的**读权限**由知识库可见性决定，不受成员关系
+    影响 —— 公开库移出成员后依然读得到，非公开库本来就读不到。
+    """
     kb = _kb_or_404(db, kb_id, ctx)
     if not permission_service.can_manage_kb(db, kb, ctx):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="没有该知识库的管理权限")
@@ -2011,5 +2193,8 @@ def remove_kb_member(
         db.delete(row)
         db.commit()
     # **必须两边都清**：读取侧是 union，只清旧表的话新表里的授权还在，
-    # 用户被「移除」之后依然有权限
-    permission_service.revoke_kb_role(db, kb_id=kb_id, user_id=user_id)
+    # 用户被「移除」之后依然有权限。
+    # actor 传当前操作者：不传会被记成「被移除者自己撤自己」，审计就失真了。
+    permission_service.revoke_kb_role(
+        db, kb_id=kb_id, user_id=user_id, actor_id=int(ctx.user_id)
+    )

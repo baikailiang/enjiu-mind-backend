@@ -62,10 +62,40 @@ class ErrorCode:
     TOOL_AUTH_FAILED = "TOOL_AUTH_FAILED"
     TOOL_TIMEOUT_ERROR = "TOOL_TIMEOUT_ERROR"
     TOOL_RESPONSE_PARSE_ERROR = "TOOL_RESPONSE_PARSE_ERROR"
+    #: 工具请求本身不合法（URL 格式 / Method+Body 组合 / 私网被拦等），
+    #: 与 HTTP 节点的 HTTP_INVALID_REQUEST 同口径（审计 B1）
+    TOOL_INVALID_REQUEST = "TOOL_INVALID_REQUEST"
     VARIABLE_ASSIGN_TARGET_NOT_DECLARED = "VARIABLE_ASSIGN_TARGET_NOT_DECLARED"
     LIST_OPERATOR_INPUT_NOT_LIST = "LIST_OPERATOR_INPUT_NOT_LIST"
+    #: 列表操作拆分出的两个独立语义（审计 B2）：过滤运算符不支持 / 排序类型不可比较
+    LIST_OPERATOR_UNSUPPORTED_OPERATOR = "LIST_OPERATOR_UNSUPPORTED_OPERATOR"
+    LIST_OPERATOR_SORT_TYPE_ERROR = "LIST_OPERATOR_SORT_TYPE_ERROR"
     #: 节点被管理员停用（如安全敏感的 code 节点，见 WORKFLOW_CODE_NODE_ENABLED）
     NODE_DISABLED = "NODE_DISABLED"
+
+
+#: 重试无意义的错误码：确定性「配置 / 参数 / 语法 / 结构」错误，重试多少次都不会自己变对，
+#: 重试只会放大故障面（尤其是工具 / HTTP 这种有副作用的调用）。native 与 langgraph
+#: 两个引擎都从这里取，**只维护这一份**，避免双名单漂移（审计 A4）。
+NON_RETRYABLE_CODES: frozenset[str] = frozenset({
+    ErrorCode.VARIABLE_NOT_FOUND,
+    ErrorCode.PYTHON_SYNTAX_ERROR,
+    ErrorCode.START_INPUT_INVALID,
+    ErrorCode.LLM_CONFIG_ERROR,
+    ErrorCode.HTTP_INVALID_REQUEST,
+    ErrorCode.KNOWLEDGE_BASE_NOT_FOUND,
+    # 以下为 2026-10-14 审计补充的确定性错误（不再无谓重试）
+    ErrorCode.TOOL_AUTH_FAILED,
+    ErrorCode.TOOL_INVALID_REQUEST,
+    ErrorCode.UNSUPPORTED_FILE_TYPE,
+    ErrorCode.NODE_DISABLED,
+    ErrorCode.VARIABLE_ASSIGN_TARGET_NOT_DECLARED,
+    ErrorCode.TEMPLATE_SYNTAX_ERROR,
+    ErrorCode.CODE_OUTPUT_ERROR,
+    ErrorCode.LIST_OPERATOR_INPUT_NOT_LIST,
+    ErrorCode.LIST_OPERATOR_UNSUPPORTED_OPERATOR,
+    ErrorCode.LIST_OPERATOR_SORT_TYPE_ERROR,
+})
 
 
 class ClassifiedError(Exception):
@@ -218,11 +248,11 @@ def classify(exc: BaseException, node_type: str = "") -> ErrorInfo:
             stack_trace=stack,
         )
     if node_type == "tool_call" and isinstance(exc, ValueError):
-        # 工具节点此前没有任何 ValueError 分支：URL 非法、SSRF 防护拦下私网地址
-        # 这类「配置/请求本身不合法」的错误会一路落成 INTERNAL_ERROR，用户只看到
-        # 「联系平台维护者」，看不到真正原因。口径与 HTTP 节点保持一致。
+        # 工具节点「请求本身不合法」的 ValueError：URL 非法、SSRF 防护拦下私网地址、
+        # 非法头等。与 HTTP 节点的 HTTP_INVALID_REQUEST 同口径，用独立的
+        # TOOL_INVALID_REQUEST，而不是 TOOL_RESPONSE_PARSE_ERROR（后者是「响应解析」语义）。
         return ErrorInfo(
-            code=ErrorCode.TOOL_RESPONSE_PARSE_ERROR,
+            code=ErrorCode.TOOL_INVALID_REQUEST,
             message=str(exc),
             suggestion=(
                 "检查工具 URL 格式、Method 与 Body 类型组合；"

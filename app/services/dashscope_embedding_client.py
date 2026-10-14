@@ -93,20 +93,18 @@ def is_dashscope_base(api_base: str) -> bool:
 
 
 def _active_config(config: Optional[EmbeddingConfig]) -> EmbeddingConfig:
-    """与 embedding_client._active_config 同一套兜底：不传配置时沿用环境配置。"""
-    if config is not None:
-        return config
-    return EmbeddingConfig(
-        api_base=settings.EMBEDDING_API_BASE.strip(),
-        api_key=settings.EMBEDDING_API_KEY.strip(),
-        model=settings.EMBEDDING_MODEL,
-        dimension=settings.EMBEDDING_DIM,
-    )
+    """与 embedding_client._active_config 同一口径：配置只由调用方给，没有兜底。"""
+    if config is None:
+        raise RuntimeError(
+            "没有解析到向量模型，无法做向量化："
+            "请到「模型中心 → 向量模型」登记一个并设为默认"
+        )
+    return config
 
 
 def is_configured(config: Optional[EmbeddingConfig] = None) -> bool:
     """与 embedding_client 同一口径：接口地址为空就当没接向量化服务。"""
-    return bool(_active_config(config).api_base)
+    return bool(config is not None and config.api_base)
 
 
 def _apply_api_base(config: EmbeddingConfig) -> str:

@@ -12,6 +12,7 @@ OpenAI 兼容 SSE 解析），本模块只负责把两边接起来并补齐 Cita
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -108,14 +109,19 @@ class SourceReference:
 def format_timecode(seconds: Optional[float]) -> Optional[str]:
     """秒数 -> `MM:SS` / `H:MM:SS` 标签（向下取整：125.5s 显示 02:05）。
 
-    非法输入返回 None。
+    非法输入（None / 非数字 / NaN / ±inf）返回 None。
     """
     if seconds is None:
         return None
     try:
-        total = max(0, int(float(seconds)))
+        value = float(seconds)
     except (TypeError, ValueError):
         return None
+    # float('inf') 能通过 float()，但 int(inf) 会抛 OverflowError；NaN 转 int 也不可用。
+    # 存量脏数据 / 上游计算失误都可能给出非有限值，这里按非法处理直接返回 None
+    if not math.isfinite(value):
+        return None
+    total = max(0, int(value))
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
     if hours:
@@ -128,9 +134,13 @@ def doc_type_of(media_type: Optional[str], filename: str) -> str:
 
     document 按扩展名细分成 pdf / text（pdf 能显示页码占位、text 显示段落），
     image（OCR 文本）并入 text。
+
+    media_type 先归一化（去空白 + 转小写）再判定：库里若存的是 `AUDIO` 这类
+    大写值，原样比较会判成非媒体类型，音视频的时间戳与播放信息就丢了。
     """
-    if media_type in _MEDIA_DOC_TYPES:
-        return str(media_type)
+    normalized = str(media_type or "").strip().lower()
+    if normalized in _MEDIA_DOC_TYPES:
+        return normalized
     if filename and filename.lower().endswith(_PDF_SUFFIX):
         return "pdf"
     return "text"
@@ -148,10 +158,14 @@ def _as_float(value: Any) -> Optional[float]:
 def hit_to_source(hit: dict[str, Any]) -> SourceReference:
     """Milvus 命中行 -> 标准 SourceReference。
 
-    对存量数据容错：时间戳缺失 / 为 0 时 start_time 保持 None，前端从 00:00
-    开始播放或退化为纯文本卡片；score 缺失按 0 处理。
+    对存量数据容错：音视频的时间戳缺失时 start_time 保持 None，前端从 00:00 开始
+    播放；**为 0 时保留 0.0**（0 是合法的播放起点，前端可跳到 00:00）。文档命中的
+    start_ms / end_ms 恒为 0，那不是时间点，一律置 None（否则前端会当成可跳转）。
+    score 缺失按 0 处理。
     """
-    media_type = str(hit.get("media_type") or "document")
+    # media_type 归一化：库里若存的是 `AUDIO` 这类大写值，不归一化会被判成文本，
+    # 时间戳与播放信息全丢（见 doc_type_of 的同名归一化）
+    media_type = str(hit.get("media_type") or "document").strip().lower()
     filename = str(hit.get("filename") or "未知文件")
     task_id = str(hit.get("task_id") or "")
     chunk_index = hit.get("chunk_index")
@@ -211,10 +225,15 @@ def retrieve_hits(
 
     permission 是当前用户钥匙包拼出的 Milvus 前置过滤表达式（Pre-filtering，
     相似度计算前就剪掉无权数据）；None 仅用于内部维护场景。
+
+    结果按 settings.RAG_MIN_SCORE 过滤：Milvus 的 top_k 是「返回最像的 K 条」，
+    哪怕全库都不相关也会硬凑出 K 条（实测无关问题也拿得到 0.32~0.38 的余弦）。
+    不过滤的话，调用方的「无命中兜底」（NO_SOURCE_REPLY）永远触发不了，模型只能
+    带着一堆噪声作答。函数签名与返回类型保持不变。
     """
     from app.haystack.pipelines import search as haystack_search
 
-    return haystack_search(
+    hits = haystack_search(
         query,
         top_k=top_k if top_k is not None else settings.RAG_TOP_K,
         kb_id=kb_id,
@@ -222,16 +241,68 @@ def retrieve_hits(
         embedding_config=embedding_config,
         permission=permission,
     )
+    min_score = settings.RAG_MIN_SCORE
+    kept = [
+        hit for hit in hits if (_as_float(hit.get("score")) or 0.0) >= min_score
+    ]
+    log.info(
+        "RAG 检索相似度过滤：过滤前 %d 条 / 保留 %d 条（阈值 %.2f）",
+        len(hits),
+        len(kept),
+        min_score,
+    )
+    return kept
 
 
-def resolve_kb_embedding(db: Session, kb_id: Optional[int]) -> Any:
-    """检索向量必须与库里的同源：按知识库解析向量模型配置，None 走 settings 兜底。"""
+def retrieval_failure_detail(
+    db: Session, *, kb_id: Optional[int], embedding_config: Any, raw: str
+) -> str:
+    """检索失败的 detail：补上「哪个知识库、哪个向量模型、哪个地址」。
+
+    与导入路径同一个出发点（见 `import_task_service._vectorization_failure_message`）：
+    只报一句「向量化服务不可达」时，用户分不清是**服务没启动**还是**配置指错了**，
+    只能靠翻代码。前端会把 message 与 detail 一起显示，所以把上下文与出路放这里。
+
+    注意这里**不改 message**（仍是「知识检索暂时不可用」这类概括），只把可操作信息
+    放进 detail —— 判断「是不是配置问题」本身不可靠，不适合拿来做话术分支。
+    """
+    from app.services.embedding_client import unreachable_hint
+
     if kb_id is None:
-        return None
+        scope = "「全部知识库」检索"
+    else:
+        from app.services import knowledge_service
+
+        kb = knowledge_service.get_by_id(db, kb_id)
+        scope = f"知识库「{getattr(kb, 'name', None) or kb_id}」检索"
+    return f"{scope}：{unreachable_hint(embedding_config)}。原始错误：{raw}"
+
+
+def resolve_kb_embedding(
+    db: Session, kb_id: Optional[int], *, tenant_id: Optional[int] = None
+) -> Any:
+    """检索向量必须与库里的同源：按知识库解析向量模型配置。
+
+    kb_id 为空（前端默认「全部知识库」提问）时，回落到**当前租户的默认向量模型**。
+    以前这里对 kb_id is None 直接 return None，embedding_config 也就成了 None，
+    下游 embedding_router 立刻抛「没有解析到向量模型」——「全部知识库」这个入口
+    从根上不可用。租户默认模型也拿不到时仍返回 None，由上层照常报错（行为不变）。
+
+    已知取舍：不同知识库可能各自登记了**不同**向量模型（维度也可能不同），而这里
+    只能用租户默认模型算一个查询向量。它只能命中同模型 / 同维度的集合空间——
+    「全部知识库」下选了别的模型的库可能检索不到。这是当前实现的取舍，不在这里解决。
+    """
     try:
-        record = ai_model_service.resolve_kb_embedding_model(db, kb_id)
-    except Exception:  # noqa: BLE001 - 知识库查不到时按默认向量配置检索
-        log.warning("解析知识库向量模型失败，按默认配置检索：kb_id=%s", kb_id, exc_info=True)
+        if kb_id is None:
+            record = ai_model_service.get_default_embedding_model(
+                db, tenant_id=tenant_id
+            )
+        else:
+            record = ai_model_service.resolve_kb_embedding_model(db, kb_id)
+    except Exception:  # noqa: BLE001 - 知识库 / 模型解析失败时按默认向量配置检索
+        log.warning(
+            "解析知识库向量模型失败，按默认配置检索：kb_id=%s", kb_id, exc_info=True
+        )
         return None
     if record is None:
         return None
@@ -297,8 +368,9 @@ def resolve_chat_llm(
     )
 
 
-# 引用注入协议：回答里的 [n] 必须能对回资料编号
-_CITATION_ANCHOR_RE = re.compile(r"\[(\d{1,2})\]")
+# 引用注入协议：回答里的 [n] 必须能对回资料编号。1~3 位数字：只认 1~2 位时，
+# 资料编号到 100 以上（top_k 上限虽小，但历史 / 自定义路径可能超过 99）就识别不到
+_CITATION_ANCHOR_RE = re.compile(r"\[(\d{1,3})\]")
 
 SYSTEM_PROMPT = """你是企业知识库的多模态问答助手。请只依据下面编号的参考资料回答问题。
 

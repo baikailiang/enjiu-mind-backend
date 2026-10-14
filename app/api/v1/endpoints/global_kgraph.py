@@ -44,9 +44,8 @@ class MacroAnalysisRequest(BaseModel):
 
 
 def _embed_or_fail(texts: list[str]) -> list[list[float]]:
-    from app.services import embedding_router
-
-    return embedding_router.embed_texts(texts, None)
+    """在线补向量：宏观图谱是全局共享的（没有知识库上下文），固定用本地 bge-m3。"""
+    return pipeline.embed_texts(texts)
 
 
 @router.post("/build", summary="全量冷启动构建（聚类+摘要+层次社区）")
@@ -69,8 +68,9 @@ def build_graph(
     if len(vectors) != len(texts):
         raise HTTPException(status_code=400, detail="向量与文本数量不一致")
 
-    fit = pipeline.fit_streaming(vectors)
-    buckets = pipeline.archive_clusters(texts, _labels_for(fit, vectors))
+    fit = pipeline.fit_streaming(vectors, tenant_id=ctx.tenant_id)
+    buckets = pipeline.archive_clusters(
+        ctx.tenant_id, texts, _labels_for(fit, vectors))
     summary = summarizer.summarize_clusters(db, tenant_id=ctx.tenant_id,
                                             buckets=buckets)
     hierarchy = summarizer.build_community_hierarchy(

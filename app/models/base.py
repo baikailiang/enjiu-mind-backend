@@ -17,3 +17,4 @@ from app.models.workflow import (  # noqa: F401
     WfWorkflowVersion,
 )
 from app.models.tenant import OrgUnit, Tenant, TenantMember, UserOrgUnit  # noqa: F401
+from app.models.kg_alignment import KgAlignmentCandidate  # noqa: F401

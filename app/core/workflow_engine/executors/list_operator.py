@@ -44,7 +44,7 @@ class ListOperatorExecutor(NodeExecutor):
             fn = _OPS.get(op_name)
             if fn is None:
                 raise ClassifiedError(
-                    ErrorCode.LIST_OPERATOR_INPUT_NOT_LIST,
+                    ErrorCode.LIST_OPERATOR_UNSUPPORTED_OPERATOR,
                     f"过滤运算符 {op_name!r} 不受支持",
                     suggestion="可复用条件分支节点的全部运算符（eq/gt/contains/...）。",
                 )
@@ -74,7 +74,7 @@ class ListOperatorExecutor(NodeExecutor):
                 steps.append(f"sort[{field}{' desc' if reverse else ''}]")
             except TypeError as exc:
                 raise ClassifiedError(
-                    ErrorCode.LIST_OPERATOR_INPUT_NOT_LIST,
+                    ErrorCode.LIST_OPERATOR_SORT_TYPE_ERROR,
                     f"排序失败：字段 {field} 的值类型不可比较（{exc}）",
                 ) from exc
 

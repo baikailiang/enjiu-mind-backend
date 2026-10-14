@@ -10,9 +10,7 @@
 | 项                            | 状态                                | 说明                                           |
 | ---------------------------- | --------------------------------- | -------------------------------------------- |
 | `NEO4J_URI`                  | ✅ 已配 `bolt://106.75.245.188:7687` | **远程** Neo4j，TCP 端口实测**可连接**                 |
-| `KGRAPH_STORE_TYPE`          | `auto`（默认）                        | 有 URI → 会走 Neo4j，连不上才降级 Mock                 |
-| `graph_store/kgraph_mock.db` | ⚠️ 存在但 **0 行**                    | 微观图的 Mock 库（表：`kg_nodes` / `kg_rels`）        |
-| `graph_store/graph_mock.db`  | ⚠️ 存在但 **0 行**                    | 宏观图的 Mock 库（表：`graph_nodes` / `graph_edges`） |
+| 图存储                         | ✅ 只有 Neo4j（2026-10-12 起）           | 假存储已整体删除；连不上直接抛错，不再降级                        |
 | 现有任务的 `enable_kg`            | ❌ **都没勾**                         | 知识图谱**从未被触发过**                               |
 
 **结论**：你从来没跑过知识图谱。下面从零开始。
@@ -21,8 +19,8 @@
 
 ## 一、第 0 步：确认图存储通不通
 
-**这一步必须先做** —— 如果 Neo4j 连不上，会自动降级到 Mock，  
-你会以为在测 Neo4j，实际写进了 SQLite。
+**这一步必须先做** —— 图库连不上时相关任务会直接失败（不再降级到本地假存储），  
+但失败是记在日志与任务结果里的，不先看一眼容易白测一轮。
 
 ```bash
 curl -H "Authorization: Bearer <你的token>" \
@@ -31,8 +29,31 @@ curl -H "Authorization: Bearer <你的token>" \
 
 返回里看 **`driver`** 字段：
 
-- `neo4j` → ✅ 走真库
-- `mock` → ⚠️ **降级了**，看 `degraded_reason` 字段找原因（URI / 账号 / 网络）
+- `neo4j` + `ok: true` → ✅ 走真库
+- `unavailable` + `ok: false` → ❌ 图库连不上，看 `degraded_reason` 找原因（URI / 账号 / 网络）
+
+**顺便看 `vector_check` 这一段**（概念向量自检，2026-10-13 起）：
+
+```json
+"vector_check": {"status": "ok", "checked": 5, "min_cosine": 1.0,
+                 "avg_cosine": 1.0, "model": "bge-m3",
+                 "worst_concept": "PLC控制技术", "detail": "存量概念向量与当前向量服务同源，正常"}
+```
+
+| `status`      | 含义                                        | 怎么办                                     |
+| ------------- | ----------------------------------------- | --------------------------------------- |
+| `ok`          | 存量概念向量就是当前向量服务算的（余弦 ≥ 0.95）               | 不用管                                     |
+| `stale`       | **换过向量模型/服务地址但没重算** —— 对齐正在产生噪声            | 跑 `/ontology/seed` 带 `{"force": true}`   |
+| `empty`       | 图里没有带向量的概念                                | 跑 `/ontology/seed`                       |
+| `unavailable` | 图库或向量服务不可用（此时对齐已降级为精确名称匹配）                | 先修服务；日志有「对齐 embedding 不可用」               |
+
+它要防的是**静默失效**：换了本地向量模型后，存量概念向量与查询向量不再同源，但维度都是
+1024 —— 接口全 200、没有任何异常，只是 `aligned` 暴跌。这是唯一能一眼看出来的地方。
+（结果缓存 5 分钟，异常态 1 分钟；`?refresh=true` 强制重跑。）
+
+> **不想敲 curl 的话**：前端「设置 → 平台运营」（仅平台超管可见）有同名卡片
+> 「知识图谱 · 概念向量」，直接把上面这段摊开显示 —— 含状态、最低/平均余弦、抽样条数、
+> 向量模型，`stale` 时给出该跑的 `force` 重算命令，并带「重跑体检」按钮（= `?refresh=true`）。
 
 > 也可以直接开 `http://127.0.0.1:8000/docs` 用 Swagger UI 点，比 curl 方便。
 
@@ -61,7 +82,15 @@ curl -H "Authorization: Bearer <token>" \
 应该能看到 `IndustryStandard` / `JobRole` / `RequiredSkill` / `IndustrySkillConcept`  
 四类都有数据（来自 `seed_data.py` 的人社部 / 教育部 1+X 真实标准）。
 
-> `force: true` 会**重算概念 embedding** —— 换了向量模型时才需要，平时别开。
+> `force: true` 会**重算概念 embedding** —— **换了向量模型（或改了 `LOCAL_EMBEDDING_API_BASE`）
+> 时必须跑一次**，平时别开。
+>
+> 概念向量与对齐查询向量都固定用本地 bge-m3，而概念向量是写进图谱后长期不重算的存量数据。
+> 换了本地向量服务后，存量概念向量还是旧模型算的、查询向量已是新模型算的 —— **维度都是 1024，
+> 所以不报错**，只是相似度静默变成噪声、`aligned` 暴跌。
+> **不用靠人记得去查**：`/kgraph/health` 的 `vector_check` 会直接告诉你（见第一节），
+> `status: "stale"` 就是要重算。完整步骤见
+> `knowledge-graph-construction.md` 第八节「运维步骤：换向量模型 / 换本地向量服务地址后的重算」。
 
 ### 步骤 2：导入一份**课程类**文档并勾选知识图谱
 
@@ -113,8 +142,8 @@ FROM knowledge_import_tasks WHERE task_id = '<任务id>';
 | ------------ | ---------------------------------------------- |
 | `status`     | `built` = 成功；`failed` = 看 `error` 字段           |
 | `node_count` | **0 就说明抽取失败了**（可能文档不对口，或模型没按要求输出 JSON）         |
-| `aligned`    | **0 说明对齐没命中** —— 要么没导静态本体（回到步骤 1），要么阈值 0.85 太严 |
-| `store`      | `neo4j` / `mock`，确认没被降级                        |
+| `aligned`    | **0 或异常偏低说明对齐没命中** —— 按顺序查：① 没导静态本体（回到步骤 1）；② 换过向量模型/服务地址但没重算概念向量（`force: true`）；③ 本地 bge-m3 服务不可用（降级成精确名称匹配，日志有 `对齐 embedding 不可用`）；④ 阈值 `0.70` 确实不合适 |
+| `store`      | 恒为 `neo4j`（只有这一种实现）                             |
 
 ### 步骤 4：跑技能差距分析
 
@@ -234,6 +263,7 @@ curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/js
 **微观图谱** ✅：
 
 - [ ] `/kgraph/health` 返回 `driver: neo4j`
+- [ ] `/kgraph/health` 的 `vector_check.status` 是 `ok`（不是 `stale` / `empty`）
 - [ ] `/kgraph/ontology` 四类标准都有数据
 - [ ] 导入一份课程文档后，`result_json.kg.node_count > 0`
 - [ ] `aligned > 0`（说明对齐命中了）
@@ -249,14 +279,14 @@ curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/js
 
 ---
 
-## 五、六个最容易踩的坑
+## 五、七个最容易踩的坑
 
 **① 没导静态本体就去测对齐** —— `aligned` 恒为 0，然后以为对齐算法坏了。  
 **先跑 `/ontology/seed`。**
 
 **② 拿非课程类文档去测** —— prompt 是产教融合专用的。抽不出东西不是 bug。
 
-**③ 以为 Neo4j 连上了，其实降级到 Mock** —— 一定先看 `/kgraph/health` 的 `driver`。
+**③ 以为 Neo4j 连上了，其实连不上** —— 一定先看 `/kgraph/health` 的 `driver` 与 `ok`。
 
 **④ 导入完立刻去看图谱** —— 它是**最后一步异步任务**（92%），  
 任务显示完成时可能还没跑完。**刷新一次。**
@@ -266,6 +296,12 @@ curl -X POST -H "Authorization: Bearer <token>" -H "Content-Type: application/js
 
 **⑥ 拿一两条文本去测宏观图谱** —— 聚类需要数据量。  
 `build` 建议 **≥ 20 条**，`ingest` 一次 1~200 条。
+
+**⑦ 换了本地向量模型/服务地址，却没重算概念向量** —— 存量概念向量还是旧模型的，  
+查询向量已是新模型的；**维度同为 1024 所以不报错**，只是相似度静默变噪声、`aligned` 暴跌。  
+**开一次 `/kgraph/health` 看 `vector_check.status`**：`stale` 就说明要重算 ——  
+跑 `/ontology/seed` 带 `{"force": true}`（见第一节与  
+`knowledge-graph-construction.md` 第八节运维步骤）。
 
 ---
 

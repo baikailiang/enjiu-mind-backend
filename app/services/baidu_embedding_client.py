@@ -60,7 +60,7 @@ def is_baidu_base(api_base: str) -> bool:
 
 def is_configured(config: Optional[EmbeddingConfig] = None) -> bool:
     """与 embedding_client 同一口径：接口地址为空就当没接向量化服务。"""
-    return bool(_active_config(config).api_base)
+    return bool(config is not None and config.api_base)
 
 
 def _embed_batch(texts: list[str], config: EmbeddingConfig) -> list[list[float]]:
@@ -102,8 +102,8 @@ def embed_texts(
 ) -> list[list[float]]:
     """把一批文本换成向量（百度千帆路径），顺序与入参一致。
 
-    config 是知识库（或模型中心默认）解析出的模型配置；不传时沿用 settings
-    的 EMBEDDING_* 环境配置，与另几条链路同一套兜底。
+    config 是知识库（或模型中心默认）解析出的模型配置，必传（拿不到就报错，
+    与另几条链路同一约束）。
     分批大小取 settings.EMBEDDING_BATCH_SIZE 与百度单请求上限（16 条）的
     较小者。
     """

@@ -28,7 +28,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.db.session import SessionLocal
-from app.models.ai_model import MODEL_TYPE_VLM
+from app.models.ai_model import MODEL_TYPE_VLM, AiModel
 from app.models.import_task import (
     IMPORT_STAGE_CHUNKING,
     IMPORT_STAGE_EMBEDDING,
@@ -531,6 +531,33 @@ def delete_task_record(
     return payload
 
 
+def _vectorization_failure_message(
+    db: Session,
+    task: KnowledgeImportTask,
+    embedding_model: Optional[AiModel],
+    raw: str,
+) -> str:
+    """向量化阶段的失败：补上「哪个知识库、哪个模型、哪个地址」。
+
+    被真实故障逼出来的：知识库配置的本地向量服务没启动时，任务只报一句
+    「向量化服务不可达」，用户既看不出是哪个模型/地址，也分不清是「服务没启动」
+    还是「配置指错了」——最后只能靠人翻代码。这里把上下文补齐，给出可执行的出路。
+    """
+    from app.models.knowledge import KnowledgeBase
+
+    kb = db.get(KnowledgeBase, task.kb_id)
+    kb_name = getattr(kb, "name", None) or f"知识库 {task.kb_id}"
+    config = (
+        embedding_client.config_from_model(embedding_model)
+        if embedding_model is not None
+        else None
+    )
+    return (
+        f"知识库「{kb_name}」{embedding_client.unreachable_hint(config)}。"
+        f"原始错误：{raw}"
+    )
+
+
 def mark_failed(db: Session, task: KnowledgeImportTask, message: str) -> None:
     """把任务置为失败并记录原因。"""
     task.status = IMPORT_STATUS_FAILED
@@ -699,6 +726,12 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         if task is None:  # 理论不可达：刚刚才 UPDATE 成功
             return CLAIM_NOT_FOUND
 
+        # 失败时要知道卡在哪一步：只有**向量化阶段**的失败才值得补上
+        # 「哪个库 / 哪个模型 / 哪个地址」——解析阶段的失败报这些反而误导排查方向。
+        # 两个变量都在 try 之前初始化，避免 except 里引用未赋值的名字。
+        embedding_model: Optional[AiModel] = None
+        failing_stage = "解析"
+
         try:
             update_progress(
                 db, task, stage=IMPORT_STAGE_PARSING, progress=10, message="正在解析文件"
@@ -733,14 +766,25 @@ def process_task(task_id: str, *, worker_id: str) -> str:
                 result = _persist_parsed_artifacts(task, result, work_dir)
             finally:
                 parsed_store.remove_work_dir(work_dir)
+            # 从这里开始进入向量化：后面的失败要带上模型与地址一起报（见 except）
+            failing_stage = "向量化"
             audio_outcome = _index_audio_segments(
                 db, task, result, embedding_config, chunk_permission
             )
             video_outcome = _index_video_segments(
                 db, task, result, embedding_config, chunk_permission
             )
-            doc_outcome = _index_document(
-                db, task, result, embedding_config, chunk_permission
+            # 音视频已经按时间轴分块入过库了，正文再走一遍文档索引只会写重复内容
+            # （同一段文本既当 transcript 又当 document，检索时同一条内容出现两次），
+            # 所以只在音视频**都没产出**时才用文档索引兜底——保留「音视频索引失败 /
+            # 未启用向量化时仍把正文写进去」的能力。
+            # 前提：_index_audio_segments / _index_video_segments 对非音视频任务本来
+            # 就返回 None（没有 audio_segments / video_segments / visual_shots），
+            # 所以文档 / 图片任务不受这里影响，照常走 _index_document。
+            doc_outcome = (
+                None
+                if (audio_outcome is not None or video_outcome is not None)
+                else _index_document(db, task, result, embedding_config, chunk_permission)
             )
             indexed_any = any(
                 outcome is not None
@@ -750,6 +794,12 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             # 任何失败只进结果不进异常，绝不影响上面的解析与向量化结果
             summary_payload = _summarize_document(db, task, result)
             kg_payload = _build_knowledge_graph(db, task, result, chunk_permission)
+            # 全局宏观图谱是同一趟触发里顺带构建的，从 kg 里拆出来单独放一个键：
+            # 两者的字段语义完全不同（微观是「这门课覆盖了什么」，宏观是「全校布局」），
+            # 混在一个键里前端没法分辨
+            kg_global = None
+            if isinstance(kg_payload, dict):
+                kg_global = kg_payload.pop("global", None)
             # 结果详情（分块/向量数量、使用的模型）只在成功路径落库；失败任务
             # 的详情就是失败原因本身，由 error_message 承担
             task.result_json = _build_result_json(
@@ -764,6 +814,7 @@ def process_task(task_id: str, *, worker_id: str) -> str:
                 ),
                 vectorization_ready=vectorization_ready,
                 kg=kg_payload,
+                kg_global=kg_global,
                 summary=summary_payload,
             )
         except SoftTimeLimitExceeded:
@@ -776,7 +827,12 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             return RESULT_TIMEOUT
         except Exception as exc:  # noqa: BLE001 - 任何解析异常都落到任务状态上
             log.exception("导入任务解析失败：task_id=%s", task_id)
-            _mark_task_failed(db, task, f"{type(exc).__name__}: {exc}")
+            raw = f"{type(exc).__name__}: {exc}"
+            if failing_stage == "向量化":
+                # 向量化失败是「模型/服务」问题，必须把库名、模型名、地址一起报出来，
+                # 否则用户分不清是服务没启动还是配置指错了（实测踩过）
+                raw = _vectorization_failure_message(db, task, embedding_model, raw)
+            _mark_task_failed(db, task, raw)
             return RESULT_FAILED
 
         task.status = IMPORT_STATUS_SUCCESS
@@ -971,6 +1027,9 @@ def process_reindex_task(task_id: str, *, worker_id: str) -> str:
         if task is None:  # 理论不可达：刚刚才 UPDATE 成功
             return CLAIM_NOT_FOUND
 
+        embedding_model: Optional[AiModel] = None
+        failing_stage = "前置"
+
         try:
             from app.services.document_formats import is_audio, is_video
 
@@ -996,6 +1055,8 @@ def process_reindex_task(task_id: str, *, worker_id: str) -> str:
                     "向量化链路未就绪（向量模型 / 向量库未配置），无法重建"
                 )
 
+            # 从这里开始进入向量化：失败要带上库名 / 模型名 / 地址（见 except）
+            failing_stage = "向量化"
             chunks = _reindex_one_document(db, task, source_task, embedding_config)
             task.result_json = json.dumps(
                 {
@@ -1017,7 +1078,10 @@ def process_reindex_task(task_id: str, *, worker_id: str) -> str:
             return RESULT_TIMEOUT
         except Exception as exc:  # noqa: BLE001 - 任何异常都落到任务状态上
             log.exception("重建索引失败：task_id=%s", task_id)
-            _mark_task_failed(db, task, f"{type(exc).__name__}: {exc}")
+            raw = f"{type(exc).__name__}: {exc}"
+            if failing_stage == "向量化":
+                raw = _vectorization_failure_message(db, task, embedding_model, raw)
+            _mark_task_failed(db, task, raw)
             return RESULT_FAILED
 
         task.status = IMPORT_STATUS_SUCCESS
@@ -1093,7 +1157,7 @@ def _vectorization_ready(
 _NOT_INDEXED_WARNING = (
     "未向量化：向量化服务尚未配置或未启用，这份资料的正文没有写进向量库，"
     "检索时不会命中。请在「模型中心 → 向量模型」登记一个模型并设为默认，"
-    "或配置 EMBEDDING_API_KEY 与向量库地址后重新导入。"
+    "并确认向量库（MILVUS_URI）已配置，然后重新导入。"
 )
 
 
@@ -1106,13 +1170,16 @@ def _build_result_json(
     embedding_model_name: str,
     vectorization_ready: bool = True,
     kg: Optional[dict] = None,
+    kg_global: Optional[dict] = None,
     summary: Optional[dict] = None,
 ) -> str:
     """汇总任务结果详情：分块/向量数量与各阶段使用的模型，成功后落库供结果详情展示。
 
     三条索引链路（文档/音频/视频）对单个任务互斥，谁返回了 outcome 就用谁的计数；
     都为 None 说明未启用向量化，数量留空而不是凑一个 0。
-    kg / summary 是两个后置任务的摘要（未执行时为 None 不写键，与旧数据一致）。
+    kg / kg_global / summary 是三个后置任务的摘要（未执行时为 None 不写键，与旧数据一致）。
+    kg_global 是全局宏观图谱（与微观图谱同一次触发里构建），单独一个键 ——
+    它的 status / errors 语义与微观图谱不同，混在一起前端分不清。
     """
     models: list[dict[str, str]] = list(parse_result.models_used)
     chunk_count: Optional[int] = None
@@ -1151,6 +1218,8 @@ def _build_result_json(
         payload["summary"] = summary
     if kg is not None:
         payload["kg"] = kg
+    if kg_global is not None:
+        payload["kg_global"] = kg_global
     return json.dumps(payload, ensure_ascii=False)
 
 
@@ -1489,7 +1558,7 @@ def _index_audio_segments(
 
     if not audio_indexer.is_configured(embedding_config):
         log.info(
-            "未配置向量化（AUDIO_INDEX_ENABLED / EMBEDDING_API_BASE / MILVUS_URI），"
+            "未配置向量化（AUDIO_INDEX_ENABLED / 未解析到向量模型 / MILVUS_URI），"
             "跳过音频向量化：task_id=%s",
             task.task_id,
         )
@@ -1527,7 +1596,7 @@ def _index_video_segments(
 
     if not video_indexer.is_configured(embedding_config):
         log.info(
-            "未配置向量化（VIDEO_INDEX_ENABLED / EMBEDDING_API_BASE / MILVUS_URI），"
+            "未配置向量化（VIDEO_INDEX_ENABLED / 未解析到向量模型 / MILVUS_URI），"
             "跳过视频向量化：task_id=%s",
             task.task_id,
         )
@@ -1569,7 +1638,7 @@ def _index_document(
 
     if not document_indexer.is_configured(embedding_config):
         log.info(
-            "未配置向量化（DOCUMENT_INDEX_ENABLED / EMBEDDING_API_BASE / MILVUS_URI），"
+            "未配置向量化（DOCUMENT_INDEX_ENABLED / 未解析到向量模型 / MILVUS_URI），"
             "跳过文档向量化：task_id=%s",
             task.task_id,
         )

@@ -5,7 +5,8 @@ LLM 节点执行器 + 共享调用层。
 LLM 节点带 model_type 字段，按 用途+厂商+模型名 严格匹配一条启用记录）> 环境变量
 VLM_{PROVIDER}_API_KEY（与项目 vlm_client 同一套配置约定，本模块只读 settings，
 不修改其值）。`resolve_llm_config` / `chat_completion` 供问题分类器、参数提取器
-等节点复用（后两者不传 model_type，走原来的链路，行为不变）。
+等节点复用（后两者不填 model_type、恒为空串，因此不走模型中心、沿用环境变量链路，
+行为与老版本一致）。
 """
 import json
 import logging
@@ -74,7 +75,8 @@ def resolve_llm_config(
 
     api_base / api_key 各自独立解析，优先级一致：节点显式配置 > 模型中心登记
     记录（仅当调用方传入 model_type，即「从模型中心选模型」的 LLM 节点）>
-    环境变量 > 厂商默认地址。分类器 / 提取器不传 model_type，走原来的链路。
+    环境变量 > 厂商默认地址。分类器 / 提取器不填 model_type（恒为空串），
+    走环境变量链路。
     """
     provider = str(provider or "custom").strip().lower()
     model = str(model or "").strip() or _env(f"VLM_{provider.upper()}_MODEL", provider)
@@ -417,7 +419,11 @@ class LlmExecutor(NodeExecutor):
         system_prompt = str(config.get("system_prompt") or "")
         prompt = str(config.get("prompt") or "")
         if not system_prompt and not prompt:
-            raise ValueError(f"LLM 节点 {ctx.node.id} 的提示词为空")
+            raise ClassifiedError(
+                ErrorCode.LLM_CONFIG_ERROR,
+                f"LLM 节点 {ctx.node.id} 的提示词为空",
+                suggestion="请在节点中填写 system_prompt 或 prompt（支持变量引用）。",
+            )
 
         messages: list[dict[str, str]] = []
         if system_prompt:

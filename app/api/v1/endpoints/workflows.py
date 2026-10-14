@@ -7,15 +7,16 @@ import asyncio
 import json
 from typing import Annotated, Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_active_user, get_db
+from app.api.deps import PermissionDep, get_current_active_user, get_db
 from app.core import request_limits
 from app.core.workflow_engine import WorkflowDSLError, parse_graph, upstream_variables
 from app.core.workflow_engine import runner as wf_runner
 from app.core.workflow_engine.errors import classify
+from app.models.tenant import Tenant
 from app.models.user import User
 from app.schemas.common import Page
 from app.schemas.workflow import (
@@ -29,8 +30,6 @@ from app.schemas.workflow import (
     RunDetail,
     RunSummary,
     TenantInfo,
-    TenantMemberAdd,
-    TenantMemberOut,
     VariableSource,
     WorkflowCreate,
     WorkflowDetail,
@@ -55,19 +54,18 @@ DbDep = Annotated[Session, Depends(get_db)]
 UserDep = Annotated[User, Depends(get_current_active_user)]
 
 
-async def get_tenant_context(
-    db: DbDep,
-    user: UserDep,
-    x_tenant_id: Annotated[Optional[str], Header(alias="X-Tenant-Id")] = None,
-) -> TenantContext:
-    """解析当前租户上下文：默认取首个绑定租户，可用 X-Tenant-Id 切换（需为成员）。"""
-    if x_tenant_id:
-        try:
-            tid = int(x_tenant_id)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="X-Tenant-Id 必须是整数")
-        return await asyncio.to_thread(svc.switch_tenant, db, user, tid)
-    return svc.get_or_create_tenant(db, user)
+def get_tenant_context(db: DbDep, perm: PermissionDep) -> TenantContext:
+    """解析当前工作流租户上下文 —— 直接复用主系统组织（`Tenant.id`）。
+
+    权威值来自 `get_permission_context`（`users.tenant_id` + `tenant_members`）；
+    请求头 `X-Tenant-Id` 只是提示值（仅当用户未落库租户时参考），**防伪造**。
+    **超管同样限本租户**：不因 `is_superuser` 获得跨组织工作流访问。
+    角色取组织内角色（owner / admin / member）；不在成员表则按最小权限 member。
+    """
+    tenant = db.get(Tenant, perm.tenant_id)
+    if tenant is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="组织不存在")
+    return TenantContext(tenant, perm.tenant_role or "member")
 
 
 TenantDep = Annotated[TenantContext, Depends(get_tenant_context)]
@@ -95,29 +93,14 @@ def _dsl_or_400(fn, *args: Any, **kwargs: Any) -> Any:
 
 
 # ============================================================
-# 租户管理（静态路由，先声明）
+# 租户信息（静态路由，先声明）
 # ============================================================
+# 工作流模块**不再自建租户、不再自带成员管理**：租户与成员统一由主系统
+# 「组织管理」维护（`tenants` / `tenant_members`），工作流侧只读复用。
+# 原 `GET/POST/DELETE /workflows/tenant/members` 三个端点已下线。
 @router.get("/tenant/current", summary="当前组织信息")
 def current_tenant(ctx: TenantDep) -> TenantInfo:
-    return TenantInfo(id=ctx.tenant.id, name=ctx.tenant.name, code=ctx.tenant.code, role=ctx.role)
-
-
-@router.get("/tenant/members", summary="组织成员列表")
-def tenant_members(db: DbDep, ctx: TenantDep) -> list[TenantMemberOut]:
-    return [TenantMemberOut(**m) for m in svc.list_tenant_members(db, ctx.tenant_id)]
-
-
-@router.post("/tenant/members", summary="添加组织成员")
-def add_member(db: DbDep, ctx: TenantDep, body: TenantMemberAdd) -> TenantMemberOut:
-    _require_manage(ctx)
-    return TenantMemberOut(**svc.add_tenant_member(db, ctx.tenant_id, body.username, body.role))
-
-
-@router.delete("/tenant/members/{user_id}", summary="移除组织成员")
-def remove_member(db: DbDep, ctx: TenantDep, user_id: int) -> dict:
-    _require_manage(ctx)
-    svc.remove_tenant_member(db, ctx.tenant_id, user_id)
-    return {"msg": "ok"}
+    return TenantInfo(id=ctx.tenant_id, name=ctx.tenant.name, code=ctx.code, role=ctx.role)
 
 
 # ============================================================
@@ -138,7 +121,10 @@ async def test_node(body: NodeTestRequest, ctx: TenantDep, user: UserDep) -> Nod
     表现成 500 会让人以为是服务端故障。
     """
     try:
-        result = await wf_runner.test_node(body.node_type, body.data, body.inputs)
+        result = await wf_runner.test_node(
+            body.node_type, body.data, body.inputs,
+            tenant_id=ctx.tenant_id, user_id=user.id,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc.args[0] if exc.args else exc)) from exc
     except Exception as exc:  # noqa: BLE001 - 试跑不允许把任何异常漏成 500

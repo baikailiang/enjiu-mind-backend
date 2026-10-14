@@ -453,17 +453,14 @@ def delete_user(
     if user.is_superuser:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="超级管理员不能删除")
 
-    # 1. 强依赖表：user_org_units / kb_members / tenant_members / wf_tenant_members
-    #    两张成员表都要清：tenant_members 是设置/权限体系（Tenant.id），
-    #    wf_tenant_members 是 workflow 模块体系（WfTenant.id，自动开个人工作空间时塞的 owner）
+    # 1. 强依赖表：user_org_units / kb_members / tenant_members
+    #    tenant_members 是设置/权限体系（Tenant.id）。工作流模块已不再自建租户
+    #    （`wf_tenant_members` 弃用），工作流数据随所属组织统一归属。
     for row in db.scalars(select(UserOrgUnit).where(UserOrgUnit.user_id == user_id)).all():
         db.delete(row)
     for row in db.scalars(select(KbMember).where(KbMember.user_id == user_id)).all():
         db.delete(row)
     for row in db.scalars(select(TenantMember).where(TenantMember.user_id == user_id)).all():
-        db.delete(row)
-    from app.models.workflow import WfTenantMember as _WfTenantMember
-    for row in db.scalars(select(_WfTenantMember).where(_WfTenantMember.user_id == user_id)).all():
         db.delete(row)
     # grant（subject_type='user' 且 subject_id 指向该用户）—— 这是给这个人的授权，一起删
     for row in db.scalars(

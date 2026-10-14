@@ -57,7 +57,7 @@ class ToolCallExecutor(NodeExecutor):
         url = str(resolved.get("url") or "").strip()
         if not url.startswith(("http://", "https://")):
             raise ClassifiedError(
-                ErrorCode.TOOL_RESPONSE_PARSE_ERROR,
+                ErrorCode.TOOL_INVALID_REQUEST,
                 f"工具 {ctx.get('name') or ctx.node.id} 的 URL 非法：{url[:100]}",
                 suggestion="工具 URL 需为完整 http(s) 地址，支持变量插值。",
             )
@@ -97,7 +97,7 @@ class ToolCallExecutor(NodeExecutor):
         content: bytes | None = None
         if method in ("GET", "HEAD") and body_type != "none":
             raise ClassifiedError(
-                ErrorCode.TOOL_RESPONSE_PARSE_ERROR,
+                ErrorCode.TOOL_INVALID_REQUEST,
                 f"{method} 请求不支持 Body",
             )
         if body_type == "json":
@@ -116,7 +116,7 @@ class ToolCallExecutor(NodeExecutor):
             await _guard_private_host(url)
         except ValueError as exc:
             raise ClassifiedError(
-                ErrorCode.TOOL_RESPONSE_PARSE_ERROR,
+                ErrorCode.TOOL_INVALID_REQUEST,
                 str(exc),
                 suggestion="确认工具地址是公网可访问的；内网工具需设置环境变量 URL_ALLOW_PRIVATE_HOSTS=true。",
                 detail={"url": url[:200]},

@@ -120,6 +120,14 @@ class DocumentExtractorExecutor(NodeExecutor):
                 f"文档下载返回 {resp.status_code}",
                 detail={"url": url[:200], "status": resp.status_code},
             )
+        content_length = len(resp.content)
+        download_truncated = content_length > _MAX_BYTES
+        if download_truncated:
+            # 审计 B4：此前超 50MB 静默截断，用户拿到的是「看起来完整」的解析结果
+            ctx.emit_log(
+                "warn",
+                f"文档体积超过上限 {_MAX_BYTES // (1024 * 1024)}MB（实际 {content_length} 字节），仅解析前 {_MAX_BYTES} 字节",
+            )
         file_bytes = resp.content[:_MAX_BYTES]
 
         if ext in _TEXT_EXTS:
@@ -131,7 +139,13 @@ class DocumentExtractorExecutor(NodeExecutor):
         ctx.emit_log("info", f"解析完成：{ext}，{len(text)} 字符" + ("（已截断）" if truncated else ""))
         return NodeExecutionResult(
             outputs={"text": text[:max_chars], "char_count": len(text), "file_type": ext.lstrip(".")},
-            metadata={"inputs": {"url": url, "timeout": timeout}, "bytes": len(file_bytes), "truncated": truncated},
+            metadata={
+                "inputs": {"url": url, "timeout": timeout},
+                "bytes": len(file_bytes),
+                "truncated": truncated,
+                "download_truncated": download_truncated,
+                "content_length": content_length,
+            },
         )
 
 

@@ -11,7 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 ModelType = Literal["embedding", "llm", "vlm"]
 DeployType = Literal["local", "cloud"]
-Visibility = Literal["PUBLIC_TENANT", "SCOPE", "PRIVATE"]
 
 
 
@@ -42,13 +41,6 @@ class AiModelBase(BaseModel):
     enabled: bool = Field(default=True, description="是否启用")
     is_default: bool = Field(default=False, description="是否设为该用途下激活的模型")
     remark: str = Field(default="", max_length=255, description="备注")
-    # 租户内的可见性三档，取值与知识库一致。留空按 PUBLIC_TENANT（本组织公开）处理
-    visibility: Optional[Visibility] = Field(
-        default=None, description="可见性：PUBLIC_TENANT/SCOPE/PRIVATE；留空=本组织公开"
-    )
-    scope_id: Optional[int] = Field(
-        default=None, description="范围组织 ID，仅 visibility=SCOPE 时有意义"
-    )
 
     @field_validator("name", "model_name", "api_base", "vendor", "remark")
     @classmethod
@@ -99,8 +91,6 @@ class AiModelUpdate(BaseModel):
     enabled: Optional[bool] = None
     is_default: Optional[bool] = None
     remark: Optional[str] = Field(default=None, max_length=255)
-    visibility: Optional[Visibility] = None
-    scope_id: Optional[int] = None
 
 
     @field_validator("name", "model_name", "api_base", "remark")
@@ -139,8 +129,6 @@ class AiModel(BaseModel):
     #: "platform"（平台级，只有超管可维护）/ "tenant"（本组织私有）
     scope: Literal["platform", "tenant"] = "tenant"
     owner_id: Optional[int] = None
-    visibility: Optional[str] = None
-    scope_id: Optional[int] = None
     #: 当前请求者能不能改 / 删这一条 —— **归属与权限码都算过**的结果。
     #: 前端据此渲染按钮，不必自己把「平台级只有超管能改」这条规则再实现一遍。
     can_manage: bool = False
@@ -190,8 +178,6 @@ class AiModel(BaseModel):
             tenant_id=int(record.tenant_id or 0),
             scope="platform" if is_platform else "tenant",
             owner_id=getattr(record, "owner_id", None),
-            visibility=getattr(record, "visibility", None),
-            scope_id=getattr(record, "scope_id", None),
             can_manage=can_manage,
             thinking=thinking,
         )

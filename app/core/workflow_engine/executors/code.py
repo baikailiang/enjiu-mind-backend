@@ -255,6 +255,9 @@ class CodeExecutor(NodeExecutor):
             raise RuntimeError(error or "代码执行失败")
 
         outputs = _ensure_serializable(result)
+        # 按节点声明的 outputs 裁剪 + 类型强转（审计 A2）：多余输出不泄漏进变量池，
+        # 声明类型与实际不符时给出明确的 CODE_OUTPUT_ERROR，而不是让下游拿到错误类型
+        outputs = _apply_output_contract(outputs, ctx.get("outputs"), ctx.node.id)
         return NodeExecutionResult(
             outputs=outputs,
             metadata={"language": language, "logs": logs[-50:], "timeout": timeout},
@@ -291,3 +294,64 @@ def _ensure_serializable(result: Any) -> dict[str, Any]:
         return json.loads(json.dumps(result, ensure_ascii=False, default=str))
     except (TypeError, ValueError) as exc:
         raise RuntimeError(f"代码返回值无法序列化为 JSON：{exc}") from exc
+
+
+def _apply_output_contract(
+    outputs: dict[str, Any], declared: Any, node_id: str
+) -> dict[str, Any]:
+    """按 code 节点声明的 outputs 裁剪 + 类型强转。
+
+    审计 A2：声明是契约——多余输出要裁掉（不污染变量池、不带出敏感中间值），
+    声明类型要做强转（下游按声明取到的就是声明类型）。未声明（空/非列表）时
+    原样返回，兼容没有声明契约的老工作流。
+    """
+    if not isinstance(declared, list) or not declared:
+        return outputs
+    spec: dict[str, str] = {}
+    for item in declared:
+        if isinstance(item, dict) and item.get("name"):
+            spec[str(item["name"])] = str(item.get("type") or "string")
+    if not spec:
+        return outputs
+
+    cleaned: dict[str, Any] = {}
+    for name, value in outputs.items():
+        if name not in spec:
+            continue  # 声明外的键直接裁剪
+        cleaned[name] = _coerce_output(value, spec[name], node_id, name)
+    return cleaned
+
+
+def _coerce_output(value: Any, type_name: str, node_id: str, name: str) -> Any:
+    """把单个输出强转为声明类型；转不了抛 CODE_OUTPUT_ERROR（激活这个曾经死掉的码）。"""
+    try:
+        if type_name == "string":
+            return "" if value is None else str(value)
+        if type_name == "number":
+            if isinstance(value, bool):
+                raise ValueError("布尔值不能作为数字")
+            n = float(value)
+            return int(n) if n.is_integer() else n
+        if type_name == "boolean":
+            if isinstance(value, bool):
+                return value
+            if value in (0, 1):
+                return bool(value)
+            if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+                return value.strip().lower() == "true"
+            raise ValueError(f"无法转为布尔：{value!r}")
+        if type_name == "object":
+            if not isinstance(value, dict):
+                raise ValueError("不是对象")
+            return value
+        if type_name == "array":
+            if not isinstance(value, list):
+                raise ValueError("不是数组")
+            return value
+    except (TypeError, ValueError) as exc:
+        raise ClassifiedError(
+            ErrorCode.CODE_OUTPUT_ERROR,
+            f"代码节点 {node_id} 输出 {name} 与声明类型 {type_name} 不符：{exc}",
+            suggestion="检查 main(variables) 的返回值与节点「输出」声明的类型是否一致。",
+        ) from exc
+    return value  # 未识别类型：原样返回

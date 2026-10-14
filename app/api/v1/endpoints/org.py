@@ -361,6 +361,14 @@ def assign_member(
     unit = db.get(OrgUnit, body.org_unit_id)
     if unit is None or unit.tenant_id != ctx.tenant_id:
         raise HTTPException(status_code=404, detail="组织不存在")
+    # 目标用户也必须属于本组织：原实现只校验了「组织归本租户」，没管「人是谁」，
+    # 于是管理员能把别家组织的用户塞进自己的组织树 —— 该用户从此出现在本组织
+    # 的组织架构/选人候选里（钥匙包也会多出这个部门的 scope 钥匙）。跨组织一律拒绝。
+    member_user = db.get(User, body.user_id)
+    if member_user is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if int(member_user.tenant_id or DEFAULT_TENANT_ID) != int(ctx.tenant_id):
+        raise HTTPException(status_code=400, detail="不能把其他组织的用户加入本组织")
     existing = db.scalar(
         select(UserOrgUnit).where(
             UserOrgUnit.user_id == body.user_id,
@@ -668,13 +676,18 @@ def delete_role(
     db: Annotated[Session, Depends(get_db)],
 ) -> None:
     """只能删本租户自定义的角色；内置角色删不了。"""
-    from app.models.tenant import Grant, Role, RolePermission
+    from app.models.tenant import Grant, KbMember, Role, RolePermission
 
     role = db.get(Role, role_id)
     if role is None or role.tenant_id != ctx.tenant_id:
         raise HTTPException(status_code=404, detail="角色不存在或不可删除")
-    # 还有授权在用这个角色：先拒绝，避免出现「指向不存在角色」的授权行
+    # 还有授权在用这个角色：先拒绝，避免出现「指向不存在角色」的授权行。
+    # 两张表都要查 —— grants 按 role_id 关联，而 kb_members 是**按角色 code**
+    # 存的字符串（没有外键），只查 grants 会漏掉知识库成员那头，删完之后
+    # 那些成员的角色 code 就成了孤儿，权限静默变空。
     in_use = db.scalar(select(Grant).where(Grant.role_id == role_id))
+    if in_use is None:
+        in_use = db.scalar(select(KbMember).where(KbMember.role == str(role.code)))
     if in_use is not None:
         raise HTTPException(status_code=409, detail="还有授权在用这个角色，先解除再删")
 

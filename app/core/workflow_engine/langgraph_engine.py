@@ -20,7 +20,7 @@ from typing import Annotated, Any, Callable, Optional, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.core.workflow_engine.dsl import GraphSpec, NodeSpec
-from app.core.workflow_engine.errors import classify
+from app.core.workflow_engine.errors import NON_RETRYABLE_CODES, classify
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
@@ -36,16 +36,6 @@ from app.core.workflow_engine.engine import (
     NodeState,
     RunResult,
     _truncate_pool_snapshot,
-)
-
-# 与 engine._run_node 相同的「配置类错误不可重试」集合（重复一份，避免改动原引擎）
-_NON_RETRYABLE_CODES = (
-    "VARIABLE_NOT_FOUND",
-    "PYTHON_SYNTAX_ERROR",
-    "START_INPUT_INVALID",
-    "LLM_CONFIG_ERROR",
-    "HTTP_INVALID_REQUEST",
-    "KNOWLEDGE_BASE_NOT_FOUND",
 )
 
 
@@ -82,6 +72,7 @@ class _Runtime:
         *,
         run_id: str,
         tenant_id: Optional[int],
+        user_id: Optional[int],
         stream: bool,
         max_concurrency: int,
         on_event: Optional[Callable[[WorkflowEvent], None]],
@@ -90,6 +81,8 @@ class _Runtime:
         self.inputs = dict(inputs or {})
         self.run_id = str(run_id)
         self.tenant_id = tenant_id
+        # 发起这次运行的人（见 NodeExecutionContext.user_id）
+        self.user_id = user_id
         self.stream = stream
         self._on_event = on_event
         self.semaphore = asyncio.Semaphore(max(1, min(max_concurrency, 50)))
@@ -195,6 +188,7 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
         ctx = NodeExecutionContext(
             run_id=runtime.run_id,
             tenant_id=runtime.tenant_id,
+            user_id=runtime.user_id,
             node=node,
             graph=runtime.graph,
             pool=runtime.pool,
@@ -232,7 +226,7 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
                     s.elapsed = time.monotonic() - t0
                     last_exc = exc
                     info = classify(exc, node.type)
-                    if info.code in _NON_RETRYABLE_CODES or attempt > max_retries:
+                    if info.code in NON_RETRYABLE_CODES or attempt > max_retries:
                         if attempt <= max_retries:
                             s.add_log(runtime, "warn", f"错误 {info.code} 不可重试，立即失败")
                         # 失败（含不可重试）：统一在下面按 continue_on_error 分流
@@ -257,6 +251,9 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
                     info,
                     f"节点 {s.title}({node_id}) 执行失败 [{info.code}]：{info.message}",
                 )
+            # 容错放行：标记失败节点，让下游引用解析成空值（审计 A1）
+            s.outputs = {}
+            runtime.pool.set_failed(node_id)
         else:
             s.status = COMPLETED
             s.outputs = result.outputs
@@ -388,6 +385,7 @@ class LangGraphEngine:
         *,
         run_id: str = "debug",
         tenant_id: Optional[int] = None,
+        user_id: Optional[int] = None,
         on_event: Optional[Callable[[WorkflowEvent], None]] = None,
         max_concurrency: int = 10,
         stream: bool = False,
@@ -398,6 +396,7 @@ class LangGraphEngine:
             inputs,
             run_id=run_id,
             tenant_id=tenant_id,
+            user_id=user_id,
             stream=stream,
             max_concurrency=max_concurrency,
             on_event=on_event,

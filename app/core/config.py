@@ -1,13 +1,20 @@
 """
 应用配置：基于 pydantic-settings，从环境变量（.env）加载。
 """
+import logging
 import sys
 from pathlib import Path
 from functools import lru_cache
 from typing import List
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+log = logging.getLogger(__name__)
+
+# 出厂默认密钥。生产环境若仍用它，JWT 的签名密钥就是公开的，任何人都能伪造
+# token —— 启动时必须拦住，而不是等到被人利用（见 Settings 的启动自检）
+_DEFAULT_SECRET_KEY = "change-me-in-production-please-use-a-long-random-string"
 
 
 class Settings(BaseSettings):
@@ -30,7 +37,7 @@ class Settings(BaseSettings):
     APP_API_PREFIX: str = "/api/v1"
 
     # 安全 / JWT
-    SECRET_KEY: str = "change-me-in-production-please-use-a-long-random-string"
+    SECRET_KEY: str = _DEFAULT_SECRET_KEY
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 默认 1 天
 
@@ -175,14 +182,23 @@ class Settings(BaseSettings):
     # 单块正文的字数上限，0 表示不限。块越长检索定位越糊
     AUDIO_CHUNK_MAX_CHARS: int = 1000
 
-    # 向量化模型（bge-m3）：走 OpenAI 兼容的 /embeddings 接口，
-    # Xinference / TEI / vLLM / one-api 等都认这套协议。留空则跳过向量化
-    EMBEDDING_API_BASE: str = ""
-    EMBEDDING_API_KEY: str = ""
+    # 本地部署的 bge-m3 向量服务地址（走 OpenAI 兼容的 /embeddings 接口）。
+    # 这是「本地部署」这条路径唯一的地址出处：模型中心新增一个本地向量模型时，
+    # 默认就把这个地址带进表单（见 model_catalog 的 local_api_base_placeholder），
+    # 用户不用填、也改不了；全局共享、拿不到知识库上下文的调用方（静态本体的概念
+    # 向量、概念对齐、宏观洞察图谱）也固定用它。换机器 / 换端口只改这一项
+    # （环境变量同名），不用改代码。
+    LOCAL_EMBEDDING_API_BASE: str = "http://82.156.46.86:8080/v1"
+
+    # 向量化用哪套服务**只来自「模型中心 → 向量模型」登记的记录**（本地部署那条
+    # 则用上面的地址），下面几项不是它的第二来源，也没有环境变量兜底：
+    # 入库结果里没解析到向量模型时展示的模型名
     EMBEDDING_MODEL: str = "bge-m3"
     # 向量维度，必须与模型一致（bge-m3 是 1024），建集合时写进 schema
     EMBEDDING_DIM: int = 1024
-    # 单次请求带几条文本；请求超时（秒）
+    # 单次请求带几条文本；请求超时（秒）。
+    # ⚠️ 本地那台 TEI 默认 --max-client-batch-size=4，超过就整批 422，
+    # 用本地模型时要把它压到 4 以内（见 .env）
     EMBEDDING_BATCH_SIZE: int = 16
     EMBEDDING_TIMEOUT: int = 60
 
@@ -306,6 +322,9 @@ class Settings(BaseSettings):
     # 检索 / RAG（Haystack 流水线，见 app/haystack）
     # 一次检索返回多少条
     RAG_TOP_K: int = 5
+    # 检索最低相似度：低于该值的命中直接丢弃，否则「无命中兜底」永远不可达
+    # （实测无关问题也能拿到 0.32~0.38 的余弦，相关命中普遍 >= 0.7）
+    RAG_MIN_SCORE: float = 0.45
     # 作答用的大模型：只认「模型中心 → 深度思考」登记的记录（地址与密钥都取记录里
     # 用户填的值），不再有环境变量兜底，所以不再需要 RAG_LLM_VENDOR 这类厂商开关
     # 指定用哪条登记的记录（按模型名匹配）；留空则用该用途下标记为默认的那条
@@ -375,25 +394,25 @@ class Settings(BaseSettings):
     # 服务端总开关。关掉后向导的 enable_kg 一律按未开启处理（不出错）
     KG_BUILD_ENABLED: bool = True
     # 产教融合知识图谱（app/services/knowledge_graph，新架构）
-    # 图存储：auto（配了 NEO4J_URI 且可达则 Neo4j，否则降级 SQLite Mock）/
-    # neo4j / mock。降级只记 warning，服务与导入主流程不受影响
+    # 图存储固定用 Neo4j（见 NEO4J_URI）；图库连不上时相关任务如实失败，不再降级
     # 组织类型取值（逗号分隔）。
     # 默认给的是学校场景；企业可以改成 company,division,department,project。
     # 只在「新建组织」时做软白名单校验，已有数据的 unit_type 不受影响。
     ORG_UNIT_TYPES: str = "college,department,class,team"
 
-    KGRAPH_STORE_TYPE: str = "auto"
-    # Mock 图存储的 SQLite 文件位置（相对后端项目根，或绝对路径）
-    KGRAPH_MOCK_DB_PATH: str = "graph_store/kgraph_mock.db"
-    # 向量对齐桥梁阈值：知识点与标准概念的余弦相似度 >= 该值才建 RESOLVED_TO
-    KGRAPH_ALIGN_THRESHOLD: float = 0.85
+    # 向量对齐桥梁阈值：知识点与标准概念的余弦相似度 >= 该值才建 RESOLVED_TO。
+    #
+    # 0.85 是当年拍的值，对 bge-m3 明显偏高：实测 30 条真实课程知识点里只有 3 条过阈，
+    # 而语义正确但措辞不同的文本普遍落在 0.68~0.89（「掌握Java语言的面向对象编程能力」
+    # → 面向对象编程 = 0.81）。0.70 是实测出来的：正例通过 27/30，16 条反例（含「熟悉软件
+    # 开发全流程」这类擦边话，最高 0.668）一条都不误命中 —— 两个分布之间就这点空档。
+    # 标定脚本 D:\python_workspace\_enjiu-verify\align_threshold_calibration.py，
+    # 换向量模型或换语料后重跑一遍再定。
+    KGRAPH_ALIGN_THRESHOLD: float = 0.70
     # ── 全局宏观洞察图谱引擎（Global GraphRAG，app/services/global_graph，
     # 与微观 kgraph 完全独立并存）──
-    # 工作目录：centroids.npy / 簇文件 / Mock 图库全部落在这里
+    # 工作目录：centroids.npy / 簇文件全部落在这里
     GLOBAL_KGRAPH_WORKSPACE: str = "global_workspace"
-    # 图存储：auto（Neo4j 可达则用，否则降级独立 SQLite Mock）/ neo4j / mock。
-    # 与微观 kgraph 的存储互不共享（新标签 + 独立文件双隔离）
-    GLOBAL_KGRAPH_STORE_TYPE: str = "auto"
     # 聚类簇数 K（数据不足时自适应收缩到 min(K, 样本数//5+1)）
     GLOBAL_KGRAPH_NUM_CLUSTERS: int = 60
     # 流式批次大小（partial_fit 每批向量数，1000~5000 区间）
@@ -404,8 +423,7 @@ class Settings(BaseSettings):
     GLOBAL_KGRAPH_SUMMARY_CHARS: int = 700
     # Reduce 阶段最多组装的社区报告份数（Token 预算）
     GLOBAL_KGRAPH_MAX_REPORTS: int = 12
-    # Neo4j 连接（与旧配置同名沿用）
-    NEO4J_ENABLED: bool = False
+    # Neo4j 连接（两套图谱共用）
     NEO4J_URI: str = ""
     NEO4J_USER: str = "neo4j"
     NEO4J_PASSWORD: str = ""
@@ -430,6 +448,28 @@ class Settings(BaseSettings):
     # 单个文档抽取结果的数量上限（防幻觉刷屏），超出截断
     KG_MAX_NODES_PER_DOC: int = 500
     KG_MAX_EDGES_PER_DOC: int = 1000
+
+    @model_validator(mode="after")
+    def _check_secret_key(self) -> "Settings":
+        """启动自检：SECRET_KEY 仍是出厂默认值时，开发态告警、非开发态拒绝启动。
+
+        判定「开发态」用本项目既有的开关（APP_ENV / APP_DEBUG，见上）：APP_DEBUG
+        为真，或 APP_ENV 落在 dev / development / local / test 任一档，就只记
+        ERROR 日志不阻断 —— 否则本地 / 测试环境会因为没配密钥直接起不来。其余
+        情形（生产）必须 fail-fast：默认密钥是公开的，任何人都能伪造 JWT。
+        """
+        if self.SECRET_KEY != _DEFAULT_SECRET_KEY:
+            return self
+        env = (self.APP_ENV or "").strip().lower()
+        is_dev = self.APP_DEBUG or env in {"dev", "development", "local", "test"}
+        message = (
+            "SECRET_KEY 仍为出厂默认值，任何人都能伪造 JWT。请在 .env 里设置一个"
+            "长随机串（如 `openssl rand -hex 32` 生成）"
+        )
+        if is_dev:
+            log.error("%s（当前为开发态，仅告警不阻断启动）", message)
+            return self
+        raise ValueError(message)
 
     @property
     def SQLALCHEMY_DATABASE_URI(self) -> str:

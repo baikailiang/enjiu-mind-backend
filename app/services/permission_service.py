@@ -20,13 +20,11 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.tenant import (
     DEFAULT_TENANT_ID,
-    KB_ROLE_EDITOR,
-    KB_ROLE_VIEWER,
     VISIBILITY_PRIVATE,
     VISIBILITY_PUBLIC_TENANT,
     VISIBILITY_SCOPE,
@@ -105,7 +103,13 @@ class PermissionContext:
         if visibility in (None, VISIBILITY_PUBLIC_TENANT):
             return True
         if visibility == VISIBILITY_SCOPE:
-            return scope_id is not None and scope_id in self.org_scopes
+            # 与 kb_read_conditions 对齐：owner 始终可读自己的库，SCOPE 只限制别人。
+            # 原先只判 scope_id，把 owner 漏在外面 —— 建了 SCOPE 库的人自己反而
+            # 读不到（库详情 / 统计 / 任务 / 成员 / 删库全部 404），列表里却可见，
+            # 连删库都做不到，只能走 DB 软删。
+            return (scope_id is not None and scope_id in self.org_scopes) or (
+                owner_id is not None and owner_id == self.user_id
+            )
         if visibility == VISIBILITY_PRIVATE:
             return owner_id is not None and owner_id == self.user_id
         # 认不出的可见性值：按公开处理（宁可多显示也不让存量不可查）
@@ -124,10 +128,12 @@ class PermissionContext:
           显式共享出来的那一批，对所有组织可见；其余租户的模型一概看不见。
         - **超级管理员**：本租户内全可见，**不跨租户** —— 与知识库同一条约定
           （见 `kb_read_conditions`），跨租户查看属于平台运维，不做成产品功能。
-        - **租户内可见性**三档与知识库同构；存量 `visibility` 为 NULL 时按
-          「本租户公开」处理。
+
+        本组织内**逐人**收窄的那一档（`visibility` 三档）已整体移除：现在
+        本组织的成员看到的就是本组织的全部模型 + 平台级，判定只剩归属这一层。
+        （去掉三档之后，超管与非超管的可见集合一致，两档合并成同一个条件。）
         """
-        from sqlalchemy import and_, or_
+        from sqlalchemy import or_
 
         from app.models.ai_model import PLATFORM_TENANT_ID
 
@@ -135,22 +141,7 @@ class PermissionContext:
             model.tenant_id == self.tenant_id,
             model.tenant_id == PLATFORM_TENANT_ID,
         )
-        if self.is_superuser:
-            return [tenant_ok]
-        visible = or_(
-            model.visibility.is_(None),
-            model.visibility == VISIBILITY_PUBLIC_TENANT,
-        )
-        if self.org_scopes:
-            visible = or_(
-                visible,
-                and_(
-                    model.visibility == VISIBILITY_SCOPE,
-                    model.scope_id.in_(self.org_scopes),
-                ),
-            )
-        visible = or_(visible, model.owner_id == self.user_id)
-        return [tenant_ok, visible]
+        return [tenant_ok]
 
     def can_manage_model_row(self, entity: Any) -> bool:
         """模型的行级可写判定：平台级只有超管能改，其余必须同租户。
@@ -195,6 +186,28 @@ def normalize_visibility(value: object) -> str:
     """可见性取值归一化：空 / 认不出的值按 PUBLIC_TENANT（旧行为）处理。"""
     text = str(value or "").strip().upper()
     return text if text in VISIBILITY_VALUES else VISIBILITY_PUBLIC_TENANT
+
+
+def visible_kb_ids(db: Session, ctx: "PermissionContext") -> list[int]:
+    """当前用户**可见**的知识库 id 列表（与列表页同一套 `kb_read_conditions`）。
+
+    给「图谱侧」这类**没有可见性属性**的存储用：图节点 id 里带着来源库
+    （`kb{kb_id}:course:...` / `kb{kb_id}:program`），拿到可见库集合就能在图谱
+    查询里剪掉不可见的库。图谱只按 `tenant_id` 隔离时，PRIVATE / 别人组织 SCOPE
+    的库会被同租户任何人读到 —— 这正是本函数要补上的那一层。
+
+    软删的库不算可见（与列表页同一条件）。查询失败抛异常、按"没有可见库"处理的
+    事情交给调用方 —— 这里不吞异常，避免把故障静默变成"全不可见"或"全可见"。
+    """
+    from sqlalchemy import select
+
+    from app.models.knowledge import KnowledgeBase
+
+    stmt = select(KnowledgeBase.id).where(
+        KnowledgeBase.is_deleted == False,  # noqa: E712 - 与列表页口径一致
+        *ctx.kb_read_conditions(KnowledgeBase),
+    )
+    return [int(row) for row in db.scalars(stmt).all()]
 
 
 def resolve_permission_context(
@@ -345,16 +358,28 @@ def chunk_permission_from(
     }
 
 
-def kb_write_role(db: Session, kb_id: int, user_id: int) -> Optional[str]:
-    """用户在某知识库的成员角色（editor/viewer）；非成员返回 None。
+def kb_write_role(
+    db: Session, kb_id: int, user_id: int, *, tenant_id: Optional[int] = None
+) -> Optional[str]:
+    """用户在某知识库的成员角色 **code**；非成员返回 None。
 
     **过渡期两表 union**：`grants`（新）和 `kb_members`（旧）任一命中即算成员，
-    两者都有时取权限更高的那个（editor > viewer）。
+    两者都有时取**权限更多**的那个。
 
     为什么是 union 而不是「以新表为准」：迁移前后写入侧是**双写**，
     但万一有一边漏了（比如迁移没跑、或某条路径只写了旧表），
     union 能保证**不会因为表不同步而丢掉已有的权限** ——
     权限判定的失败方向必须朝「不放权」走。
+
+    **返回值不再归一成 editor / viewer 两档**：归一那一步会把「内置 owner
+    角色」与「本租户自定义的 kb 角色」一起丢掉 —— `role_permissions` 里明明
+    写着它们有哪些权限，却因为 code 不在白名单里被判成非成员，表现是
+    「接口授角色成功（201）、成员列表也显示这个角色，实际却零权限」。
+    现在原样返回角色的 code，由调用方去 `role_permissions` 查它有哪些权限，
+    判定彻底变成数据驱动。
+
+    `tenant_id` 可选：给了就只取该租户（含内置）的角色权限做比较，
+    避免同名角色跨租户互相干扰。
 
     查询失败按非成员处理，不抛异常。
     """
@@ -396,12 +421,15 @@ def kb_write_role(db: Session, kb_id: int, user_id: int) -> Optional[str]:
     except Exception:  # noqa: BLE001
         log.warning("查询知识库成员角色失败：kb_id=%s", kb_id, exc_info=True)
 
-    # editor 优先：同时命中两个角色时取权限更大的
-    if KB_ROLE_EDITOR in codes:
-        return KB_ROLE_EDITOR
-    if KB_ROLE_VIEWER in codes:
-        return KB_ROLE_VIEWER
-    return None
+    # 多角色并存时取权限最多的那个。角色本身是**单值**语义（与 `kb_members`
+    # 的 uq_kb_member 一致，写入侧 `grant_kb_role` 也会整份替换），并存只可能
+    # 来自历史残留 —— 此时取更高权限，保证读取侧不会因为并存的脏数据而丢权限。
+    # 平手按 code 字典序，结果稳定、不随查询顺序变。
+    if not codes:
+        return None
+    return max(
+        codes, key=lambda c: (len(role_permissions(db, c, tenant_id=tenant_id)), c)
+    )
 
 
 # ── 权限码（与 permissions 表里登记的 code 一致）─────────────────────────
@@ -423,7 +451,7 @@ ROLE_SCOPE_ORG = "org"
 KB_TAKEOVER_TENANT_ROLES = ("owner", "admin")
 
 # 模型中心权限码。模型**有自己的归属**（`ai_models.tenant_id`，见 0032 迁移），
-# 所以在归属之上还叠了一层可见性与可写判定（`model_read_conditions` /
+# 所以在归属之上还叠了一层可写判定（`model_read_conditions` /
 # `can_manage_model_row`）；但权限码这一层没有「库成员表」那种逐资源的成员关系
 # 可查 —— 判定轴只能落到用户在本组织的角色（tenant_role / org_role_code）。
 MODEL_PERM_READ = "model.read"
@@ -444,12 +472,11 @@ MODEL_PERMISSIONS: tuple[str, ...] = (
 #: 正常情况下从 `role_permissions` 表读；表还没建（迁移未跑）或查询失败时
 #: 回落到这份表，保证权限判定**永远不会因为缺表而放开**。
 #: 内容与 0024（知识库权限）+ 0030/0031（作用域拆分：kb / org 各一套）迁移灌入的一致：
-#: - kb 域（owner/editor/viewer）：只承载 kb.*；
+#: - kb 域（owner/editor）：只承载 kb.* —— 见 KB_ROLE_EDITOR 处关于「没有 viewer 只读档」的说明；
 #: - org 域（org_admin/org_member）：只承载 model.*。
 _BUILTIN_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "owner": frozenset({KB_PERM_READ, KB_PERM_CONTENT_WRITE, KB_PERM_MANAGE}),
     "editor": frozenset({KB_PERM_READ, KB_PERM_CONTENT_WRITE}),
-    "viewer": frozenset({KB_PERM_READ}),
     "org_admin": frozenset(MODEL_PERMISSIONS),
     "org_member": frozenset({MODEL_PERM_READ}),
 }
@@ -469,7 +496,11 @@ _TENANT_ROLE_MODEL_PERMISSIONS: dict[str, frozenset[str]] = {
 
 
 def role_permissions(
-    db: Session, role_code: Optional[str], *, scope: Optional[str] = None
+    db: Session,
+    role_code: Optional[str],
+    *,
+    scope: Optional[str] = None,
+    tenant_id: Optional[int] = None,
 ) -> frozenset[str]:
     """某个角色拥有哪些权限。
 
@@ -477,6 +508,14 @@ def role_permissions(
     表缺失或查询失败时回落到 `_BUILTIN_ROLE_PERMISSIONS`。
 
     `scope` 可选：给了就只取该作用域（`Role.scope`）下的角色，未给则不加过滤。
+
+    `tenant_id` 可选：给了就只取「内置角色（`tenant_id` 为空）+ 该租户自定义
+    角色」。**判权时应当传**：`roles` 表上的唯一索引是
+    `uq_role_tenant_code (tenant_id, code)` —— 只保证**同租户内** code 唯一，
+    MySQL 里 NULL 互不相等，所以内置与租户之间、两个租户之间都可能出现同名
+    code（`create_role` 的查重只挡住了走 API 的路径，数据库层没有兜底）。
+    不传租户就会把同名角色**在多个租户上的权限并成一份**，等于把别家配的
+    高权限角色借给了自己人。不传（None）保持旧口径，供不关心租户的调用方用。
 
     **回落方向很重要**：查不到时用**内置表**，而不是返回空集或全集 ——
     前者会让 owner 也失去权限，后者是安全漏洞。
@@ -489,7 +528,6 @@ def role_permissions(
 
         # **不能只查内置角色**（tenant_id IS NULL）—— 自定义角色也要能取到权限，
         # 否则租户建了角色、授了权，实际却没有任何权限。
-        # 不加租户过滤是安全的：角色码全局唯一（建角色时会对内置和本租户都查重）。
         stmt = (
             select(RolePermission.permission_code)
             .join(Role, Role.id == RolePermission.role_id)
@@ -498,6 +536,10 @@ def role_permissions(
         )
         if scope is not None:
             stmt = stmt.where(Role.scope == scope)
+        if tenant_id is not None:
+            stmt = stmt.where(
+                or_(Role.tenant_id.is_(None), Role.tenant_id == int(tenant_id))
+            )
         rows = db.scalars(stmt).all()
         if rows:
             return frozenset(str(r) for r in rows)
@@ -515,7 +557,13 @@ def has_kb_permission(
     1. 超级管理员 / 库所有者 → 全部权限
     2. **无主库**（`owner_id` 为空）→ 本组织的所有者 / 管理员代管
     3. 否则查该用户在这个库的成员角色，再看角色有没有这个权限
-    4. 不是成员 → 没有这个权限（读权限由 visibility 三档控制，不走这里）
+    4. 不是成员 → 没有这个权限
+
+    **成员角色（`kb_members.role`，即 editor 等）只授予写权限**（能否上传内容 /
+    管理库），**读权限完全由知识库可见性（visibility / scope_id / owner_id）决定**、
+    不经过这里 —— 所以"谁能读这个库"要靠**可见范围**来设，不存在「只读成员」这一档
+    （2026-10-13 移除了 viewer：它只带 kb.read，而读判定从不查成员表，无事可做）。
+    想收回某人权限就**移除成员**，而不是降级成某个"只读"角色。
 
     第 2 条是「孤儿资源」的兜底，**不能省**：`owner_id` 是「自己人」的唯一凭据，
     一旦为空，这个库对所有人（平台超管除外）都变成只读 —— 而且**连自救都做不到**，
@@ -526,21 +574,38 @@ def has_kb_permission(
     （现已改为转交，见 `users.delete_user`）。实测症状就是「自己建的库
     突然不能导入知识了」。交给本组织所有者 / 管理员代管，是为了让这种库
     始终有一条可治理路径，而不是永久锁死。
+
+    **代管必须限定在「库所属租户」内**（`kb.tenant_id == ctx.tenant_id`）：
+    原先这一条只看 `ctx.tenant_role`，不看库归谁 —— 而 `tenant_role` 是用户在
+    **自己租户**里的角色。于是任何租户的 owner / admin，只要能把一个
+    `tenant_id` 为空（存量脏数据）且无主的库读出来（`can_read_row` 对
+    `tenant_id IS NULL` 是放行的，那是存量兼容红线），就能直接接管它、
+    改它、删它。租户归属拿不准时**不放权**，交给平台超管处理。
     """
     if ctx.is_superuser or getattr(kb, "owner_id", None) == ctx.user_id:
         return True
-    # 无主库：本组织所有者 / 管理员代管（tenant_role 来自 tenant_members）
-    if not getattr(kb, "owner_id", None) and ctx.tenant_role in KB_TAKEOVER_TENANT_ROLES:
+    # 无主库：由**本库所属租户**的所有者 / 管理员代管（tenant_role 来自 tenant_members）
+    kb_tenant = getattr(kb, "tenant_id", None)
+    if (
+        not getattr(kb, "owner_id", None)
+        and kb_tenant is not None
+        and int(kb_tenant) == int(ctx.tenant_id)
+        and ctx.tenant_role in KB_TAKEOVER_TENANT_ROLES
+    ):
         return True
-    role = kb_write_role(db, kb.id, ctx.user_id)
+    role = kb_write_role(db, kb.id, ctx.user_id, tenant_id=ctx.tenant_id)
     if role is None:
         return False
-    return permission in role_permissions(db, role)
+    return permission in role_permissions(db, role, tenant_id=ctx.tenant_id)
 
 
 def can_write_kb(db: Session, kb, ctx: "PermissionContext") -> bool:
     """内容写权限（上传文档 / 改抓取配置 / 触发同步）：
-    owner / editor 成员 / 超级管理员。viewer 与无成员关系的同租户用户只读。
+    owner / editor 成员 / 超级管理员。
+
+    同租户但**不是成员**的用户只读 —— "能读"来自可见范围（可见性档位），
+    与是不是成员无关；成员身份只加"写/管理"。没有"只读成员"这一档（见
+    `KB_ROLE_EDITOR` 处说明），想收回写权限就移除成员。
     """
     return has_kb_permission(db, kb, ctx, KB_PERM_CONTENT_WRITE)
 
@@ -568,9 +633,9 @@ def model_permissions_for(db: Session, ctx: "PermissionContext") -> frozenset[st
         return frozenset(MODEL_PERMISSIONS)
     org_role_code = str(ctx.org_role_code or "").strip()
     if org_role_code:
-        return role_permissions(db, org_role_code, scope=ROLE_SCOPE_ORG) & frozenset(
-            MODEL_PERMISSIONS
-        )
+        return role_permissions(
+            db, org_role_code, scope=ROLE_SCOPE_ORG, tenant_id=ctx.tenant_id
+        ) & frozenset(MODEL_PERMISSIONS)
     return _TENANT_ROLE_MODEL_PERMISSIONS.get(str(ctx.tenant_role or ""), frozenset())
 
 
@@ -616,16 +681,40 @@ def grant_kb_role(
     与 `KbMember` 的写入是**双写**：调用方两边都写，过渡期两表并存。
     这里只负责新表，写失败不抛异常 —— 旧表写成功了权限仍然生效
     （读取侧是 union），不让新表的问题影响主流程。
+
+    **角色是单值语义**（与 `kb_members` 的 `uq_kb_member` 一致）：写入前先把该
+    用户在该库上的**其它角色整份清掉**。不清的话「换一个角色」只会在 grants 里
+    多出一行，而 union 仍会取到权限更高的那一个 —— 表现就是接口返回成功、
+    成员列表也照着显示新角色，实际权限却一点没收回（实测踩过）。
+
+    角色查找认「内置角色 + **本租户**自定义角色」：只认内置的话，租户自建的
+    kb 角色根本写不进 grants（旧表写进去了、新表没有），双写在读到该角色时
+    还会因为两表不一致而放大困惑。
     """
     try:
         from app.models.tenant import Grant, Role
 
         role_id = db.scalar(
-            select(Role.id).where(Role.code == role, Role.tenant_id.is_(None))
+            select(Role.id)
+            .where(
+                Role.code == role,
+                or_(Role.tenant_id.is_(None), Role.tenant_id == int(tenant_id)),
+            )
+            .order_by(Role.tenant_id.is_(None).desc())   # 同名时内置优先
         )
         if role_id is None:
             log.warning("角色不存在，跳过 grants 写入：role=%s", role)
             return
+        # 先清该用户在该库上的其它角色（整份替换，见上面的 docstring）
+        db.execute(
+            delete(Grant).where(
+                Grant.subject_type == "user",
+                Grant.subject_id == int(user_id),
+                Grant.resource_type == "kb",
+                Grant.resource_id == int(kb_id),
+                Grant.role_id != int(role_id),
+            )
+        )
         existing = db.scalar(
             select(Grant).where(
                 Grant.subject_type == "user",
@@ -656,8 +745,15 @@ def grant_kb_role(
                     kb_id, user_id, exc_info=True)
 
 
-def revoke_kb_role(db: Session, *, kb_id: int, user_id: int) -> None:
-    """撤销用户在某知识库的全部授权（清 grants 里该用户该库的所有行）。"""
+def revoke_kb_role(
+    db: Session, *, kb_id: int, user_id: int, actor_id: Optional[int] = None
+) -> None:
+    """撤销用户在某知识库的全部授权（清 grants 里该用户该库的所有行）。
+
+    `actor_id` 是**执行撤销的人**（调用方的 `ctx.user_id`）。不传时回落到被撤
+    用户本人 —— 那只是「管理员操作」这一事实拿不到时的兜底，会把审计记成
+    「自己撤自己」，所以调用方应当传。审计是出事以后唯一能追溯的东西。
+    """
     try:
         from app.models.tenant import Grant
 
@@ -675,7 +771,8 @@ def revoke_kb_role(db: Session, *, kb_id: int, user_id: int) -> None:
                 db.delete(row)
             db.commit()
             record_audit(
-                db, tenant_id=tenant, actor_id=int(user_id),
+                db, tenant_id=tenant,
+                actor_id=int(actor_id if actor_id is not None else user_id),
                 action="revoke", target=f"kb:{kb_id}:user:{user_id}",
             )
         else:

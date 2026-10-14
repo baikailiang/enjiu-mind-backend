@@ -51,7 +51,15 @@ class IterationExecutor(NodeExecutor):
                 suggestion="检查 items 引用的上游变量确实是数组（可用列表操作节点整理，或在代码节点中包装成列表）。",
                 detail={"actual_type": type(items).__name__},
             )
-        items = items[:_MAX_ITEMS]
+        input_count = len(items)
+        truncated = input_count > _MAX_ITEMS
+        if truncated:
+            # 审计 B3：此前超 1000 项静默截断，用户不知道只跑了前 1000 —— 补警告与元数据
+            ctx.emit_log(
+                "warn",
+                f"迭代输入共 {input_count} 项，超过上限 {_MAX_ITEMS}，仅处理前 {_MAX_ITEMS} 项",
+            )
+            items = items[:_MAX_ITEMS]
 
         sub_dsl = ctx.get("subgraph")
         if not isinstance(sub_dsl, dict) or not sub_dsl.get("nodes"):
@@ -90,6 +98,8 @@ class IterationExecutor(NodeExecutor):
                     {"item": item, "index": index},
                     run_id=f"{ctx.run_id}:iter:{ctx.node.id}:{index}",
                     tenant_id=ctx.tenant_id,
+                    # 子图也要带上发起人：否则子图里的知识检索节点会退化成「只按租户过滤」
+                    user_id=ctx.user_id,
                     max_concurrency=1,
                     stream=False,
                     on_event=lambda event, _idx=index: _forward(ctx, _idx, event),
@@ -159,6 +169,8 @@ class IterationExecutor(NodeExecutor):
             metadata={
                 "inputs": {"items_count": total, "concurrency": concurrency, "timeout": timeout, "error_policy": policy},
                 "error_count": error_count,
+                "truncated": truncated,
+                "input_items": input_count,
             },
         )
 

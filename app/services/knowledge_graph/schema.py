@@ -49,6 +49,8 @@ NODE_LABELS: tuple[str, ...] = (
 )
 
 #: 只读静态层（高并发写入下禁止对它们 MERGE/CREATE，杜绝死锁）
+#: 方案 B 口径：权威标准（人社部 / 教育部 1+X 等）全平台共享一份，租户不自定义。
+#: 静态层节点全局共享，读路径豁免租户隔离过滤（因仅含公开行业标准，无租户敏感信息）。
 STATIC_LABELS: frozenset[str] = frozenset({
     LABEL_INDUSTRY_STANDARD, LABEL_JOB_ROLE, LABEL_REQUIRED_SKILL, LABEL_SKILL_CONCEPT,
 })
@@ -81,6 +83,11 @@ RELATIONSHIP_TYPES: tuple[str, ...] = (
     REL_PREREQUISITE_OF,
 )
 
+#: 只读静态层内部关系（全平台共享，不按租户过滤）
+STATIC_RELATIONSHIPS: frozenset[str] = frozenset({
+    REL_MANDATES, REL_QUALIFIES, REL_ALIGNS_WITH,
+})
+
 # ── 合法 Cypher 标识符（标签/关系类型拼接前的字符级校验）─────────────────
 
 _CYPHER_IDENTIFIER = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789")
@@ -105,7 +112,7 @@ def safe_relationship(rel: str) -> str:
 def constraint_statements() -> list[tuple[str, str]]:
     """返回 [(kind, cypher)]：所有节点的 id 唯一约束 + name 索引。
 
-    kind: "unique_id" / "name_index"，供 Mock 驱动模拟与日志展示。
+    kind: "unique_id" / "name_index"，用于日志展示与逐条失败隔离。
     """
     statements: list[tuple[str, str]] = []
     for label in NODE_LABELS:

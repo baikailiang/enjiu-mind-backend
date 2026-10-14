@@ -7,8 +7,8 @@
 模块地图：
 - pipeline.py    模块1：去噪 / L2 归一化 / MiniBatchKMeans 流式 partial_fit /
                  centroids.npy 持久化 / 簇文件归档
-- store.py       独立图存储（Neo4j 新标签 :KnowledgeCluster/:CommunityReport；
-                 Mock 为独立 SQLite 文件——与微观图谱双隔离）
+- store.py       独立图存储（Neo4j 新标签 :KnowledgeCluster/:CommunityReport，
+                 与微观图谱的标签零交集、双隔离）
 - summarizer.py  模块2：簇摘要（哈希跳过）+ 层次社区报告（3 级
                  HIERARCHY_PARENT）；模块3：增量分流（>=0.85 归簇 /
                  <0.85 新簇 + uncovered_industry_skill 预警）

@@ -169,13 +169,25 @@ class TenantMember(Base):
 
 
 # 知识库内的角色（租户内的细粒度写权限）
+#
+# ⚠️ 只有 **editor** 一档，没有「viewer（只读）」：知识库的**读权限由「可见范围」
+# （PUBLIC_TENANT / SCOPE / PRIVATE）表达**，选中范围内的人自然就能读；而成员角色
+# 只表达"进来之后能做什么"——editor 授予写、owner（在 kb.owner_id 上）授予写+管理。
+# 「只读」这个语义既不含写也不含管理，读又不归它管，是个**无事可做的冗余角色**：
+# 它只带 kb.read，而读判定从不查成员表（见 permission_service.has_kb_permission
+# 的说明）。2026-10-13 移除：此时 kb_members 为 0 行，零使用、零数据风险。
+#
+# 收回某个成员的权限 = **移除成员**（见 DELETE /knowledge/{kb_id}/members/{user_id}），
+# 不再提供"降级为只读"这种看着生效、实则与移除等价的中间态。
 KB_ROLE_EDITOR = "editor"
-KB_ROLE_VIEWER = "viewer"
-KB_ROLE_VALUES = (KB_ROLE_EDITOR, KB_ROLE_VIEWER)
+KB_ROLE_VALUES = (KB_ROLE_EDITOR,)
 
 
 class KbMember(Base):
-    """知识库成员与角色：editor 可上传/编辑，viewer 只读与问答。
+    """知识库成员与角色：成员只承载**写权限**，editor 可上传/编辑内容。
+
+    「谁能读这个库」由知识库自己的可见性决定，不经过这张表 —— 所以不存在
+    「只读成员」这一档（详见上方 KB_ROLE_EDITOR 的说明）。
 
     owner（kb.owner_id）天然是管理员，不重复登记在这里；superuser 全局可管。
     """
@@ -191,8 +203,8 @@ class KbMember(Base):
     kb_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="知识库")
     user_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="成员用户")
     role: Mapped[str] = mapped_column(
-        String(16), nullable=False, default=KB_ROLE_VIEWER,
-        comment="角色：editor/viewer",
+        String(16), nullable=False, default=KB_ROLE_EDITOR,
+        comment="角色：editor（可上传/编辑内容）",
     )
 
 # ═══════════════════ 权限元数据：权限目录 / 角色 / 角色权限 ═══════════════════
@@ -229,8 +241,8 @@ class Permission(Base):
 class Role(Base):
     """角色：权限的集合。
 
-    `tenant_id` 为 NULL 表示**系统内置角色**（owner / editor / viewer），
-    非 NULL 表示该租户自定义的角色 —— 自定义是下一步，表结构先留出来。
+    `tenant_id` 为 NULL 表示**系统内置角色**（kb 域 owner / editor，org 域
+    org_admin / org_member），非 NULL 表示该租户自定义的角色。
     """
 
     __tablename__ = "roles"
@@ -264,7 +276,8 @@ class Grant(Base):
     这是通用模型 —— `subject_type` / `resource_type` 都是字符串，
     加一个新资源类型（工作流、模型…）不用改表结构。
 
-    与 `KbMember` 的关系：`KbMember` 是「用户 × 知识库 × editor/viewer」的特例。
+    与 `KbMember` 的关系：`KbMember` 是「用户 × 知识库 × 角色」的特例
+    （角色是一个 kb 域的 code：内置的 editor，或本租户自定义的 kb 角色）。
     0025 迁移会把已有数据搬进来，之后**读写都走 grants**，
     `kb_members` 保留一段时间做双写过渡。
     """

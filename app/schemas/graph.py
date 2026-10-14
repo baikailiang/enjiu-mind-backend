@@ -51,25 +51,3 @@ class GraphStoreStatusResponse(BaseModel):
     degraded_reason: Optional[str] = None
     ok: bool
     detail: dict[str, Any] = {}
-
-
-class MockNodeItem(BaseModel):
-    """调试接口里的一个节点条目。"""
-
-    uid: str
-    label: str
-    name: str
-    properties: dict[str, Any] = {}
-    kb_id: Optional[int] = None
-    # 有多少份文档抽到过这个实体（合并去重之后的全局计数）
-    doc_count: int = 0
-
-
-class MockNodeListResponse(BaseModel):
-    """GET /api/v1/graph/mock/nodes：无 Neo4j 环境下验证抽取结果用。"""
-
-    backend: str
-    items: list[MockNodeItem]
-    total: int
-    page: int
-    page_size: int

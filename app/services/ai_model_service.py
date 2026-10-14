@@ -61,9 +61,6 @@ def validate_payload(payload: AiModelCreate) -> None:
         raise ModelValidationError("本地部署的模型不需要选择厂商")
 
     _reject_unfilled_api_base(payload.api_base)
-    _validate_visibility(
-        getattr(payload, "visibility", None), getattr(payload, "scope_id", None)
-    )
 
     # 向量模型不允许手动填写模型名：必须来自厂商目录（本地部署则来自本地清单）
     # 的候选。目录外的名字服务端查不到维度（见 _resolve_dimension），配置出来
@@ -161,32 +158,13 @@ def _ownership_order(tenant_id: Optional[int]) -> list:
     return [case((AiModel.tenant_id == int(tenant_id), 0), else_=1), AiModel.id.asc()]
 
 
-def _validate_visibility(visibility: Optional[str], scope_id: Optional[int]) -> None:
-    """可见性三档的取值校验，与 `knowledge_bases` 的落库口径保持一致。
-
-    空值按 PUBLIC_TENANT 处理（存量行与本租户内公开共用同一种表达），
-    SCOPE 必须带 scope_id，否则这条记录谁都命中不到、连带自己都看不见。
-    """
-    from app.models.tenant import VISIBILITY_SCOPE, VISIBILITY_VALUES
-
-    if visibility is None or not str(visibility).strip():
-        return
-    value = str(visibility).strip()
-    if value not in VISIBILITY_VALUES:
-        raise ModelValidationError(
-            f"非法的可见性 {value!r}，可选：{', '.join(VISIBILITY_VALUES)}"
-        )
-    if value == VISIBILITY_SCOPE and not scope_id:
-        raise ModelValidationError("可见性为 SCOPE 时必须指定范围组织")
-
-
 def list_models(
     db: Session, ctx: Any = None, *, model_type: Optional[str] = None
 ) -> tuple[list[AiModel], int]:
     """列出当前用户可见的模型，可按用途筛。默认模型排在最前，其余按创建时间倒序。
 
-    `ctx`（PermissionContext）决定归属过滤：本租户的模型 + 平台级共享的模型，
-    再叠加租户内的可见性三档。不传 ctx 时只返回平台级（不传就不该看到别家的）。
+    `ctx`（PermissionContext）决定归属过滤：本租户的模型 + 平台级共享的模型。
+    不传 ctx 时只返回平台级（不传就不该看到别家的）。
     """
     stmt = select(AiModel)
     if ctx is not None:
@@ -330,8 +308,6 @@ def create(
     record = AiModel(
         tenant_id=scoped_tenant,
         owner_id=owner_id,
-        visibility=payload.visibility,
-        scope_id=payload.scope_id,
         name=payload.name,
         model_type=payload.model_type,
         deploy_type=payload.deploy_type,
@@ -533,7 +509,9 @@ def resolve_kb_embedding_model(db: Session, kb_id: int) -> Optional[AiModel]:
 
     顺序：知识库显式配置的优先（若该模型已被删除 / 停用 / **不属于本库所属租户**，
     视为未配置直接回落）；没配置就落到本库所属租户的默认向量模型；两者都没有
-    返回 None，由调用方按 settings 里的 EMBEDDING_* 环境配置兜底。
+    返回 None —— 调用方拿到 None 就是「没解析到向量模型」，会如实报错。
+    （以前这里写「由调用方按 settings 的 EMBEDDING_* 兜底」，那份环境变量兜底
+    早已删除，注释是陈旧描述。）
 
     归属从知识库自己身上取（`kb.tenant_id`），调用方不用额外传租户 —— 这条路径
     原先会落到全表的默认记录上，意味着甲租户的知识库可能用乙租户登记的向量模型

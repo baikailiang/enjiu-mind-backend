@@ -5,9 +5,8 @@
 
 1. **证据链收集**：Cypher 全程 `OPTIONAL MATCH`——某门课缺实训
    （PracticumProject 为 Null）、某知识点未对齐标准（RESOLVED_TO 缺失）时
-   链条不断裂，缺失项以 null 进结果；双驱动（Neo4j 原生 Cypher / Mock
-   等价遍历）同一语义。证据同时召回：学生基线 + 课程覆盖技能 + 实训工具 +
-   目标岗位硬性标准技能。
+   链条不断裂，缺失项以 null 进结果。证据同时召回：学生基线 + 课程覆盖技能 +
+   实训工具 + 目标岗位硬性标准技能。
 2. **Gap 计算**：岗位要求概念集 −（课程覆盖概念 ∪ 学生已掌握概念），
    Python 集合差（确定性，不依赖 LLM 算术）。
 3. **LLM 推理**：四段式 Prompt（肯定基线 / 严密推导差距 / 工具脱节诊断 /
@@ -22,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from app.core.config import settings
-from app.services.knowledge_graph.store import MockGraph, Neo4jGraph, get_graph
+from app.services.knowledge_graph.store import Neo4jGraph, get_graph
 
 log = logging.getLogger(__name__)
 
@@ -30,9 +29,14 @@ log = logging.getLogger(__name__)
 # ═══════════════ 证据链（防御性 OPTIONAL MATCH） ══════════════════════════
 
 # Neo4j 版：一条 Cypher 同时召回四类证据；所有 OPTIONAL MATCH 保证
-# 缺实训 / 缺对齐 / 缺基线时整条链不断裂
+# 缺实训 / 缺对齐 / 缺基线时整条链不断裂。
+# ⚠️ 方案 B 口径：标准岗位与静态本体全平台共享（JobRole/RequiredSkill/IndustryStandard/IndustrySkillConcept），
+# MATCH jr 不按租户过滤；学生/基线/专业等私有实例数据严格按 tenant_id 隔离。
+# ⚠️ **图谱里没有 visibility/owner/scope 属性**（写入只带 tenant_id），所以「可见范围」
+# 只能在读侧按**节点 id 里的来源库**（`kb{kb_id}:...`）剪：$kb_prefixes 是调用方
+# 可见知识库 id 拼出的前缀列表，`ProgramMajor` 也带同款前缀，同样要剪。
 _EVIDENCE_CYPHER = """
-MATCH (jr:JobRole) WHERE jr.tenant_id = $tenant AND jr.name CONTAINS $role_kw
+MATCH (jr:JobRole) WHERE jr.name CONTAINS $role_kw
 WITH jr LIMIT 2
 OPTIONAL MATCH (jr)<-[:QUALIFIES]-(rs:RequiredSkill)
 OPTIONAL MATCH (rs)<-[:MANDATES]-(std:IndustryStandard)
@@ -44,6 +48,7 @@ WITH jr,
 OPTIONAL MATCH (student:Student {tenant_id: $tenant, student_no: $student_no})
 OPTIONAL MATCH (student)-[:CURRENT_COMPETENCY]->(base:CompetencyBaseline)
 OPTIONAL MATCH (student)-[:HAS_ENROLLMENT]->(major:ProgramMajor)
+  WHERE any(p IN $kb_prefixes WHERE major.id STARTS WITH p)
 WITH jr, required, student,
      base { .mastered_skills, .tir_score, .last_updated } AS baseline, major
 RETURN jr.name AS job_role, jr.level AS job_level, required,
@@ -52,10 +57,19 @@ RETURN jr.name AS job_role, jr.level AS job_level, required,
 """
 
 
+def kb_prefixes(kb_ids: "list[int] | tuple[int, ...]") -> list[str]:
+    """可见知识库 id → 图谱节点 id 前缀（`kb7:`）。
+
+    动态层节点的 id 由 `ingestion._ids()` 生成，一律以 `kb{kb_id}:` 开头，
+    所以用前缀就能在图谱查询里精确圈定「来自哪些库」。
+    """
+    return [f"kb{int(i)}:" for i in kb_ids]
+
+
 async def _evidence_neo4j(graph: Neo4jGraph, *, tenant_id: int, role_kw: str,
-                          student_no: str) -> list[dict[str, Any]]:
+                          student_no: str, kb_prefixes: list[str]) -> list[dict[str, Any]]:
     rows = graph.run(_EVIDENCE_CYPHER, tenant=tenant_id, role_kw=role_kw,
-                     student_no=student_no)
+                     student_no=student_no, kb_prefixes=kb_prefixes)
     out = []
     for row in rows:
         record = dict(row)
@@ -67,139 +81,48 @@ async def _evidence_neo4j(graph: Neo4jGraph, *, tenant_id: int, role_kw: str,
     return out
 
 
-def _evidence_mock(graph: MockGraph, *, tenant_id: int, role_kw: str,
-                   student_no: str) -> list[dict[str, Any]]:
-    """Mock 等价遍历（OPTIONAL MATCH 语义：缺失节点给 null，不抛错）。"""
-    roles = [
-        n for n in graph.all_nodes(tenant_id=tenant_id, label="JobRole", limit=100)
-        if role_kw in (n.get("name") or "")
-    ][:2]
-    out = []
-    for role in roles:
-        required = []
-        for rs in graph.neighbors(label="JobRole", node_id=role["id"],
-                                  tenant_id=tenant_id, rel="QUALIFIES",
-                                  direction="in", limit=100):
-            for skill in rs.get("_neighbors", []):
-                item = {"skill": skill.get("name"),
-                        "level": skill.get("competency_level"),
-                        "standard": None, "concept": None, "concept_id": None}
-                std_rows = graph.neighbors(
-                    label="RequiredSkill", node_id=skill["id"],
-                    tenant_id=tenant_id, rel="MANDATES",
-                    direction="in", limit=10)
-                for std in (std_rows[0].get("_neighbors", []) if std_rows else []):
-                    item["standard"] = std.get("name")
-                    if item["concept"]:
-                        continue  # 已锚定到一个标准概念即可
-                    concept_rows = graph.neighbors(
-                        label="IndustryStandard", node_id=std["id"],
-                        tenant_id=tenant_id, rel="ALIGNS_WITH",
-                        direction="in", limit=50)
-                    for concept_node in (concept_rows or []):
-                        for c in concept_node.get("_neighbors", []):
-                            item["concept"] = c.get("name")
-                            item["concept_id"] = c.get("id")
-                            break
-                        if item["concept"]:
-                            break
-                required.append(item)
-        student_rows = graph.all_nodes(tenant_id=tenant_id, label="Student", limit=500)
-        student = next((s for s in student_rows
-                        if s.get("student_no") == student_no), None)
-        baseline, major_name = None, None
-        if student:
-            bases = graph.neighbors(label="Student", node_id=student["id"],
-                                    tenant_id=tenant_id,
-                                    rel="CURRENT_COMPETENCY", limit=5)
-            for base in (bases[0].get("_neighbors") if bases else []):
-                baseline = {"mastered_skills": base.get("mastered_skills"),
-                            "tir_score": base.get("tir_score"),
-                            "last_updated": base.get("last_updated")}
-            majors = graph.neighbors(label="Student", node_id=student["id"],
-                                     tenant_id=tenant_id, rel="HAS_ENROLLMENT",
-                                     limit=5)
-            for major in (majors[0].get("_neighbors") if majors else []):
-                major_name = major.get("name")
-        out.append({
-            "job_role": role.get("name"), "job_level": role.get("level"),
-            "required": required,
-            "student_name": (student or {}).get("name"),
-            "baseline": baseline, "major_name": major_name,
-        })
-    return out
+def _course_coverage(
+    graph, *, tenant_id: int, course_names: list[str], kb_prefixes: list[str]
+) -> list[dict]:
+    """每门课的覆盖证据：知识点 -> 对齐概念；实训 -> 工具。全部 OPTIONAL。
 
-
-def _course_coverage(graph, *, tenant_id: int, course_names: list[str]) -> list[dict]:
-    """每门课的覆盖证据：知识点 -> 对齐概念；实训 -> 工具。全部 OPTIONAL。"""
+    `kb_prefixes` 只放**调用方可见**的知识库前缀：课程名是自由文本、用 CONTAINS
+    模糊匹配，不加这层的话同租户任何人报一个课程名就能读到别人 PRIVATE 库里的
+    课程 / 知识点 / 实训 / 工具。
+    """
     coverage = []
     for name in course_names:
         entry: dict[str, Any] = {"course": name, "found": False,
                                  "knowledge_points": [], "practicums": []}
-        if isinstance(graph, Neo4jGraph):
-            rows = graph.run(
-                "MATCH (c:CourseInstance {tenant_id: $t}) WHERE c.name CONTAINS $kw "
-                "WITH c LIMIT 1 "
-                "OPTIONAL MATCH (c)-[:CONTAINS]->(k:KnowledgePoint) "
-                "OPTIONAL MATCH (k)-[:RESOLVED_TO]->(concept:IndustrySkillConcept) "
-                "OPTIONAL MATCH (c)-[:PRACTICED_BY]->(pp:PracticumProject) "
-                "OPTIONAL MATCH (pp)-[:USES]->(tool:ToolTechnology) "
-                "RETURN c.name AS course, c.id AS course_id, k.name AS kp, "
-                "concept.name AS concept, pp.name AS practicum, "
-                "pp.duration_hours AS hours, tool.name AS tool",
-                t=tenant_id, kw=name)
-            if rows:
-                entry["found"] = True
-                practicum_map: dict[str, dict] = {}
-                for row in rows:
-                    if row.get("kp"):
-                        entry["knowledge_points"].append(
-                            {"name": row["kp"],
-                             "concept": row.get("concept"),
-                             "aligned": bool(row.get("concept"))})
-                    if row.get("practicum"):
-                        slot = practicum_map.setdefault(
-                            row["practicum"],
-                            {"name": row["practicum"],
-                             "duration_hours": row.get("hours"), "tools": []})
-                        if row.get("tool"):
-                            slot["tools"].append(row["tool"])
-                entry["practicums"] = list(practicum_map.values())
-        else:
-            matches = graph.neighbors(label="CourseInstance", tenant_id=tenant_id,
-                                      rel="CONTAINS", limit=500)
-            course_node = next(
-                (n for n in matches if name in (n.get("name") or "")), None)
-            if course_node:
-                entry["found"] = True
-                for kp in course_node.get("_neighbors", []):
-                    concept = None
-                    kp_rows = graph.neighbors(label="KnowledgePoint",
-                                              node_id=kp["id"],
-                                              tenant_id=tenant_id,
-                                              rel="RESOLVED_TO", limit=5)
-                    if kp_rows and kp_rows[0].get("_neighbors"):
-                        concept = kp_rows[0]["_neighbors"][0].get("name")
+        rows = graph.run(
+            "MATCH (c:CourseInstance {tenant_id: $t}) WHERE c.name CONTAINS $kw "
+            "AND any(p IN $kb_prefixes WHERE c.id STARTS WITH p) "
+            "WITH c LIMIT 1 "
+            "OPTIONAL MATCH (c)-[:CONTAINS]->(k:KnowledgePoint) "
+            "OPTIONAL MATCH (k)-[:RESOLVED_TO]->(concept:IndustrySkillConcept) "
+            "OPTIONAL MATCH (c)-[:PRACTICED_BY]->(pp:PracticumProject) "
+            "OPTIONAL MATCH (pp)-[:USES]->(tool:ToolTechnology) "
+            "RETURN c.name AS course, c.id AS course_id, k.name AS kp, "
+            "concept.name AS concept, pp.name AS practicum, "
+            "pp.duration_hours AS hours, tool.name AS tool",
+            t=tenant_id, kw=name, kb_prefixes=kb_prefixes)
+        if rows:
+            entry["found"] = True
+            practicum_map: dict[str, dict] = {}
+            for row in rows:
+                if row.get("kp"):
                     entry["knowledge_points"].append(
-                        {"name": kp.get("name"), "concept": concept,
-                         "aligned": bool(concept)})
-                pp_rows = graph.neighbors(label="CourseInstance",
-                                          node_id=course_node["id"],
-                                          tenant_id=tenant_id,
-                                          rel="PRACTICED_BY", limit=20)
-                for pp in (pp_rows[0].get("_neighbors") if pp_rows else []):
-                    tools = []
-                    tool_rows = graph.neighbors(label="PracticumProject",
-                                                node_id=pp["id"],
-                                                tenant_id=tenant_id,
-                                                rel="USES", limit=20)
-                    if tool_rows:
-                        tools = [t.get("name")
-                                 for t in tool_rows[0].get("_neighbors", [])]
-                    entry["practicums"].append(
-                        {"name": pp.get("name"),
-                         "duration_hours": pp.get("duration_hours"),
-                         "tools": tools})
+                        {"name": row["kp"],
+                         "concept": row.get("concept"),
+                         "aligned": bool(row.get("concept"))})
+                if row.get("practicum"):
+                    slot = practicum_map.setdefault(
+                        row["practicum"],
+                        {"name": row["practicum"],
+                         "duration_hours": row.get("hours"), "tools": []})
+                    if row.get("tool"):
+                        slot["tools"].append(row["tool"])
+            entry["practicums"] = list(practicum_map.values())
         coverage.append(entry)
     return coverage
 
@@ -261,19 +184,22 @@ _REASONING_PROMPT = """你是产教融合领域的学业与就业指导专家。
 async def gap_analysis(
     db, *, tenant_id: int, question: str, course_names: list[str],
     target_job_role: str, student_no: str = "",
+    kb_ids: "list[int] | tuple[int, ...]",
 ) -> dict[str, Any]:
-    """端到端推理：证据链 -> Gap -> LLM 四段式回答。永不抛异常（降级返回）。"""
+    """端到端推理：证据链 -> Gap -> LLM 四段式回答。永不抛异常（降级返回）。
+
+    **`kb_ids` 是必传的「调用方可见知识库」id 集合**（`permission_service.visible_kb_ids`）。
+    图谱侧没有 visibility/owner/scope 属性，只能按节点 id 里的来源库剪；不给默认值
+    是刻意的 —— 让漏传变成出声的 TypeError，而不是静默返回别人私有库的内容。
+    """
     graph = get_graph()
     role_kw = target_job_role.strip() or "工程师"
-    if isinstance(graph, Neo4jGraph):
-        evidence = await _evidence_neo4j(
-            graph, tenant_id=tenant_id, role_kw=role_kw,
-            student_no=student_no or "__none__")
-    else:
-        evidence = _evidence_mock(
-            graph, tenant_id=tenant_id, role_kw=role_kw,
-            student_no=student_no or "__none__")
-    coverage = _course_coverage(graph, tenant_id=tenant_id, course_names=course_names)
+    prefixes = kb_prefixes(kb_ids)
+    evidence = await _evidence_neo4j(
+        graph, tenant_id=tenant_id, role_kw=role_kw,
+        student_no=student_no or "__none__", kb_prefixes=prefixes)
+    coverage = _course_coverage(
+        graph, tenant_id=tenant_id, course_names=course_names, kb_prefixes=prefixes)
     gap = compute_gap(evidence, coverage)
 
     evidence_bundle = {

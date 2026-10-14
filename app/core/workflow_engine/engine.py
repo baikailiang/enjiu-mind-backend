@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable, Optional
 
 from app.core.workflow_engine.dsl import EdgeSpec, GraphSpec
-from app.core.workflow_engine.errors import ErrorInfo, classify
+from app.core.workflow_engine.errors import ErrorInfo, NON_RETRYABLE_CODES, classify
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
@@ -148,6 +148,7 @@ class GraphEngine:
         *,
         run_id: str = "debug",
         tenant_id: Optional[int] = None,
+        user_id: Optional[int] = None,
         on_event: Optional[Callable[[WorkflowEvent], None]] = None,
         max_concurrency: int = 10,
         stream: bool = False,
@@ -156,6 +157,8 @@ class GraphEngine:
         self.inputs = dict(inputs or {})
         self.run_id = str(run_id)
         self.tenant_id = tenant_id
+        # 发起这次运行的人：节点做「按调用方」的数据权限过滤时要用（见 NodeExecutionContext）
+        self.user_id = user_id
         self.max_concurrency = max(1, min(max_concurrency, 50))
         self.stream = stream
         self._on_event = on_event
@@ -269,6 +272,10 @@ class GraphEngine:
                         await self._cancel_running()
                         self._skip_pending(reason="run_failed")
                         return
+                    # 容错放行：把失败节点标记为「输出为空」，让下游引用解析成空值
+                    # （而不是「变量不存在」→ VARIABLE_NOT_FOUND），容错才真正成立（审计 A1）
+                    state.outputs = {}
+                    self.pool.set_failed(node_id)
                     continue
 
                 # 成功路径
@@ -377,6 +384,7 @@ class GraphEngine:
         ctx = NodeExecutionContext(
             run_id=self.run_id,
             tenant_id=self.tenant_id,
+            user_id=self.user_id,
             node=node,
             graph=self.graph,
             pool=self.pool,
@@ -410,15 +418,9 @@ class GraphEngine:
                     state.elapsed = time.monotonic() - t0
                     last_exc = exc
                     info = classify(exc, node.type)
-                    # 配置类错误（变量缺失/参数非法/语法错误）重试无意义，立即失败
-                    if info.code in (
-                        "VARIABLE_NOT_FOUND",
-                        "PYTHON_SYNTAX_ERROR",
-                        "START_INPUT_INVALID",
-                        "LLM_CONFIG_ERROR",
-                        "HTTP_INVALID_REQUEST",
-                        "KNOWLEDGE_BASE_NOT_FOUND",
-                    ) or attempt > max_retries:
+                    # 配置类错误（变量缺失/参数非法/语法错误）重试无意义，立即失败；
+                    # 名单单一来源（errors.NON_RETRYABLE_CODES），native 与 langgraph 共用
+                    if info.code in NON_RETRYABLE_CODES or attempt > max_retries:
                         if attempt <= max_retries:
                             state.add_log(self, "warn", f"错误 {info.code} 不可重试，立即失败")
                         raise

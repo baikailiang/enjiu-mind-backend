@@ -32,11 +32,26 @@ def get_by_id(db: Session, kb_id: int) -> Optional[KnowledgeBase]:
 
 
 def get_by_name(
-    db: Session, name: str, *, exclude_id: Optional[int] = None
+    db: Session,
+    name: str,
+    *,
+    exclude_id: Optional[int] = None,
+    tenant_id: Optional[int] = None,
 ) -> Optional[KnowledgeBase]:
     """按名称查找未删除的知识库，用于重名校验。
 
     `exclude_id` 给编辑场景用：改别的字段时不该被自己的名字挡住。
+
+    `tenant_id` 给了就把查重范围收窄到**本租户**：知识库名只在组织内唯一，
+    不该跨组织。以前不带租户，admin 建一个与他租户同名的库会被 409 挡住
+    （跨租户无法重名），还能靠「这个名字被占用没有」反推别的组织是否存在
+    某名字的库 —— 一次跨租户存在性枚举。
+
+    NULL 归属的处理与 `kb_read_conditions` 保持一致：`tenant_id` 为空的行
+    （存量库没回填）算作**所有租户都可见**，因此也纳入查重。取舍是：宁可把
+    一条无主旧库算进来，也不因为漏判让本租户内出现重名（查重失败方向要朝
+    「挡住重复」走）。
+
     大小写敏感性跟随 MySQL 的排序规则（默认 *_ci 即不区分大小写）；
     名称本身已在 schema 层去过首尾空白。
     """
@@ -44,6 +59,13 @@ def get_by_name(
         KnowledgeBase.name == name,
         KnowledgeBase.is_deleted == False,
     )
+    if tenant_id is not None:
+        stmt = stmt.where(
+            or_(
+                KnowledgeBase.tenant_id == tenant_id,
+                KnowledgeBase.tenant_id.is_(None),
+            )
+        )
     if exclude_id is not None:
         stmt = stmt.where(KnowledgeBase.id != exclude_id)
     return db.scalar(stmt)
@@ -345,6 +367,8 @@ def update(db: Session, db_kb: KnowledgeBase, kb_in: KnowledgeBaseUpdate) -> Kno
     db_kb.icon = kb_in.icon
     if "embedding_model_id" in kb_in.model_fields_set:
         db_kb.embedding_model_id = kb_in.embedding_model_id
+    # 可见范围**不在这里更新**：它只在建库时确定、之后不可修改。见
+    # KnowledgeBaseUpdate 的说明（权限标签是导入时的快照，改窄收不回已入库内容）。
     db.commit()
     db.refresh(db_kb)
     return db_kb

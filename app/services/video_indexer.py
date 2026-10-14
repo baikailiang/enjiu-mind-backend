@@ -47,9 +47,9 @@ class VideoIndexResult:
 def is_configured(embedding_config: Optional[EmbeddingConfig] = None) -> bool:
     """三样都齐了才做向量化：总开关、向量化服务、向量库。
 
-    embedding_config 是知识库（或模型中心默认）解析出的模型配置——有它就不
-    要求 settings 里的 EMBEDDING_API_BASE。任缺一样就跳过（记一条日志），
-    不让「还没搭好向量服务」的环境导入不了视频。
+    embedding_config 是知识库（或模型中心默认）解析出的模型配置；没有它
+    （模型中心没登记可用的向量模型）就当作没接向量化服务。任缺一样就跳过
+    （记一条日志），不让「还没搭好向量服务」的环境导入不了视频。
     """
     return (
         settings.VIDEO_INDEX_ENABLED
@@ -168,8 +168,12 @@ def index_video(
     # 不同维度的模型，各自写进按维度分开的集合（见 milvus_client）
     dim = len(vectors[0])
     collection = milvus_client.ensure_collection(dim)
-    # 重投的任务会重跑到这里，先清掉上一次写的，避免同一文件在库里留两份
-    milvus_client.delete_by_task(task_id, dim)
+    # 重投的任务会重跑到这里，先清掉上一次写的，避免同一文件在库里留两份。
+    # 只清 video 这一类：音视频 / 文档共用集合，若按 task_id 无条件清空会把
+    # 同一任务后面才写的 document 行也删掉（见 milvus_client.delete_by_task）
+    milvus_client.delete_by_task(
+        task_id, dim, media_types=[milvus_client.MEDIA_TYPE_VIDEO]
+    )
     if progress:
         progress("indexing", 85, "正在写入索引")
     milvus_client.insert_rows(rows)

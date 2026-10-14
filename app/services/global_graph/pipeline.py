@@ -37,21 +37,40 @@ STOP_PHRASES: tuple[str, ...] = (
 MIN_TEXT_CHARS = 30  # 短于这个长度的切片基本是标题/页眉，无聚类价值
 
 
-def denoise_chunks(chunks: list[str]) -> list[str]:
-    """去噪：去空白、过滤套话主导与极短文本（保留语义实质切片）。"""
+def denoise_chunks(chunks: list[str], *,
+                   min_chars: int = MIN_TEXT_CHARS) -> list[str]:
+    """去噪：去空白、过滤套话主导与极短文本（保留语义实质切片）。
+
+    `min_chars` 可放宽：导入链路喂进来的是 LLM 抽取出的**课程名 + 知识点**，
+    本来就是清洗过的干净数据，短条目（「Web前端开发；知识点：Vue组件化开发」）
+    是正常内容 —— 按教学大纲那套 30 字闸门会把它们整条丢掉，等于什么都没喂。
+    """
     kept: list[str] = []
     for raw in chunks:
         text = (raw or "").strip()
-        if len(text) < MIN_TEXT_CHARS:
+        if len(text) < min_chars:
             continue
         # 套话占比过高（去套话后所剩无几）视为结构噪声
         stripped = text
         for phrase in STOP_PHRASES:
             stripped = stripped.replace(phrase, "")
-        if len(stripped.strip()) < MIN_TEXT_CHARS // 2:
+        if len(stripped.strip()) < max(1, min_chars // 2):
             continue
         kept.append(text)
     return kept
+
+
+def embed_texts(texts: list[str]) -> list[list[float]]:
+    """宏观图谱的文本向量化：全局共享、没有知识库上下文，固定用本地 bge-m3。
+
+    与微观图谱「按知识库选模型」不同 —— 全局图谱是跨课程/跨专业的整体视图，
+    它的向量与聚类中心必须始终出自同一个模型，否则某个库换了模型档位之后，
+    既有中心就与新的文本向量不在一个空间，分流与预警会静默失真。
+    """
+    from app.services import embedding_router
+    from app.services.embedding_client import local_model_config
+
+    return embedding_router.embed_texts(texts, local_model_config())
 
 
 def l2_normalize(matrix: Any) -> Any:
@@ -61,19 +80,26 @@ def l2_normalize(matrix: Any) -> Any:
     return normalize(np.asarray(matrix, dtype=np.float32), norm="l2", axis=1)
 
 
-def workspace_dir() -> Path:
-    root = Path(settings.GLOBAL_KGRAPH_WORKSPACE)
+def workspace_dir(tenant_id: int) -> Path:
+    """该租户的工作区目录（聚类中心 / 簇文件 / 哈希登记都落在它下面）。
+
+    **必须按租户分目录**：以前是全租户共用一个 `GLOBAL_KGRAPH_WORKSPACE`，
+    而图里的 `:KnowledgeCluster` / `:CommunityReport` 节点是按租户存的 ——
+    租户 A 一次 `/build` 就会把聚类中心换成 A 的语料拟合出来的，租户 B 再
+    `/ingest` 就拿着 A 的中心给自己分流，两边对不上还没人发现。
+    """
+    root = Path(settings.GLOBAL_KGRAPH_WORKSPACE) / f"tenant_{int(tenant_id)}"
     root = root if root.is_absolute() else Path(__file__).resolve().parents[3] / root
     root.mkdir(parents=True, exist_ok=True)
     return root
 
 
-def centroids_path() -> Path:
-    return workspace_dir() / "centroids.npy"
+def centroids_path(tenant_id: int) -> Path:
+    return workspace_dir(tenant_id) / "centroids.npy"
 
 
-def cluster_file_path(cluster_id: int) -> Path:
-    return workspace_dir() / f"cluster_{cluster_id}.txt"
+def cluster_file_path(tenant_id: int, cluster_id: int) -> Path:
+    return workspace_dir(tenant_id) / f"cluster_{cluster_id}.txt"
 
 
 def iter_batches(items: list[Any], batch_size: int) -> Iterator[list[Any]]:
@@ -92,10 +118,11 @@ def resolve_k(sample_count: int, configured: Optional[int] = None) -> int:
 def fit_streaming(
     embeddings: Any,
     *,
+    tenant_id: int,
     k: Optional[int] = None,
     batch_size: Optional[int] = None,
 ) -> dict[str, Any]:
-    """流式拟合：L2 归一 -> 分批 partial_fit -> 中心持久化。
+    """流式拟合：L2 归一 -> 分批 partial_fit -> 中心持久化（落本租户工作区）。
 
     embeddings: (N, D) 原始向量（未归一）。返回 {k, dim, batches, inertia}。
     """
@@ -115,9 +142,9 @@ def fit_streaming(
         model.partial_fit(np.asarray(batch, dtype=np.float32))
         batches += 1
     centroids = l2_normalize(model.cluster_centers_)
-    np.save(centroids_path(), centroids.astype(np.float32))
-    log.info("全局聚类拟合完成：K=%d dim=%d batches=%d（中心已持久化 %s）",
-             k, unit.shape[1], batches, centroids_path())
+    np.save(centroids_path(tenant_id), centroids.astype(np.float32))
+    log.info("全局聚类拟合完成：tenant=%s K=%d dim=%d batches=%d（中心已持久化 %s）",
+             tenant_id, k, unit.shape[1], batches, centroids_path(tenant_id))
     return {
         "k": k, "dim": int(unit.shape[1]), "batches": batches,
         "inertia": float(model.inertia_),
@@ -125,8 +152,8 @@ def fit_streaming(
     }
 
 
-def load_centroids() -> Optional[np.ndarray]:
-    path = centroids_path()
+def load_centroids(tenant_id: int) -> Optional[np.ndarray]:
+    path = centroids_path(tenant_id)
     if not path.is_file():
         return None
     return np.load(path).astype(np.float32)
@@ -145,18 +172,19 @@ def assign_clusters(unit_vectors: Any, centroids: Any) -> tuple[Any, Any]:
     return labels, best
 
 
-def archive_clusters(texts: list[str], labels: Any) -> dict[int, list[str]]:
-    """簇文件归档（覆盖式重写：以本次全量分配为准）。"""
+def archive_clusters(tenant_id: int, texts: list[str],
+                     labels: Any) -> dict[int, list[str]]:
+    """簇文件归档（覆盖式重写：以本次全量分配为准），落在本租户工作区。"""
     buckets: dict[int, list[str]] = {}
     for text, label in zip(texts, np.asarray(labels).tolist()):
         buckets.setdefault(int(label), []).append(text)
     for cluster_id, members in buckets.items():
-        cluster_file_path(cluster_id).write_text(
+        cluster_file_path(tenant_id, cluster_id).write_text(
             "\n\n".join(members), encoding="utf-8"
         )
     return buckets
 
 
-def cluster_content(cluster_id: int) -> str:
-    path = cluster_file_path(cluster_id)
+def cluster_content(tenant_id: int, cluster_id: int) -> str:
+    path = cluster_file_path(tenant_id, cluster_id)
     return path.read_text(encoding="utf-8") if path.is_file() else ""

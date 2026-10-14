@@ -98,20 +98,14 @@ class AiModel(Base):
         index=True,
         comment="所属租户；0=平台级（全平台共享，仅超管可维护）",
     )
-    #: 创建人。用于「私有」可见性的判定，以及界面上标出这条是谁配的。
-    #: 用户被删除时由 users.delete_user 置空（模型本身跟着归属走，不随人消失）。
+    #: 创建人。界面上标出这条是谁配的；用户被删除时由 users.delete_user 置空
+    #: （模型本身跟着归属走，不随人消失）。
     owner_id: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True, index=True, comment="创建人（用户删除后置空）"
     )
-    # ── 租户内的可见性（与 knowledge_bases 同一套取值）───────────────────────
-    visibility: Mapped[Optional[str]] = mapped_column(
-        String(16),
-        nullable=True,
-        comment="可见性：PUBLIC_TENANT/SCOPE/PRIVATE；空按 PUBLIC_TENANT 处理",
-    )
-    scope_id: Mapped[Optional[int]] = mapped_column(
-        Integer, nullable=True, comment="范围组织 ID（visibility=SCOPE 时有效）"
-    )
+    # 注：`visibility` / `scope_id` 两列（迁移 0032 加入）曾承载本组织内的
+    # 「组织内可见性」三档，该配置项已整体移除，故这里不再映射。库里的列保留
+    # 未删（不做破坏性 DDL），只是不再读写。
     name: Mapped[str] = mapped_column(
         String(64), nullable=False, comment="显示名称，用户自己起的"
     )

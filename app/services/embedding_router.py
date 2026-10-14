@@ -21,12 +21,11 @@
 
 入库（document_indexer 等各索引器）与检索（Haystack 的查询向量组件）都必须
 走这同一条路由：查询向量和库里的向量必须出自同一个模型、同一个向量空间，
-否则检索结果没有意义。config 为 None 时（settings 环境兜底）按 settings 里的
-地址走同一套路由。
+否则检索结果没有意义。config 必传、没有环境变量兜底 —— 拿不到配置就说明
+上游没解析到模型，直接报错（见 `active_api_base`）。
 """
 from typing import Optional
 
-from app.core.config import settings
 from app.services import (
     baidu_embedding_client,
     dashscope_embedding_client,
@@ -37,17 +36,23 @@ from app.services import (
 from app.services.embedding_client import EmbeddingConfig
 
 
-def active_api_base(config: Optional[EmbeddingConfig]) -> str:
-    """实际生效的接口地址：知识库（或模型中心）解析出的优先，没有则 settings 兜底。"""
-    return (
-        config.api_base if config is not None else settings.EMBEDDING_API_BASE
-    ).strip()
+def active_api_base(config: EmbeddingConfig) -> str:
+    """实际生效的接口地址：只认调用方解析出的模型配置。"""
+    return config.api_base.strip()
 
 
 def embed_texts(
     texts: list[str], config: Optional[EmbeddingConfig] = None
 ) -> list[list[float]]:
-    """把一批文本换成向量：按模型来源路由到对应厂商的调用链路，顺序与入参一致。"""
+    """把一批文本换成向量：按模型来源路由到对应厂商的调用链路，顺序与入参一致。
+
+    config 必传。为 None 表示上游没解析到向量模型，属于配置缺失，直接报错。
+    """
+    if config is None:
+        raise RuntimeError(
+            "没有解析到向量模型，无法做向量化："
+            "请到「模型中心 → 向量模型」登记一个并设为默认"
+        )
     api_base = active_api_base(config)
     if zhipu_embedding_client.is_zhipu_base(api_base):
         return zhipu_embedding_client.embed_texts(texts, config)
