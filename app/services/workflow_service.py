@@ -117,8 +117,23 @@ def update_workflow(
     description: Optional[str] = None,
     icon: Optional[str] = None,
     graph_dsl: Optional[dict[str, Any]] = None,
+    expected_revision: Optional[int] = None,
 ) -> WfWorkflow:
     wf = get_workflow(db, tenant_id, workflow_id, for_update=True)
+    # 并发保护（整份覆盖的护栏）：前端把「我这份草稿基于哪一版」带上来，对不上说明
+    # **别处已经改过** —— 典型场景是另一个标签页 / 很久没刷新的页面还拿着旧快照，
+    # 它一保存就会把别人的改动整份写回去，而且是静默的（用户只会发现「我刚加的
+    # 全局变量 / 节点没了」）。这里直接 409 拦下，让用户先刷新再改。
+    # 不传 expected_revision（老客户端 / 内部调用）则不做校验，行为与改动前一致。
+    if expected_revision is not None and wf.revision != expected_revision:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"这份工作流已在别处被修改（服务端版本 {wf.revision}，"
+                f"你基于版本 {expected_revision}）。为避免覆盖别人的改动，"
+                "请刷新页面后重新编辑。"
+            ),
+        )
     if name is not None:
         wf.name = name
     if description is not None:
@@ -134,6 +149,8 @@ def update_workflow(
         parse_graph(graph_dsl, require_node_config=False)
         wf.graph_dsl = graph_dsl
         wf.is_published = False  # 草稿与发布图分叉
+    # 任何一次保存都算草稿变了：+1 让所有拿着旧快照的页面失效（它们下次保存会被 409 拦下）
+    wf.revision = (wf.revision or 0) + 1
     db.commit()
     db.refresh(wf)
     return wf
@@ -166,19 +183,73 @@ def delete_workflow(db: Session, tenant_id: int, workflow_id: int) -> None:
 # ============================================================
 # 版本发布 / 回滚
 # ============================================================
+def graph_summary(graph: dict[str, Any] | None) -> dict[str, Any]:
+    """把一份图 DSL 压成列表展示用的摘要。
+
+    列表接口原先只给「版本号 + 说明 + 时间」，用户看不出每个版本里有什么，回滚等于盲选。
+    快照（`graph_dsl`）本来就整份存着，这里只把它压成几个轻量字段 —— 完整内容留给详情接口。
+    """
+    g = graph or {}
+    nodes = g.get("nodes") or []
+    edges = g.get("edges") or []
+    features = g.get("features") or {}
+    gvars = features.get("global_variables") or []
+    briefs: list[dict[str, str]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        data = node.get("data")
+        briefs.append(
+            {
+                "id": str(node.get("id") or ""),
+                "type": str(node.get("type") or ""),
+                # 节点名可能是空的（新建节点没改过名），前端按 type 兜底显示中文名
+                "title": str(data.get("title") or "") if isinstance(data, dict) else "",
+            }
+        )
+    return {
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "global_variables": [
+            str(gv.get("name")) for gv in gvars if isinstance(gv, dict) and gv.get("name")
+        ],
+        "nodes": briefs,
+    }
+
+
+def version_summary(ver: WfWorkflowVersion) -> dict[str, Any]:
+    """`graph_summary` 的版本快照版。"""
+    return graph_summary(ver.graph_dsl)
+
+
+def auto_version_note(graph: dict[str, Any] | None) -> str:
+    """版本说明留空时自动生成一句，例如「5 个节点 · 4 条连线 · 2 个全局变量」。
+
+    刻意不带节点名：节点类型 → 中文名的映射在前端 registry 里，后端不重复维护一份，
+    名字由前端列表自己按 `nodes[].type` 渲染。
+    """
+    summary = graph_summary(graph)
+    parts = [f"{summary['node_count']} 个节点", f"{summary['edge_count']} 条连线"]
+    if summary["global_variables"]:
+        parts.append(f"{len(summary['global_variables'])} 个全局变量")
+    return " · ".join(parts)
+
+
 def publish_workflow(db: Session, tenant_id: int, workflow_id: int, user_id: int, note: str = "") -> int:
     wf = get_workflow(db, tenant_id, workflow_id, for_update=True)
     if wf.graph_dsl is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="草稿为空，请先编排工作流")
     parse_graph(wf.graph_dsl)  # 发布前强校验
     new_version = wf.version + 1
+    # 没填说明就自动生成一句（原先前端写死「编辑器发布」，导致每一条版本说明都一模一样）
+    note = note.strip() or auto_version_note(wf.graph_dsl)
     db.add(
         WfWorkflowVersion(
             tenant_id=tenant_id,
             workflow_id=workflow_id,
             version=new_version,
             graph_dsl=wf.graph_dsl,
-            note=note,
+            note=note[:255],
             created_by=user_id,
         )
     )
@@ -204,6 +275,27 @@ def list_versions(db: Session, tenant_id: int, workflow_id: int) -> list[WfWorkf
     )
 
 
+def get_version(db: Session, tenant_id: int, workflow_id: int, version: int) -> WfWorkflowVersion:
+    """取单个版本（含完整快照），供「展开看节点配置 / 与上一版对比」。
+
+    先 `get_workflow` 一次：跨租户 / 工作流不存在一律 404，不暴露资源存在性。
+    """
+    get_workflow(db, tenant_id, workflow_id)
+    ver = (
+        db.execute(
+            select(WfWorkflowVersion).where(
+                WfWorkflowVersion.tenant_id == tenant_id,
+                WfWorkflowVersion.workflow_id == workflow_id,
+                WfWorkflowVersion.version == version,
+            )
+        )
+        .scalar_one_or_none()
+    )
+    if ver is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"版本 {version} 不存在")
+    return ver
+
+
 def rollback_workflow(db: Session, tenant_id: int, workflow_id: int, version: int) -> WfWorkflow:
     wf = get_workflow(db, tenant_id, workflow_id, for_update=True)
     ver = (
@@ -220,6 +312,8 @@ def rollback_workflow(db: Session, tenant_id: int, workflow_id: int, version: in
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"版本 {version} 不存在")
     wf.graph_dsl = ver.graph_dsl
     wf.is_published = False
+    # 回滚也换了草稿内容 —— 同样要 +1，否则拿着旧快照的页面一保存就把回滚结果盖回去
+    wf.revision = (wf.revision or 0) + 1
     db.commit()
     db.refresh(wf)
     return wf

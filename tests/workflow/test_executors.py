@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from app.core.workflow_engine.dsl import GraphSpec, NodeSpec
+from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
 from app.core.workflow_engine.executors import (
     CodeExecutor,
     EndExecutor,
@@ -45,6 +46,9 @@ def build_ctx(
     )
     ctx.emit_delta = deltas.append  # type: ignore[method-assign]
     ctx._deltas = deltas  # type: ignore[attr-defined]  供断言
+    events: list[tuple[str, dict[str, Any]]] = []
+    ctx.emit_event = lambda event_type, payload: events.append((event_type, payload))  # type: ignore[method-assign]
+    ctx._events = events  # type: ignore[attr-defined]  供断言（answer 等自定义事件）
     return ctx
 
 
@@ -216,6 +220,29 @@ async def test_code_python_timeout():
 
 
 @pytest.mark.asyncio
+async def test_code_spawn_not_implemented_has_actionable_reason(monkeypatch):
+    async def unsupported_subprocess(*args, **kwargs):
+        raise NotImplementedError
+
+    monkeypatch.setattr(
+        "app.core.workflow_engine.executors.code.asyncio.create_subprocess_exec",
+        unsupported_subprocess,
+    )
+    node = build_node("c", "code", {
+        "language": "python3",
+        "code": "def main(variables):\n    return {}\n",
+    })
+    with pytest.raises(ClassifiedError) as exc_info:
+        await CodeExecutor().execute(build_ctx(node))
+    assert exc_info.value.code == ErrorCode.CODE_RUNTIME_ERROR
+    assert "代码还没有开始运行" in exc_info.value.message
+    assert "热重载" in exc_info.value.message
+    assert "--reload" in exc_info.value.suggestion
+    assert "与代码逻辑无关" in exc_info.value.suggestion
+    assert exc_info.value.detail == {"phase": "spawn_subprocess", "language": "python3"}
+
+
+@pytest.mark.asyncio
 async def test_code_python_non_dict_wrapped():
     node = build_node("c", "code", {
         "language": "python3",
@@ -325,6 +352,59 @@ async def test_llm_stream_emits_deltas(monkeypatch):
     assert result.outputs["text"] == "Hello"
     assert ctx._deltas == ["He", "llo"]  # type: ignore[attr-defined]
     assert result.usage.total_tokens == 5
+
+
+@pytest.mark.asyncio
+async def test_llm_reply_to_user_forwards_answer_events(monkeypatch):
+    """「输出给最终用户」打开时，生成过程中的增量要同时推给 answer 通道。
+
+    这是最终用户能看到**真**流式的唯一来源：answer / end 节点都在上游跑完之后才执行，
+    只能切块假装逐字；只有 LLM 节点拿得到模型真实的 token 流。
+    """
+    sse = (
+        'data: {"choices": [{"delta": {"content": "你"}}]}\n\n'
+        'data: {"choices": [{"delta": {"content": "好"}}]}\n\n'
+        'data: {"choices": [{"delta": {}, "finish_reason": "stop"}],'
+        ' "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}\n\n'
+        "data: [DONE]\n\n"
+    ).encode("utf-8")
+
+    _mock_llm_client(monkeypatch, lambda request: httpx.Response(200, content=sse))
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "hi"})
+
+    # 打开开关 + 流式：每个增量都推一条 answer，且与画布卡片的 delta 一一对应
+    ctx = build_ctx(_llm_node(reply_to_user=True), pool, stream=True)
+    result = await LlmExecutor().execute(ctx)
+    assert result.outputs["text"] == "你好"
+    assert ctx._deltas == ["你", "好"]  # type: ignore[attr-defined]
+    assert ctx._events == [("answer", {"chunk": "你"}), ("answer", {"chunk": "好"})]  # type: ignore[attr-defined]
+
+    # 不打开开关：画布卡片照旧，但一条 answer 都不推（默认行为不变）
+    ctx2 = build_ctx(_llm_node(), pool, stream=True)
+    await LlmExecutor().execute(ctx2)
+    assert ctx2._deltas == ["你", "好"]  # type: ignore[attr-defined]
+    assert ctx2._events == []  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_llm_reply_to_user_non_stream_pushes_whole_text_once(monkeypatch):
+    """非流式时（没勾「流式输出」）推的是**完整文本一块**，而不是什么都不推。
+
+    各条厂商链路在非流式下也会拿完整文本调一次 emit_delta，所以「输出给最终用户」
+    单独打开时用户至少能收到一整块内容，不会空手而归。
+    """
+    _mock_llm_client(monkeypatch, lambda request: httpx.Response(200, json={
+        "choices": [{"message": {"content": "完整回答"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }))
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "hi"})
+
+    ctx = build_ctx(_llm_node(reply_to_user=True, stream=False), pool, stream=True)
+    result = await LlmExecutor().execute(ctx)
+    assert result.outputs["text"] == "完整回答"
+    assert ctx._events == [("answer", {"chunk": "完整回答"})]  # type: ignore[attr-defined]
 
 
 @pytest.mark.asyncio

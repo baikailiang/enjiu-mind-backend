@@ -35,6 +35,7 @@ from app.schemas.workflow import (
     WorkflowDetail,
     WorkflowSummary,
     WorkflowUpdate,
+    WorkflowVersionDetailOut,
     WorkflowVersionOut,
 )
 from app.services import workflow_service as svc
@@ -119,10 +120,15 @@ async def test_node(body: NodeTestRequest, ctx: TenantDep, user: UserDep) -> Nod
     失败一律返回 200 + `status="failed"` + 归类后的 `error_code`，不抛 500：
     前端要靠 `error_code` 对齐诊断文案，而「用户把代码写错」是正常误操作，
     表现成 500 会让人以为是服务端故障。
+
+    `features` 是图级配置（当前承载 `features.global_variables`）：试跑临时造的单节点图
+    默认没有它，赋值节点会必失败、引用 `{{#_global.x#}}` 的节点也会报变量不存在。
+    前端把当前图的 features 带上来即可，与整图运行同一口径；不传则维持原行为。
     """
     try:
         result = await wf_runner.test_node(
             body.node_type, body.data, body.inputs,
+            features=body.features,
             tenant_id=ctx.tenant_id, user_id=user.id,
         )
     except KeyError as exc:
@@ -189,9 +195,15 @@ def get_workflow(db: DbDep, ctx: TenantDep, workflow_id: int) -> WorkflowDetail:
 
 @router.patch("/{workflow_id}", summary="更新工作流（保存草稿）")
 def update_workflow(db: DbDep, ctx: TenantDep, workflow_id: int, body: WorkflowUpdate) -> WorkflowDetail:
+    """保存草稿。
+
+    `expected_revision` 是并发护栏：前端回传「我这份草稿基于哪一版」，对不上返回 **409**
+    （别处已改过，典型是另一个标签页拿着旧快照）。不传则不校验，老客户端行为不变。
+    """
     wf = _dsl_or_400(
         svc.update_workflow, db, ctx.tenant_id, workflow_id,
         name=body.name, description=body.description, icon=body.icon, graph_dsl=body.graph_dsl,
+        expected_revision=body.expected_revision,
     )
     return WorkflowDetail.model_validate(wf)
 
@@ -217,7 +229,34 @@ def publish(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, body: Pu
 
 @router.get("/{workflow_id}/versions", summary="版本历史")
 def versions(db: DbDep, ctx: TenantDep, workflow_id: int) -> list[WorkflowVersionOut]:
-    return [WorkflowVersionOut.model_validate(v) for v in svc.list_versions(db, ctx.tenant_id, workflow_id)]
+    """版本列表。除版本号/说明/时间外，一并给出内容摘要（节点数、连线数、全局变量、节点清单），
+    这样不用点开就能看出每个版本里有什么 —— 否则回滚只能盲选。"""
+    return [
+        WorkflowVersionOut(
+            id=v.id,
+            version=v.version,
+            note=v.note,
+            created_at=v.created_at,
+            created_by=v.created_by,
+            **svc.version_summary(v),
+        )
+        for v in svc.list_versions(db, ctx.tenant_id, workflow_id)
+    ]
+
+
+@router.get("/{workflow_id}/versions/{version}", summary="版本详情（含完整图快照）")
+def version_detail(db: DbDep, ctx: TenantDep, workflow_id: int, version: int) -> WorkflowVersionDetailOut:
+    """单个版本的完整内容。前端「展开」时按需拉，用于展示节点配置与「与上一版对比」。"""
+    v = svc.get_version(db, ctx.tenant_id, workflow_id, version)
+    return WorkflowVersionDetailOut(
+        id=v.id,
+        version=v.version,
+        note=v.note,
+        created_at=v.created_at,
+        created_by=v.created_by,
+        graph_dsl=v.graph_dsl or {},
+        **svc.version_summary(v),
+    )
 
 
 @router.post("/{workflow_id}/versions/{version}/rollback", summary="回滚指定版本到草稿")

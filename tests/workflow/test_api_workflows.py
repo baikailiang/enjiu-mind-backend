@@ -53,6 +53,47 @@ def test_update_draft_and_invalid_graph(alice_env):
     assert "循环" in resp.json()["detail"]
 
 
+# ---------- 并发保护：草稿修订号（expected_revision） ----------
+def test_save_rejects_stale_revision(alice_env):
+    """整份 PATCH 的护栏：拿着旧快照保存会被 409 拦下，不让它把新改动整份覆盖。
+
+    真实场景：另一个标签页 / 很久没刷新的页面内存里是旧内容，它一保存就把别人的
+    改动写回去 —— 而且没有这个校验时是**静默**的，用户只会发现「我刚加的东西没了」。
+    """
+    wf = create_workflow(alice_env.client)
+    rev = alice_env.client.get(f"/workflows/{wf['id']}").json()["revision"]
+    assert rev == 0  # 新建即 0
+
+    # ① 版本对得上 → 保存成功，并且服务端 +1
+    resp = alice_env.client.patch(
+        f"/workflows/{wf['id']}", json={"name": "第一次", "expected_revision": rev})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["revision"] == rev + 1
+
+    # ② 另一个页面还拿着旧版本号 → 409，且**内容没被改**
+    stale = alice_env.client.patch(
+        f"/workflows/{wf['id']}", json={"name": "旧页面覆盖", "expected_revision": rev})
+    assert stale.status_code == 409
+    assert "别处" in stale.json()["detail"]
+    assert alice_env.client.get(f"/workflows/{wf['id']}").json()["name"] == "第一次"
+
+    # ③ 不传 expected_revision（老客户端 / 内部调用）→ 行为与改动前一致
+    ok = alice_env.client.patch(f"/workflows/{wf['id']}", json={"name": "不校验"})
+    assert ok.status_code == 200
+    assert ok.json()["revision"] == rev + 2
+
+
+def test_rollback_bumps_revision(alice_env):
+    """回滚也换了草稿内容 → 同样 +1，否则拿着旧快照的页面一保存就把回滚结果盖回去。"""
+    wf = create_workflow(alice_env.client)
+    publish(alice_env.client, wf["id"])
+    before = alice_env.client.get(f"/workflows/{wf['id']}").json()["revision"]
+
+    resp = alice_env.client.post(f"/workflows/{wf['id']}/versions/1/rollback")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["revision"] == before + 1
+
+
 def test_delete_workflow(alice_env):
     wf = create_workflow(alice_env.client)
     assert alice_env.client.delete(f"/workflows/{wf['id']}").status_code == 200

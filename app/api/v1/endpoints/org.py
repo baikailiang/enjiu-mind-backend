@@ -7,7 +7,7 @@
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -44,6 +44,10 @@ def _scope_allowed_resources(scope: str) -> tuple[str, ...]:
 
 class OrgContextResponse(BaseModel):
     """当前用户的钥匙包快照。"""
+
+    # 字段名以 model_ 开头（model_permissions），与 pydantic 的保护命名空间撞车会刷
+    # UserWarning；这里显式放开，字段名沿用业务叫法不改
+    model_config = ConfigDict(protected_namespaces=())
 
     user_id: int
     tenant_id: int

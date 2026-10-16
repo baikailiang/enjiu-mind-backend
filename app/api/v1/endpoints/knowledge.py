@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, AsyncIterator, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from fastapi import (
     APIRouter,
@@ -1415,6 +1415,10 @@ def generate_import_task_artifact(
 
 class ArtifactGenerateRequest(BaseModel):
     """按需生成的选项：用哪个深度思考模型、思考多深。两项都可选。"""
+
+    # 字段名以 model_ 开头（model_id），与 pydantic 的保护命名空间撞车会刷
+    # UserWarning；这里显式放开，字段名沿用业务叫法不改
+    model_config = ConfigDict(protected_namespaces=())
 
     model_id: Optional[int] = Field(
         default=None, ge=1, description="模型中心「深度思考」记录的 id；不传用默认记录"

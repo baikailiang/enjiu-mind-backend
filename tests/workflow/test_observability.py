@@ -72,6 +72,13 @@ def test_classify_stack_trace_present():
     assert "traceback" in info.stack_trace.lower() or "Traceback" in info.stack_trace
 
 
+def test_classify_code_runtime_error_without_message_is_readable():
+    info = classify(RuntimeError(), "code")
+    assert info.code == ErrorCode.CODE_RUNTIME_ERROR
+    assert "RuntimeError" in info.message
+    assert "没有提供错误描述" in info.message
+
+
 # ============================================================
 # 2. 引擎异常注入：优雅捕获 + 精确归因
 # ============================================================

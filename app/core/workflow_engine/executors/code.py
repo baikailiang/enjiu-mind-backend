@@ -199,7 +199,12 @@ class CodeExecutor(NodeExecutor):
         else:
             node_bin = shutil.which("node")
             if not node_bin:
-                raise RuntimeError("未找到 node 运行时，无法执行 JavaScript 代码节点")
+                raise ClassifiedError(
+                    ErrorCode.CODE_RUNTIME_ERROR,
+                    "未找到 Node.js 运行时，无法执行 JavaScript 代码",
+                    suggestion="请在运行后端的机器上安装 Node.js，并确认 node 命令已加入 PATH 环境变量。",
+                    detail={"phase": "check_runtime", "language": language},
+                )
             command = [node_bin, "-e", _JS_RUNNER]
 
         # 一次性工作目录：用户代码里的相对路径落在这里，而不是项目根目录。
@@ -226,8 +231,22 @@ class CodeExecutor(NodeExecutor):
 
             try:
                 proc = await asyncio.create_subprocess_exec(*command, **spawn_kwargs)
+            except NotImplementedError as exc:
+                # uvicorn --reload 在 Windows 下使用 SelectorEventLoop，不支持异步子进程。
+                # 该异常没有消息，必须转成用户能看懂、能行动的原因。
+                raise ClassifiedError(
+                    ErrorCode.CODE_RUNTIME_ERROR,
+                    "代码还没有开始运行：后端当前以热重载模式（--reload）启动，Windows 下无法执行代码节点",
+                    suggestion="这是运行环境的配置限制，与代码逻辑无关：请去掉 --reload 重启后端服务，再重新试运行。",
+                    detail={"phase": "spawn_subprocess", "language": language},
+                ) from exc
             except OSError as exc:
-                raise RuntimeError(f"代码沙箱进程启动失败：{exc}") from exc
+                raise ClassifiedError(
+                    ErrorCode.CODE_RUNTIME_ERROR,
+                    f"无法启动代码运行进程：{exc}",
+                    suggestion="检查运行后端的机器上 Python / Node.js 环境是否可用，以及磁盘、内存是否充足。",
+                    detail={"phase": "spawn_subprocess", "language": language},
+                ) from exc
 
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(
@@ -245,7 +264,7 @@ class CodeExecutor(NodeExecutor):
         parsed = _parse_result(stdout)
         if parsed is None:
             detail = stderr.strip()[:500] or "无输出"
-            raise RuntimeError(f"代码沙箱异常退出（exit={proc.returncode}）：{detail}")
+            raise RuntimeError(f"代码运行进程异常退出（退出码 {proc.returncode}）：{detail}")
 
         ok, result, error = parsed
         if not ok:
@@ -293,7 +312,11 @@ def _ensure_serializable(result: Any) -> dict[str, Any]:
     try:
         return json.loads(json.dumps(result, ensure_ascii=False, default=str))
     except (TypeError, ValueError) as exc:
-        raise RuntimeError(f"代码返回值无法序列化为 JSON：{exc}") from exc
+        raise ClassifiedError(
+            ErrorCode.CODE_OUTPUT_ERROR,
+            f"代码返回值无法转换为 JSON：{exc}",
+            suggestion="main(variables) 的返回值只能包含 JSON 支持的基础类型（字典/列表/数字/字符串/布尔/空值）；如有其他对象，请先转成基础类型。",
+        ) from exc
 
 
 def _apply_output_contract(

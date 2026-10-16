@@ -91,6 +91,13 @@ class WfWorkflow(Base):
     graph_dsl: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True, comment="草稿图 DSL")
     # 已发布版本号（0 = 从未发布）
     version: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default="0", comment="已发布版本号")
+    revision: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False, server_default="0",
+        comment=(
+            "草稿修订号：草稿被改一次 +1。前端保存时回传「我基于哪一版」，"
+            "对不上说明别处已改过（典型：另一个标签页拿着旧内容），后端拦下不让覆盖"
+        ),
+    )
     is_published: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False, server_default="0", comment="草稿是否已发布（草稿与发布图一致）"
     )

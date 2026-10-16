@@ -18,3 +18,5 @@ from app.models.workflow import (  # noqa: F401
 )
 from app.models.tenant import OrgUnit, Tenant, TenantMember, UserOrgUnit  # noqa: F401
 from app.models.kg_alignment import KgAlignmentCandidate  # noqa: F401
+from app.models.mcp import McpServer, RegisteredTool  # noqa: F401
+from app.models.skill_pack import SkillPack, SkillPackFile, SkillPackImport  # noqa: F401

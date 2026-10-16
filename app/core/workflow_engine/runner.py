@@ -404,11 +404,13 @@ async def test_node(
     data: dict[str, Any],
     inputs: dict[str, Any],
     *,
+    features: Optional[dict[str, Any]] = None,
     tenant_id: Optional[int] = None,
     user_id: Optional[int] = None,
     stream: bool = False,
 ) -> dict[str, Any]:
     from app.core.workflow_engine.dsl import GraphSpec, NodeSpec
+    from app.core.workflow_engine.executors.assigner import GLOBAL_NS
 
     try:
         executor = get_executor(node_type)
@@ -422,8 +424,22 @@ async def test_node(
         position={"x": 0, "y": 0},
         data=data,
     )
-    graph = GraphSpec(nodes={node.id: node}, edges=[], start_id=node.id, end_ids=[])
+    graph = GraphSpec(nodes={node.id: node}, edges=[], start_id=node.id, end_ids=[],
+                      features=features or {})
     pool = pool_from_inputs(inputs)
+    # 全局变量：试跑临时造的单节点图默认没有 features，赋值节点会因为「目标变量未声明」
+    # 必失败、引用 {{#_global.x#}} 的节点也会报「变量引用不存在」。这里按调用方传来的声明
+    # 把初始值灌进 _global 命名空间，口径与整图运行的 engine._init_global_variables 一致
+    # （只认 {name, value} 齐全的条目；脏数据静默跳过，不因此让试跑失败）。
+    declared = (features or {}).get("global_variables")
+    if isinstance(declared, list):
+        globals_map = {
+            str(item["name"]): item.get("value")
+            for item in declared
+            if isinstance(item, dict) and item.get("name")
+        }
+        if globals_map:
+            pool.set_node_outputs(GLOBAL_NS, globals_map)
     deltas: list[str] = []
 
     ctx = NodeExecutionContext(

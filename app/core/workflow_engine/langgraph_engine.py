@@ -20,7 +20,7 @@ from typing import Annotated, Any, Callable, Optional, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.core.workflow_engine.dsl import GraphSpec, NodeSpec
-from app.core.workflow_engine.errors import NON_RETRYABLE_CODES, classify
+from app.core.workflow_engine.errors import NON_RETRYABLE_CODES, classify, format_node_failure
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
@@ -232,7 +232,7 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
                         # 失败（含不可重试）：统一在下面按 continue_on_error 分流
                         result = None
                         break
-                    s.add_log(runtime, "warn", f"第 {attempt} 次尝试失败 [{info.code}]：{info.message}")
+                    s.add_log(runtime, "warn", f"第 {attempt} 次尝试失败：{info.message}")
 
         # 成功 / 失败分流（与 GraphEngine._loop 的任务回调等价）
         if last_exc is not None and result is None:
@@ -240,7 +240,7 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
             s.status = FAILED
             s.apply_error(info)
             s.inputs_snapshot = _truncate_pool_snapshot(runtime.pool)
-            s.add_log(runtime, "error", f"执行失败 [{info.code}]：{info.message}", info.detail)
+            s.add_log(runtime, "error", f"执行失败：{info.message}", info.detail)
             runtime._emit(WorkflowEventType.NODE_COMPLETED, {
                 "run_id": runtime.run_id, **s.to_payload(),
             })
@@ -249,7 +249,7 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
                     node_id,
                     s.title,
                     info,
-                    f"节点 {s.title}({node_id}) 执行失败 [{info.code}]：{info.message}",
+                    format_node_failure(s.title, info),
                 )
             # 容错放行：标记失败节点，让下游引用解析成空值（审计 A1）
             s.outputs = {}

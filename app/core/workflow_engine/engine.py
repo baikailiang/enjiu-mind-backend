@@ -15,7 +15,7 @@ import time
 from typing import Any, Callable, Optional
 
 from app.core.workflow_engine.dsl import EdgeSpec, GraphSpec
-from app.core.workflow_engine.errors import ErrorInfo, NON_RETRYABLE_CODES, classify
+from app.core.workflow_engine.errors import ErrorInfo, NON_RETRYABLE_CODES, classify, format_node_failure
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
@@ -259,14 +259,14 @@ class GraphEngine:
                     state.apply_error(info)
                     # 失败时快照变量池（截断），回答"因何种入参失败"
                     state.inputs_snapshot = _truncate_pool_snapshot(self.pool)
-                    state.add_log(self, "error", f"执行失败 [{info.code}]：{info.message}", info.detail)
+                    state.add_log(self, "error", f"执行失败：{info.message}", info.detail)
                     self._emit(WorkflowEventType.NODE_COMPLETED, {
                         "run_id": self.run_id,
                         **state.to_payload(),
                     })
                     if self.graph.node(node_id).data.get("continue_on_error") is not True:
                         self._abort_reason = "node_failed"
-                        self.result.error = f"节点 {state.title}({node_id}) 执行失败 [{info.code}]：{info.message}"
+                        self.result.error = format_node_failure(state.title, info)
                         self.result.error_node_id = node_id
                         self.result.error_code = info.code
                         await self._cancel_running()

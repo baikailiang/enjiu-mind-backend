@@ -539,6 +539,28 @@ class Settings(BaseSettings):
     def CORS_ORIGINS_LIST(self) -> List[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 
+    # ── 技能包（Skill Packs）────────────────────────────────────────────
+    # 技能包本体存对象存储（复用上面的 STORAGE_* 配置，生产为 MinIO）；这里只管
+    # 策略与限额。脚本执行分两层（见 docs/skill-pack-design.md 第 11 节）：
+    #   ① 全局总闸 = 本节的 SKILL_SCRIPT_ENABLED（部署级，像 code 节点的开关）；
+    #   ② 技能包级开关 = skill_packs.scripts_enabled（数据库字段 + 页面开关，默认关）。
+
+    #: 全局总闸：高安全部署可整体关掉「执行技能包里的脚本」。
+    SKILL_SCRIPT_ENABLED: bool = True
+    #: 单个技能包压缩包大小上限（字节），默认 50MB。
+    SKILL_PACK_MAX_BYTES: int = 50 * 1024 * 1024
+    #: 包内单个文件大小上限（字节），默认 10MB。
+    SKILL_PACK_MAX_FILE_BYTES: int = 10 * 1024 * 1024
+    #: git 克隆超时（秒）。
+    SKILL_GIT_TIMEOUT_SECONDS: int = 60
+    #: skills.sh 市场基址；搜索走 `GET {base}/api/search?q=`。
+    SKILL_MARKET_BASE_URL: str = "https://skills.sh"
+    #: 市场/网络请求超时（秒）。
+    SKILL_MARKET_TIMEOUT_SECONDS: int = 20
+    #: 「从示例 / 录音反推技能包」用的大模型 id（模型中心的深度思考模型）；
+    #: 留 0 表示用模型中心的默认记录。
+    SKILL_DRAFT_MODEL_ID: int = 0
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -264,6 +264,8 @@ def classify(exc: BaseException, node_type: str = "") -> ErrorInfo:
     # ---------- 代码节点 ----------
     if node_type == "code" and isinstance(exc, RuntimeError):
         text = str(exc)
+        if not text:
+            text = f"{type(exc).__name__}（该异常没有提供错误描述，请展开堆栈定位）"
         if text.startswith("沙箱") or "退出" in text or "沙箱异常" in text:
             return ErrorInfo(
                 code=ErrorCode.CODE_RUNTIME_ERROR,
@@ -353,3 +355,14 @@ def node_default_suggestion(node_type: str) -> str:
         "code": "检查 main(variables) 逻辑与输入变量映射。",
         "http_request": "检查 URL/参数/超时设置。",
     }.get(node_type, "")
+
+
+def format_node_failure(title: str, info: ErrorInfo) -> str:
+    """运行级失败正文（GraphEngine 与 LangGraphEngine 共用，避免双引擎文案漂移）。
+
+    正文只写用户能看懂的信息：节点标题（画布上显示的名字）+ 失败原因。
+    错误码走 error_code 字段、节点定位走 error_node_id 字段，都不拼进正文 ——
+    CODE_RUNTIME_ERROR 是开发者查文档用的机器码，code_1 这类图内 ID 画布上
+    根本不显示，用户拿着它在画布上找不到节点。
+    """
+    return f"节点「{title}」执行失败：{info.message}"

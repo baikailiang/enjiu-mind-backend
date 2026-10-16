@@ -684,6 +684,77 @@ def test_single_node_classifier_missing_classes(alice_env):
 
 
 # ============================================================
+# 10b. 单节点试跑：带上全局变量声明（features）
+# ============================================================
+def test_single_node_test_carries_global_variables(alice_env):
+    """试跑时把图级 features 带上来，赋值节点与 `{{#_global.x#}}` 才能正常工作。
+
+    试跑是后端**临时造一张单节点图**跑的，不带声明的话：赋值节点必失败（目标变量未声明）、
+    引用全局变量也会报「变量引用不存在」—— 而这两件事在整图运行里都是好的，用户会以为是
+    自己配错了。这里锁三条：带声明能跑通、引用能取值、**不传时维持原行为**（老客户端兼容）。
+    """
+    from tests.workflow.conftest import login_as
+
+    login_as(alice_env, 1)
+    features = {"global_variables": [{"name": "counter", "type": "number", "value": 10}]}
+
+    # ① 赋值节点：带声明 → 跑通，并按声明类型强转（10 + 5）
+    resp = alice_env.client.post("/workflows/nodes/test", json={
+        "node_type": "variable_assigner",
+        "data": {"target": "counter", "action": "append", "value": 5},
+        "inputs": {},
+        "features": features,
+    })
+    body = resp.json()
+    assert body["status"] == "succeeded", body
+    assert body["outputs"] == {"value": 15}
+
+    # ② 引用全局变量：end 节点的输出走变量池解析，能取到声明的初始值
+    resp2 = alice_env.client.post("/workflows/nodes/test", json={
+        "node_type": "end",
+        "data": {"outputs": [{"name": "counter", "value": "{{#_global.counter#}}"}]},
+        "inputs": {},
+        "features": features,
+    })
+    body2 = resp2.json()
+    assert body2["status"] == "succeeded", body2
+    assert body2["outputs"] == {"counter": 10}
+
+    # ③ 不带声明：维持改动前的行为（赋值节点报目标变量未声明）
+    resp3 = alice_env.client.post("/workflows/nodes/test", json={
+        "node_type": "variable_assigner",
+        "data": {"target": "counter", "action": "append", "value": 5},
+        "inputs": {},
+    })
+    body3 = resp3.json()
+    assert body3["status"] == "failed"
+    assert body3["error_code"] == "VARIABLE_ASSIGN_TARGET_NOT_DECLARED"
+
+
+def test_single_node_test_tolerates_dirty_features(alice_env):
+    """features 里塞脏数据不能让试跑崩 —— 与整图运行同一口径（认不出来的当没有）。"""
+    from tests.workflow.conftest import login_as
+
+    login_as(alice_env, 1)
+    resp = alice_env.client.post("/workflows/nodes/test", json={
+        "node_type": "template",
+        "data": {"template": "hi", "variables": []},
+        "inputs": {},
+        # global_variables 不是列表 / 条目缺 name：都要静默跳过
+        "features": {"global_variables": "not-a-list", "other": 1},
+    })
+    assert resp.json()["status"] == "succeeded"
+
+    resp2 = alice_env.client.post("/workflows/nodes/test", json={
+        "node_type": "template",
+        "data": {"template": "hi", "variables": []},
+        "inputs": {},
+        "features": {"global_variables": [{"type": "number"}, None, "x"]},
+    })
+    assert resp2.json()["status"] == "succeeded"
+
+
+# ============================================================
 # 11. 节点清单完备性
 # ============================================================
 def test_node_registry_has_17_types():

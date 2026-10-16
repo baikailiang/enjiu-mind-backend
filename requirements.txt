@@ -98,3 +98,11 @@ minio>=7.2.0  # MinIO/S3 存储驱动 SDK（app/services/storage/minio_s3）。�
 
 # 全局宏观图谱引擎（Global GraphRAG）：L2 归一化 + MiniBatchKMeans 流式聚类
 scikit-learn>=1.3
+
+# ── MCP（Model Context Protocol）────────────────────────────────
+# 官方 Python SDK：作为「工具来源」接入外部 MCP 服务器（app/services/mcp_client）。
+# 属**惰性导入**——未安装时服务照常启动，只有用 MCP 功能时才提示安装。
+# ⚠️ 必须钉版本：写成 >=1.2.0 会解析到 mcp 2.x，把底座顶翻
+# （pydantic 2.7.4→2.14.1、starlette 0.37.2→1.8.0）。
+# 1.10.1 与当前 pydantic 2.7.4 / starlette 0.37.2 / uvicorn 0.30.1 全部兼容。
+mcp==1.10.1

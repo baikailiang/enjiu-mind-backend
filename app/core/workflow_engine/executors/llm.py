@@ -436,6 +436,23 @@ class LlmExecutor(NodeExecutor):
         timeout = _clamp_timeout(ctx.get("timeout"))
         want_stream = ctx.stream_enabled and ctx.get("stream", True) is not False
 
+        # 「输出给最终用户」：生成过程中的增量同时推给 answer 通道（给最终用户看的流）。
+        #
+        # 为什么只有 LLM 节点能做到**真**流式：answer / end 节点都在上游跑完之后才执行，
+        # 手里只有完整文本，只能切块「假装」逐字（首字延迟 = 整个生成时间）。只有这里
+        # 拿得到模型真实的 token 流，所以首字延迟就是模型的第一个 token。
+        #
+        # 注意：下面各条厂商链路（通用 OpenAI 兼容 / dashscope / zhipu / volces）在
+        # **非流式**时也会拿完整文本调一次 emit_delta，所以这里不需要再补一次兜底 ——
+        # 关掉「流式输出」只是变成「一次性推完整文本」。
+        reply_to_user = ctx.get("reply_to_user") is True
+
+        def _emit_delta(text_chunk: str) -> None:
+            ctx.emit_delta(text_chunk)  # 画布节点卡片（调试用）
+            if reply_to_user:
+                # emit_event 由引擎补上 run_id / node_id，多个 LLM 节点时调用方可据此区分
+                ctx.emit_event("answer", {"chunk": text_chunk})
+
         text, usage, finish_reason = await chat_completion(
             cfg,
             messages,
@@ -443,8 +460,9 @@ class LlmExecutor(NodeExecutor):
             max_tokens=int(max_tokens) if max_tokens else None,
             timeout=timeout,
             stream=want_stream,
-            emit_delta=ctx.emit_delta,
+            emit_delta=_emit_delta,
         )
+
         return NodeExecutionResult(
             outputs={
                 "text": text,
@@ -457,6 +475,7 @@ class LlmExecutor(NodeExecutor):
                 "model": cfg.model,
                 "provider": cfg.provider,
                 "stream": want_stream,
+                "reply_to_user": reply_to_user,
                 "temperature": temperature,
             },
             usage=usage,
