@@ -27,7 +27,6 @@ from app.core.workflow_engine.executors import (
     IterationExecutor,
     ToolCallExecutor,
 )
-from app.core.workflow_engine.executors.answer import _split_chunks
 from app.core.workflow_engine.executors.base import NodeExecutionContext, NodeExecutionResult
 from app.core.workflow_engine.executors.http import merge_url_params, normalize_key_values
 from app.core.workflow_engine.variables import VariablePool
@@ -35,43 +34,39 @@ from tests.workflow.conftest import LINEAR_GRAPH, login_as
 from tests.workflow.test_executors import build_ctx, build_node
 
 # ============================================================
-# 1. answer 节点：流式分块不丢字
+# 1. answer 节点：模板渲染 + 整段推送（假流式分块已移除）
 # ============================================================
-def test_split_chunks_never_loses_characters():
-    """分块是纯切分：拼回来必须与原文逐字相等（含无空白的中文长句）。"""
-    for text in [
-        "",
-        "短",
-        "这是一段没有任何空格的中文回答内容，用来模拟真实的模型输出。" * 8,
-        "a b c " * 100,
-        "混合 mixed 文本\u3000全角空格\n换行\t制表",
-        "x" * 500,
-    ]:
-        chunks = _split_chunks(text)
-        assert "".join(chunks) == text, f"分块丢字：{text[:40]!r}"
-
-
-def test_split_chunks_respects_size_and_prefers_whitespace():
-    chunks = _split_chunks("hello world " * 20, size=12)
-    assert all(len(c) <= 12 for c in chunks)
-    # 能在空白处断开时不留半截单词
-    assert any(c.endswith(" ") for c in chunks[:-1])
-
-
 @pytest.mark.asyncio
-async def test_answer_node_streams_full_chinese_text():
-    """回归：240 字无空格中文，流式块拼起来必须等于全文（旧实现只推最后 48 字）。"""
+async def test_answer_node_renders_whole_text_without_truncation():
+    """长中文回答必须完整输出，不能被切块逻辑截断。
+
+    背景：这里原先测的是 `_split_chunks`（把文本切块、逐块推 answer 事件）。那套
+    假流式已按设计移除（见提交 727b549：切块推送与 LLM 节点的真流式重复，而且旧正则
+    会把「没有空白的中文长句」前面的内容整段丢掉）。函数删了、测试没跟着删，导致
+    整个 tests/workflow 收集失败 —— 所以改成锁**当前契约**：渲染完整文本、整段推一次。
+    """
     text = "这是一段没有任何空格的中文回答内容，用来模拟真实的模型输出。" * 8
     node = build_node("ans", "answer", {"answer": text, "stream": True})
     ctx = build_ctx(node, stream=True)
-    answers: list[str] = []
-    ctx.emit_event = lambda _type, payload: answers.append(str(payload.get("chunk", "")))  # type: ignore[method-assign]
 
     result = await AnswerExecutor().execute(ctx)
 
     assert result.outputs["answer"] == text
-    assert "".join(answers) == text
+    assert len(result.outputs["answer"]) == len(text)
+    # 整段推一次（画布卡片预览），不再切块 —— 但一个字都不能少
     assert "".join(ctx._deltas) == text  # type: ignore[attr-defined]
+
+
+@pytest.mark.asyncio
+async def test_answer_node_resolves_variable_refs():
+    pool = VariablePool()
+    pool.set_node_outputs("llm_1", {"text": "已经发货了"})
+    node = build_node("ans", "answer", {"answer": "订单状态：{{#llm_1.text#}}"})
+    ctx = build_ctx(node, pool=pool)
+
+    result = await AnswerExecutor().execute(ctx)
+
+    assert result.outputs["answer"] == "订单状态：已经发货了"
 
 
 # ============================================================

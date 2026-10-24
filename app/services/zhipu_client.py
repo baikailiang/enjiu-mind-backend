@@ -29,7 +29,9 @@
 import base64
 import logging
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
+
+from app.services import endpoint_router
 
 log = logging.getLogger(__name__)
 
@@ -37,10 +39,14 @@ log = logging.getLogger(__name__)
 def is_zhipu_base(api_base: Optional[str]) -> bool:
     """这段地址是不是智谱（BigModel）服务。
 
-    智谱只有一套 OpenAI 兼容端点（open.bigmodel.cn/api/paas/v4），所以这里按
-    域名判断即可；不是 open.bigmodel.cn 的地址不受影响。
+    智谱只有一套 OpenAI 兼容端点（open.bigmodel.cn/api/paas/v4），所以按域名
+    判断即可；不是 bigmodel.cn 的地址不受影响。
+
+    判据与阿里云 / 火山统一在 `endpoint_router.classify`：用 `urlsplit` 取
+    hostname 做等值 / 后缀匹配，不用子串 —— 子串会把
+    `http://gw.internal/open.bigmodel.cn/...` 这类路径也算成智谱。
     """
-    return bool(api_base) and "open.bigmodel.cn" in api_base
+    return endpoint_router.classify(api_base).kind == endpoint_router.KIND_ZHIPU
 
 
 def _client(api_key: str, api_base: str):
@@ -63,6 +69,34 @@ def _usage_dict(resp) -> dict:
     }
 
 
+def _collect_stream(
+    resp, emit_delta: Optional[Callable[[str], None]]
+) -> tuple[str, dict]:
+    """把智谱 SDK 的流式 chunk 收成 (全文, usage)。
+
+    chunk 与 OpenAI 同构：正文在 `choices[0].delta.content`；末块可能没有
+    choices、只带累计 usage。增量按需回调，供「逐字显示」的调用方使用。
+    """
+    parts: list[str] = []
+    usage: dict = {}
+    for chunk in resp:
+        # usage 通常只在末块出现，且可能与空 choices 一起返回
+        chunk_usage = _usage_dict(chunk)
+        if chunk_usage:
+            usage = chunk_usage
+
+        choices = getattr(chunk, "choices", None)
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        text = (getattr(delta, "content", "") or "") if delta is not None else ""
+        if text:
+            parts.append(text)
+            if emit_delta is not None:
+                emit_delta(text)
+    return "".join(parts), usage
+
+
 def text_generation(
     messages: list[dict],
     *,
@@ -71,9 +105,15 @@ def text_generation(
     api_base: str,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    stream: bool = False,
+    emit_delta: Optional[Callable[[str], None]] = None,
     extra_body: Optional[dict] = None,
 ) -> tuple[str, dict]:
-    """文本生成（深度思考 / 对话）：一次性非流式，返回 (text, usage)。
+    """文本生成（深度思考 / 对话）：返回 (text, usage)。
+
+    默认非流式：一次性调用、一次性返回。`stream=True` 时遍历 SDK 的 chunk，
+    逐段回调 `emit_delta`，同时仍返回拼好的全文 —— 两类调用方共用同一个入口，
+    不需要各自判断厂商能力。
 
     messages 直接沿用 OpenAI 兼容的 `[{role, content}]`，智谱端点与 SDK 都认。
 
@@ -81,7 +121,7 @@ def text_generation(
     `chat.completions.create(**kwargs)` —— 思考深度就走这里
     （`thinking` / `reasoning_effort`，见 thinking_params.thinking_body）。
     """
-    kwargs: dict = {"model": model, "messages": messages, "stream": False}
+    kwargs: dict = {"model": model, "messages": messages, "stream": stream}
     if temperature is not None:
         kwargs["temperature"] = temperature
     if max_tokens:
@@ -90,6 +130,9 @@ def text_generation(
         # 放最后合并：与其它厂商「extra_body 覆盖默认值」的语义保持一致
         kwargs.update(extra_body)
     resp = _client(api_key, api_base).chat.completions.create(**kwargs)
+
+    if stream:
+        return _collect_stream(resp, emit_delta)
 
     choices = getattr(resp, "choices", None)
     if not choices:

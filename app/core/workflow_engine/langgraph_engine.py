@@ -20,7 +20,12 @@ from typing import Annotated, Any, Callable, Optional, TypedDict
 from langgraph.graph import END, START, StateGraph
 
 from app.core.workflow_engine.dsl import GraphSpec, NodeSpec
-from app.core.workflow_engine.errors import NON_RETRYABLE_CODES, classify, format_node_failure
+from app.core.workflow_engine.errors import (
+    NON_RETRYABLE_CODES,
+    absorb_usage,
+    classify,
+    format_node_failure,
+)
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
@@ -30,12 +35,14 @@ from app.core.workflow_engine.engine import (
     DEFAULT_NODE_TIMEOUT,
     FAILED,
     MAX_NODE_TIMEOUT,
+    NODE_TYPE_DEFAULT_TIMEOUT,
     PENDING,
     RUNNING,
     SKIPPED,
     NodeState,
     RunResult,
     _truncate_pool_snapshot,
+    engine_wait_timeout,
 )
 
 
@@ -73,9 +80,11 @@ class _Runtime:
         run_id: str,
         tenant_id: Optional[int],
         user_id: Optional[int],
+        workflow_id: Optional[int],
         stream: bool,
         max_concurrency: int,
         on_event: Optional[Callable[[WorkflowEvent], None]],
+        conversation_history: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.graph = graph
         self.inputs = dict(inputs or {})
@@ -83,7 +92,10 @@ class _Runtime:
         self.tenant_id = tenant_id
         # 发起这次运行的人（见 NodeExecutionContext.user_id）
         self.user_id = user_id
+        # 上传资产 (document / image) 的 tenant + workflow 复核依据
+        self.workflow_id = workflow_id
         self.stream = stream
+        self.conversation_history = list(conversation_history or [])
         self._on_event = on_event
         self.semaphore = asyncio.Semaphore(max(1, min(max_concurrency, 50)))
 
@@ -189,10 +201,12 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
             run_id=runtime.run_id,
             tenant_id=runtime.tenant_id,
             user_id=runtime.user_id,
+            workflow_id=runtime.workflow_id,
             node=node,
             graph=runtime.graph,
             pool=runtime.pool,
             inputs=runtime.inputs if node.type == "start" else {},
+            conversation_history=runtime.conversation_history,
             emit_delta=emit_delta,
             stream_enabled=runtime.stream,
             emit_log=emit_log,
@@ -215,7 +229,9 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
                     s.add_log(runtime, "warn", f"第 {attempt} 次尝试（重试 {attempt - 1}/{max_retries}）")
                     await asyncio.sleep(min(0.5 * (attempt - 1), 2.0))
                 try:
-                    result = await asyncio.wait_for(executor.execute(ctx), timeout=timeout)
+                    result = await asyncio.wait_for(
+                        executor.execute(ctx), timeout=engine_wait_timeout(node, timeout)
+                    )
                     if attempt > 1:
                         s.add_log(runtime, "info", f"第 {attempt} 次尝试成功，总耗时 {time.monotonic() - t0:.3f}s")
                     s.elapsed = time.monotonic() - t0
@@ -225,6 +241,8 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
                 except BaseException as exc:  # noqa: BLE001
                     s.elapsed = time.monotonic() - t0
                     last_exc = exc
+                    # 失败前已发生的 token 用量照样记（缺陷 D5）；重试时累加
+                    absorb_usage(s, exc)
                     info = classify(exc, node.type)
                     if info.code in NON_RETRYABLE_CODES or attempt > max_retries:
                         if attempt <= max_retries:
@@ -303,10 +321,12 @@ def _gate_router(runtime: _Runtime, node_id: str, incoming_count: int):
 
 
 def _node_timeout(node: NodeSpec) -> float:
+    default = NODE_TYPE_DEFAULT_TIMEOUT.get(node.type, DEFAULT_NODE_TIMEOUT)
+    field = "parse_timeout" if node.type == "document_extractor" else "timeout"
     try:
-        t = float(node.data.get("timeout"))
+        t = float(node.data.get(field))
     except (TypeError, ValueError):
-        return DEFAULT_NODE_TIMEOUT
+        return default
     return max(1.0, min(t, MAX_NODE_TIMEOUT))
 
 
@@ -386,9 +406,11 @@ class LangGraphEngine:
         run_id: str = "debug",
         tenant_id: Optional[int] = None,
         user_id: Optional[int] = None,
+        workflow_id: Optional[int] = None,
         on_event: Optional[Callable[[WorkflowEvent], None]] = None,
         max_concurrency: int = 10,
         stream: bool = False,
+        conversation_history: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.graph = graph
         self.rt = _Runtime(
@@ -397,9 +419,11 @@ class LangGraphEngine:
             run_id=run_id,
             tenant_id=tenant_id,
             user_id=user_id,
+            workflow_id=workflow_id,
             stream=stream,
             max_concurrency=max_concurrency,
             on_event=on_event,
+            conversation_history=conversation_history,
         )
         # 迭代节点的子图也走 LangGraph（构造签名一致，直接注入本类即可）
         self.rt.engine_factory = LangGraphEngine

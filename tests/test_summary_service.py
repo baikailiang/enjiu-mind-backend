@@ -118,7 +118,7 @@ def test_summary_temperature_is_conservative():
 # ═══════════════════════════ summarize_document ════════════════════════════
 
 
-def _stub_llm(monkeypatch, reply_or_exc):
+def _stub_llm(monkeypatch, reply_or_exc, *, vendor="zhipu", model="glm-4"):
     """打桩模型解析与同步调用；record 收集实际送出的 messages。"""
     from app.core.workflow_engine.executors.llm import LlmConfig
 
@@ -126,11 +126,14 @@ def _stub_llm(monkeypatch, reply_or_exc):
 
     monkeypatch.setattr(
         "app.services.rag_chat_service.resolve_chat_llm",
-        lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"),
+        lambda db, *a, **kw: LlmConfig(vendor, model, "https://x", "k"),
     )
 
-    def fake_chat(messages, *, api_base, api_key, model):
+    def fake_chat(messages, *, api_base, api_key, model, extra_body=None):
+        # extra_body 是「关掉深度思考」那条链路用的厂商参数，桩签名要跟着
+        # chat_text 走，否则一加参数这里就 TypeError
         record["messages"] = messages
+        record["extra_body"] = extra_body
         if isinstance(reply_or_exc, Exception):
             raise reply_or_exc
         return reply_or_exc
@@ -255,6 +258,95 @@ def test_summarize_document_skips_empty_markdown():
         None, task_id="t8", filename="f.pdf", markdown="   "
     )
     assert outcome.status == summary_service.SUMMARY_STATUS_SKIPPED
+
+
+# ── 概览生成必须关掉思考：按厂商/模型发各自的参数 ──────────────────────────
+#
+# 用户可能选任意一家任意模型，所以这里逐个厂商钉住「实际发出去的参数」。
+# 关闭不了的模型（强制思考 / 没有该参数）退化为厂商表里的最低档或空参数，
+# 不能因为「关不掉」就报错或整份概览失败。
+@pytest.mark.parametrize(
+    "vendor,model,expected",
+    [
+        # 阿里云 / 硅基流动：enable_thinking 开关
+        ("qwen", "qwen3.8-max", {"enable_thinking": False}),
+        ("siliconflow", "Qwen/Qwen3-8B", {"enable_thinking": False}),
+        # 智谱：按模型分三档，glm-5.3 关不掉、glm-4.7 强制思考
+        ("zhipu", "glm-5.2", {"thinking": {"type": "disabled"}}),
+        ("zhipu", "glm-5", {"thinking": {"type": "disabled"}}),
+        ("zhipu", "glm-5.3", {"thinking": {"type": "enabled"}, "reasoning_effort": "low"}),
+        ("zhipu", "glm-4.7", {"thinking": {"type": "enabled"}}),
+        # 火山 / DeepSeek：thinking.type
+        ("doubao", "doubao-seed-1.6", {"thinking": {"type": "disabled"}}),
+        ("deepseek", "deepseek-v3.2", {"thinking": {"type": "disabled"}}),
+        # Kimi：k3 只认顶层 reasoning_effort，k2.7-code 什么都不发
+        ("moonshot", "kimi-k3", {"reasoning_effort": "low"}),
+        ("moonshot", "kimi-k2.7-code", {}),
+        ("moonshot", "kimi-k2.6", {"thinking": {"type": "disabled"}}),
+        # MiniMax / 百度：只有登记过的模型能调，其余返回空（沿用厂商默认）
+        ("minimax", "minimax-m3.1", {"reasoning_effort": "low"}),
+        ("minimax", "minimax-m2", {}),
+        ("baidu", "ernie-5.1", {"thinking": {"type": "disabled"}}),
+        ("baidu", "ernie-4.5-turbo", {"thinking": {"type": "disabled"}}),
+        ("baidu", "ernie-4.0", {}),
+        # 混元：hy3 带强度，其余只有开关
+        ("hunyuan", "hy3", {"thinking": {"type": "disabled"}}),
+        ("hunyuan", "hy4-preview", {"thinking": {"type": "disabled"}}),
+    ],
+)
+def test_summarize_document_disables_thinking_per_vendor(monkeypatch, vendor, model, expected):
+    record = _stub_llm(monkeypatch, _OK_REPLY, vendor=vendor, model=model)
+    outcome, _, _ = summary_service.summarize_document(
+        None, task_id="tv", filename="f.pdf", markdown="正文"
+    )
+    assert outcome.status == summary_service.SUMMARY_STATUS_BUILT
+    assert record["extra_body"] == expected
+
+
+def test_summarize_document_drops_thinking_params_when_rejected(monkeypatch):
+    """参数被上游拒收（如 GLM 挂在阿里云兼容端点）时，摘掉参数重试仍能出概览。"""
+    from app.core.workflow_engine.executors.llm import LlmConfig
+
+    monkeypatch.setattr(
+        "app.services.rag_chat_service.resolve_chat_llm",
+        lambda db, *a, **kw: LlmConfig("qwen", "glm-5.3", "https://x", "k"),
+    )
+    seen: list = []
+
+    def fake_chat(messages, *, api_base, api_key, model, extra_body=None):
+        seen.append(extra_body)
+        if len(seen) == 1:
+            raise RuntimeError("总结模型返回 400：enable_thinking is not supported")
+        return _OK_REPLY
+
+    monkeypatch.setattr(summary_service, "chat_text", fake_chat)
+    monkeypatch.setattr(settings, "SUMMARY_MAX_RETRIES", 1)
+    monkeypatch.setattr(summary_service.time, "sleep", lambda s: None)
+
+    outcome, overview, _ = summary_service.summarize_document(
+        None, task_id="t9", filename="f.pdf", markdown="正文"
+    )
+    assert outcome.status == summary_service.SUMMARY_STATUS_BUILT
+    assert overview == "本课程讲解数据结构基础。"
+    # 第一次按厂商参数发，第二次不带参数
+    assert seen == [{"enable_thinking": False}, None]
+
+
+def test_summarize_document_keeps_params_on_parse_error(monkeypatch):
+    """只是输出不是 JSON（解析失败）时不该把思考参数丢掉，下一轮仍带同样的参数。"""
+    replies = iter(["不是 JSON", _OK_REPLY])
+    record = _stub_llm(monkeypatch, None, vendor="deepseek", model="deepseek-v3.2")
+    monkeypatch.setattr(
+        summary_service, "chat_text",
+        lambda messages, **kw: (record.update(extra_body=kw.get("extra_body")), next(replies))[1],
+    )
+    monkeypatch.setattr(settings, "SUMMARY_MAX_RETRIES", 1)
+    monkeypatch.setattr(summary_service.time, "sleep", lambda s: None)
+    outcome, _, _ = summary_service.summarize_document(
+        None, task_id="t10", filename="f.pdf", markdown="正文"
+    )
+    assert outcome.status == summary_service.SUMMARY_STATUS_BUILT
+    assert record["extra_body"] == {"thinking": {"type": "disabled"}}
 
 
 # ═══════════════════════════ 按需产物的输出清洗 ════════════════════════════

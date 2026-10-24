@@ -78,6 +78,28 @@ class Settings(BaseSettings):
     # 关掉后 code 节点会在校验阶段被拒绝，已存在的工作流运行时会得到可读错误。
     WORKFLOW_CODE_NODE_ENABLED: bool = True
 
+    # ── OpenSandbox 隔离执行 ──────────────────────────────────────────────
+    # code 节点与技能包脚本都通过 OpenSandbox 执行；没有配置 API Key 时，
+    # code 节点默认 fail-closed，不再回退到本机子进程。仅在本地开发时可显式
+    # 把 CODE_EXECUTION_BACKEND 设为 local。
+    # 生产环境务必把 OPENSANDBOX_API_KEY 放在环境变量/密钥管理系统里，不要入库。
+    CODE_EXECUTION_BACKEND: str = "opensandbox"  # opensandbox / local / auto
+    OPENSANDBOX_DOMAIN: str = "127.0.0.1:8090"
+    OPENSANDBOX_PROTOCOL: str = "http"
+    OPENSANDBOX_API_KEY: str = ""
+    # 后端无法直连沙箱数据面时（如 Docker 在远端、K8s ingress），走 Server 代理。
+    OPENSANDBOX_USE_SERVER_PROXY: bool = True
+    OPENSANDBOX_IMAGE: str = "enjiu-sandbox-runtime:1"
+    OPENSANDBOX_CPU: str = "0.5"
+    OPENSANDBOX_MEMORY: str = "384Mi"
+    OPENSANDBOX_READY_TIMEOUT_SECONDS: int = 60
+    #: 沙箱 TTL 在节点超时的基础上额外留出的清理余量（秒）。
+    OPENSANDBOX_TTL_GRACE_SECONDS: int = 60
+    #: 单次执行 stdout/stderr 落回工作流的最大字符数。
+    OPENSANDBOX_MAX_OUTPUT_BYTES: int = 1024 * 1024
+    #: 技能包上传到沙箱的总大小上限（字节）。
+    OPENSANDBOX_MAX_UPLOAD_BYTES: int = 20 * 1024 * 1024
+
     # 工作流执行引擎：langgraph = LangGraph 调度器（默认）；native = 自研 asyncio DAG 调度器。
     # 两者对外接口与事件流等价（见 tests/workflow/test_langgraph_engine.py 的 parity 测试），
     # 该开关用于上线前灰度 / 回退。
@@ -103,6 +125,73 @@ class Settings(BaseSettings):
     # 与 WORKFLOW_MAX_CONCURRENT_RUNS 同理是**进程内**计数：多 worker 时实际
     # 放行量 ≈ 该值 × worker 数。
     WORKFLOW_RUN_RATE_LIMIT_PER_MINUTE: int = 60
+    # AI 编排会调用大模型并创建草稿，单独限流，避免一次连点烧掉大量 token。
+    WORKFLOW_COPILOT_RATE_LIMIT_PER_MINUTE: int = 10
+
+    # ── 工作流运行输入的用户上传资产 ──────────────────────────────────────
+    # 文档 / 图片先上传成短期资产，运行输入里只传资产描述（asset://id），
+    # 执行器再按 tenant + workflow 校验后从对象存储读取。这样运行请求体
+    # 仍是小 JSON，不会把 4MB 的 DSL 闸门顶开。
+    #: 单个上传文件上限（原始字节）。
+    WORKFLOW_INPUT_MAX_BYTES: int = 20 * 1024 * 1024
+    #: 上传接口的请求体上限（原始文件 + multipart 边界/字段开销）。
+    WORKFLOW_INPUT_MAX_REQUEST_BYTES: int = 22 * 1024 * 1024
+    #: 上传接口的限流：每 (租户, 用户) 每分钟次数。
+    WORKFLOW_INPUT_UPLOAD_RATE_LIMIT_PER_MINUTE: int = 30
+    #: 资产保留时长（小时）。运行中引用的资产必须在此之前使用；过期后
+    #: 内容接口与执行器都会拒绝，并由后台任务清理对象存储。
+    WORKFLOW_INPUT_ASSET_TTL_HOURS: int = 24
+    #: 图片解码后的像素上限（防 decompression bomb）。
+    WORKFLOW_INPUT_IMAGE_MAX_PIXELS: int = 40_000_000
+    #: 图片重新编码后的目标上限；超过则逐级缩小，仍超过就报错。
+    WORKFLOW_INPUT_IMAGE_OUTPUT_MAX_BYTES: int = 10 * 1024 * 1024
+    #: 单个节点一次可复制进 OpenSandbox 的输入文件数量 / 总字节上限。
+    #: 文件写入 /workspace/inputs/，变量里只保留元数据与沙箱内路径。
+    WORKFLOW_INPUT_SANDBOX_MAX_FILES: int = 10
+    WORKFLOW_INPUT_SANDBOX_MAX_BYTES: int = 20 * 1024 * 1024
+    #: DOCX 解压后的总大小 / 条目数上限（防 zip bomb；不解压到磁盘）。
+    WORKFLOW_INPUT_DOCX_MAX_UNCOMPRESSED_BYTES: int = 200 * 1024 * 1024
+    WORKFLOW_INPUT_DOCX_MAX_ENTRIES: int = 2000
+
+    # ── 钉钉 Stream 机器人通道（app/channels/dingtalk_worker）──────────────
+    # 单条钉钉消息运行工作流后等待最终结果的最长时间；超时会停止运行并回复超时提示。
+    DINGTALK_REPLY_TIMEOUT_SECONDS: int = 300
+    # 单条钉钉文本的字符上限，超出直接拒绝，避免把超长内容塞进工作流运行。
+    DINGTALK_MAX_INPUT_CHARS: int = 8000
+    # 回复给钉钉的最大字符数，超出截断（钉钉会话 webhook 对消息体有大小限制）。
+    DINGTALK_MAX_REPLY_CHARS: int = 15000
+    # AI 卡片流式推送的最小间隔（秒）；太频繁会触发钉钉卡片接口限流。
+    DINGTALK_CARD_UPDATE_INTERVAL_SECONDS: float = 1.5
+    # 通道进程扫描新配置 / 刷新状态的间隔（秒）。
+    DINGTALK_WORKER_POLL_SECONDS: float = 15.0
+    # 心跳超过这个秒数视为通道进程未运行（状态展示为 offline）。
+    DINGTALK_WORKER_STALE_SECONDS: int = 90
+
+    # ── 飞书 Channel 机器人通道（app/channels/feishu_worker）────────────────
+    # 单条飞书消息运行工作流后等待最终结果的最长时间；超时会停止运行并回复超时提示。
+    FEISHU_REPLY_TIMEOUT_SECONDS: int = 300
+    # 单条飞书文本的字符上限，超出直接拒绝。
+    FEISHU_MAX_INPUT_CHARS: int = 8000
+    # 回复给飞书的最大字符数，超出截断。
+    FEISHU_MAX_REPLY_CHARS: int = 15000
+    # 通道进程扫描新配置 / 刷新状态的间隔（秒）。
+    FEISHU_WORKER_POLL_SECONDS: float = 15.0
+    # 心跳超过这个秒数视为通道进程未运行（状态展示为 offline）。
+    FEISHU_WORKER_STALE_SECONDS: int = 90
+
+    # ── 扫码创建钉钉/飞书应用（锦上添花，可选）────────────────────────────
+    # 临时会话放 Redis，状态接口现场轮询平台；只影响扫码入口，不影响手动填写。
+    APP_CREDENTIAL_SESSION_TTL_SECONDS: int = 600
+    # 传给钉钉/飞书注册接口的来源标识。
+    APP_CREDENTIAL_REGISTRATION_SOURCE: str = "enjiu-mind"
+
+    # ── 工作流应用会话记忆（仅显式开启的 LLM 节点读取）──────────────────────
+    # 总开关：关闭后不再创建会话、不加载历史，行为与未上线记忆前一致。
+    WORKFLOW_LLM_HISTORY_ENABLED: bool = True
+    # 默认携带最近多少轮（一轮 = 用户 + 助手）；LLM 节点可单独覆盖。
+    WORKFLOW_LLM_HISTORY_TURNS: int = 6
+    # 历史总字符预算；超出后从最旧的一轮开始丢弃。
+    WORKFLOW_LLM_HISTORY_MAX_CHARS: int = 8000
 
     REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379
@@ -331,6 +420,19 @@ class Settings(BaseSettings):
     RAG_LLM_MODEL: str = ""
     RAG_MAX_TOKENS: int = 1024
     RAG_TIMEOUT: int = 120
+    # 混合检索：向量（dense）+ BM25（sparse）两路各召回这么多条，再按 RRF 融合。
+    # 关掉后仍按纯向量检索，行为与升级前一致
+    RAG_HYBRID_ENABLED: bool = True
+    RAG_HYBRID_CANDIDATE_K: int = 50
+    # 重排：可选的「锦上添花」环节。地址 / 模型留空即不启用；超时、非 2xx、
+    # 响应格式不对、分数非法等任何失败都回退到 RRF 融合顺序，绝不让检索报错
+    RAG_RERANK_ENABLED: bool = True
+    RAG_RERANK_API_URL: str = ""
+    RAG_RERANK_API_KEY: str = ""
+    RAG_RERANK_MODEL: str = ""
+    RAG_RERANK_TIMEOUT: float = 8.0
+    # 最多把多少条融合候选送去重排（最终仍只返回 top_k 条）
+    RAG_RERANK_TOP_N: int = 20
 
     # 原文档存储适配器（app/services/storage）：local=本地磁盘（默认零依赖），
     # minio=自建 MinIO/S3（私有化交付）。业务层只依赖 BaseStorage，切换无需改代码
@@ -356,6 +458,23 @@ class Settings(BaseSettings):
     # 智能问答（多模态 RAG 流式接口，见 app/services/rag_chat_service.py）
     # 注入 prompt 的历史轮数（一轮 = 一问一答，超出的旧轮次丢弃）
     RAG_CHAT_HISTORY_TURNS: int = 6
+    # prompt 总字符预算：先保证 system + 本轮资料 + 本轮问题，剩余空间才填历史
+    RAG_CHAT_PROMPT_MAX_CHARS: int = 16000
+    # 单条历史消息写入 prompt 时的截断长度
+    RAG_CHAT_HISTORY_MESSAGE_MAX_CHARS: int = 2000
+    # 首条问题生成会话标题时的截断长度
+    RAG_CHAT_TITLE_MAX_CHARS: int = 40
+    # 服务进程中断后，超过该分钟数仍为 streaming 的消息按失败对账
+    RAG_CHAT_STALE_STREAM_MINUTES: int = 10
+    # 多轮检索查询改写：off=关闭 / heuristic=疑似追问才改写 / always=有历史就改写
+    RAG_QUERY_REWRITE_MODE: str = "heuristic"
+    # 改写复用「深度思考」默认模型时首字延迟可达数秒，超时留足；失败只回退原问题
+    RAG_QUERY_REWRITE_TIMEOUT: float = 10.0
+    RAG_QUERY_REWRITE_MAX_TOKENS: int = 128
+    # 改写时参考最近多少轮有效问答
+    RAG_QUERY_REWRITE_MAX_TURNS: int = 3
+    # 可选的专用改写模型（模型中心 id）；0 表示复用作答模型
+    RAG_QUERY_REWRITE_MODEL_ID: int = 0
     # 引用源 snippet 的展示截断长度（字符）
     RAG_CHAT_SNIPPET_CHARS: int = 500
     # SSE 心跳间隔（秒）：LLM 首字延迟较久时保住中间代理不掐连接
@@ -557,6 +676,12 @@ class Settings(BaseSettings):
     SKILL_MARKET_BASE_URL: str = "https://skills.sh"
     #: 市场/网络请求超时（秒）。
     SKILL_MARKET_TIMEOUT_SECONDS: int = 20
+    #: SkillHub（skillhub.cn）市场基址。skillhub.cn 是纯前端站，数据都在这个 API 域名上：
+    #: 搜索走 `GET {base}/api/skills`，整包下载走 `GET {base}/api/v1/download`（302 到 COS zip）。
+    #: 留空表示关闭该来源。
+    SKILLHUB_BASE_URL: str = "https://api.skillhub.cn"
+    #: SkillHub 请求超时（秒）。比 skills.sh 宽松些：整包下载最大实测几百 KB，但冷启动偶发变慢。
+    SKILLHUB_TIMEOUT_SECONDS: int = 30
     #: 「从示例 / 录音反推技能包」用的大模型 id（模型中心的深度思考模型）；
     #: 留 0 表示用模型中心的默认记录。
     SKILL_DRAFT_MODEL_ID: int = 0

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import shutil
 import socket
@@ -195,6 +196,20 @@ def parse_skill_md(text: str) -> SkillManifest:
         allowed_tools=str(raw_meta.get("allowed-tools") or "").strip(),
         body=match.group(2) or "",
     )
+
+
+def strip_frontmatter(text: str) -> str:
+    """去掉正文开头已经存在的 YAML frontmatter，只留 Markdown 本体。
+
+    详情接口返回的 `body` 是**整份 SKILL.md**（含 frontmatter），编辑器会把它原样
+    提交回来；`SkillManifest.to_skill_md()` 又会在最前面写一段新的 frontmatter。
+    不剥离的话，每保存一次就多叠一段 `--- name: ... ---`。
+    """
+    content = (text or "").lstrip("\ufeff").replace("\r\n", "\n")
+    match = _FRONTMATTER_RE.match(content)
+    if not match:
+        return content
+    return (match.group(2) or "").lstrip("\n")
 
 
 def validate_manifest(manifest: SkillManifest, *, dir_name: Optional[str] = None) -> list[str]:
@@ -415,11 +430,23 @@ def clone_repo(url: str, *, ref: Optional[str] = None) -> Path:
         _assert_public_host(url)
 
     dest = Path(tempfile.mkdtemp(prefix="skill_git_"))
-    cmd = ["git", "clone", "--depth", "1", "--single-branch"]
+    git_exe = shutil.which("git")
+    cmd = [git_exe or "git", "clone", "--depth", "1", "--single-branch"]
     if ref:
         cmd += ["--branch", ref]
     cmd += [url, str(dest)]
-    env = {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "echo", "PATH": str(Path(shutil.which("git") or "git").parent)}
+    # 只**覆盖**必要项，其余继承当前进程环境。
+    # 早先这里只传 PATH / GIT_TERMINAL_PROMPT / GIT_ASKPASS 三个变量，等于把环境裁光：
+    # Windows 缺 SystemRoot 会让 git 无法解析域名（getaddrinfo 失败），
+    # 各平台缺 HTTP(S)_PROXY 则让需要代理的网络直接不通。
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_ASKPASS": "echo",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes",
+    }
+    if git_exe:
+        env["PATH"] = os.pathsep.join([str(Path(git_exe).parent), env.get("PATH", "")])
     try:
         proc = subprocess.run(
             cmd, capture_output=True, text=True,
@@ -460,21 +487,100 @@ def read_tree_files(root: Path) -> dict[str, bytes]:
     return files
 
 
+def _manifest_name_of(files: dict[str, bytes], md_path: str) -> str:
+    """取某个 SKILL.md frontmatter 里的 name（小写）；解析不了就返回空串。
+
+    这里吞掉异常是故意的：本函数只服务于「按名字挑目录」的二次匹配，
+    内容是否合法由后面的 analyze_pack 统一判定，不在挑选阶段抢答。
+    """
+    raw = files.get(md_path) or b""
+    try:
+        return parse_skill_md(raw.decode("utf-8", errors="replace")).name.strip().lower()
+    except Exception:  # noqa: BLE001 - 解析失败只影响匹配，不影响最终校验
+        return ""
+
+
+def _name_variants(name: str) -> list[str]:
+    """名字的「逐段去前缀」候选，从长到短。
+
+    skills.sh 的 skillId 常带 vendor/repo 前缀（`vercel-react-best-practices`），
+    而仓库目录往往只有后半段（`react-best-practices`）。按 `-` 逐段剥离并依次尝试，
+    保证「保留得越完整的候选越优先」。
+    """
+    parts = [p for p in name.replace("_", "-").split("-") if p]
+    return ["-".join(parts[i:]) for i in range(len(parts))]
+
+
 def select_skill_from_repo(files: dict[str, bytes], skill_name: Optional[str]) -> dict[str, bytes]:
-    """在仓库里挑出目标技能的目录（含 SKILL.md 的那一层）。"""
+    """在仓库里挑出目标技能的目录（含 SKILL.md 的那一层）。
+
+    匹配顺序（越靠前越可信）：
+
+    1. 目录名 == skill_name
+    2. frontmatter 的 `name` == skill_name —— skills.sh 的 skillId 就是它，
+       所以市场安装靠这一步对上，哪怕目录名被改写过（`react-best-practices`
+       的 frontmatter name 是 `vercel-react-best-practices`）
+    3. 逐段去掉 `-` 前缀后再比目录名 / frontmatter name
+    4. 互为后缀（`react` ⇄ `vercel-react`）
+    5. 仓库里只有一个 SKILL.md —— 没有歧义，直接用
+
+    都不中则**报错并列出可用目录**。早先这里是「匹配不上就回退到第一个
+    SKILL.md」，结果点 A 装成了 B（点 `vercel-react-best-practices`，
+    实际落库 `vercel-composition-patterns`），且界面还提示安装成功。
+    """
     md_paths = sorted(
         (p for p in files if PurePosixPath(p).name.lower() == SKILL_MD_NAME.lower()),
         key=lambda p: len(PurePosixPath(p).parts),
     )
     if not md_paths:
         raise SkillPackError("仓库里找不到 SKILL.md", code="SKILL_MD_MISSING")
-    chosen = md_paths[0]
-    if skill_name:
-        for p in md_paths:
-            parent = PurePosixPath(p).parent
-            if parent.name == skill_name:
-                chosen = p
-                break
+
+    want = (skill_name or "").strip().strip("/").lower()
+    if not want:
+        chosen = md_paths[0]
+    else:
+        dirs = {p: PurePosixPath(p).parent.name.lower() for p in md_paths}
+        fm_cache: dict[str, str] = {}
+
+        def fm(p: str) -> str:
+            if p not in fm_cache:
+                fm_cache[p] = _manifest_name_of(files, p)
+            return fm_cache[p]
+
+        def pick(pred) -> Optional[str]:
+            for path in md_paths:
+                if pred(path):
+                    return path
+            return None
+
+        chosen = pick(lambda p: dirs[p] == want)
+        if chosen is None:
+            chosen = pick(lambda p: fm(p) == want)
+        if chosen is None:
+            for cand in _name_variants(want)[1:]:
+                chosen = pick(lambda p, c=cand: dirs[p] == c)
+                if chosen is None:
+                    chosen = pick(lambda p, c=cand: fm(p) == c)
+                if chosen:
+                    break
+        if chosen is None:
+            for path in md_paths:
+                for cand in (dirs[path], fm(path)):
+                    if cand and (cand.endswith("-" + want) or want.endswith("-" + cand)):
+                        chosen = path
+                        break
+                if chosen:
+                    break
+        if chosen is None:
+            if len(md_paths) == 1:
+                chosen = md_paths[0]
+            else:
+                available = "、".join(sorted({d for d in dirs.values() if d}) or ["(仓库根目录)"])
+                raise SkillPackError(
+                    f"仓库里没有名为「{skill_name}」的技能；可用目录：{available}",
+                    code="SKILL_NOT_FOUND",
+                )
+
     root = PurePosixPath(chosen).parent
     prefix = "" if str(root) == "." else f"{root}/"
     return {
@@ -503,10 +609,10 @@ def search_market(query: str, *, limit: int = 20) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             continue
         source = str(item.get("topSource") or item.get("source") or "").strip()
+        # 上游只给 id/source/skillId/name/installs，没有描述，所以这里也不再造一个空字段
         out.append(
             {
                 "name": str(item.get("name") or ""),
-                "description": str(item.get("description") or ""),
                 "installs": int(item.get("installs") or 0),
                 "source": source,  # owner/repo
                 "install_url": f"https://github.com/{source}" if source else "",
@@ -586,10 +692,13 @@ def create_or_replace_pack(
     display_name: Optional[str] = None,
     expected_name: Optional[str] = None,
     replace: bool = False,
+    extra_metadata: Optional[dict[str, str]] = None,
 ) -> tuple[SkillPack, PackAnalysis]:
     """导入 / 自建的**统一落库入口**：体检 → 写存储 → 更新索引。
 
     校验不通过抛 SkillPackError（端点转 400）；同名且不允许覆盖抛 409 语义。
+    `extra_metadata` 用于并入**平台侧来源信息**（如 SkillHub 的授权要求），
+    与 SKILL.md 自带的 metadata 合并后一起写进 `metadata_json`。
     """
     if source_type not in SKILL_SOURCE_VALUES:
         raise SkillPackError(f"不支持的来源类型：{source_type}", code="SKILL_SOURCE_INVALID")
@@ -618,7 +727,9 @@ def create_or_replace_pack(
         pack.source_url = source_url[:500]
     pack.license = analysis.manifest.license
     pack.compatibility = analysis.manifest.compatibility
-    pack.metadata_json = json.dumps(analysis.manifest.metadata, ensure_ascii=False)
+    pack.metadata_json = json.dumps(
+        {**analysis.manifest.metadata, **(extra_metadata or {})}, ensure_ascii=False
+    )
     pack.allowed_tools = analysis.manifest.allowed_tools
     pack.status = SKILL_STATUS_PENDING
     # 重新导入 = 内容可能变了，脚本开关回到默认关（要开得管理员再确认一次）
@@ -668,14 +779,28 @@ _DRAFT_SYSTEM = (
 
 
 def _extract_skill_md(text: str) -> str:
-    """从模型回复里抠出 SKILL.md 正文（容忍被 ``` 包裹 / 前面有多余说明）。"""
+    """从模型回复里抠出 SKILL.md 正文。
+
+    容忍三种常见形态：整份被 ``` 包裹、前面带解释文字、裸 SKILL.md。
+
+    **只在整份内容被代码块包裹时才脱壳**。早先是「出现任意代码块就取第一个」，
+    结果把正文里的模板示例（周报模板、配置片段）当成整份 SKILL.md 抽出来，
+    真正的 frontmatter 被丢掉，接口报「缺少 YAML frontmatter」——正文里带
+    代码块的模型（DeepSeek 尤其明显）必然踩中。
+    """
     value = (text or "").strip()
-    fence = re.search(r"```(?:markdown|md)?\s*\n(.*?)```", value, re.S)
-    if fence:
-        value = fence.group(1).strip()
-    start = value.find("---")
-    if start > 0:
-        value = value[start:]
+    wrapped = re.match(r"^```(?:markdown|md)?\s*\n(.*?)\n?```\s*$", value, re.S)
+    if wrapped:
+        value = wrapped.group(1).strip()
+    if not value.startswith("---"):
+        start = value.find("---")
+        if start > 0:
+            value = value[start:]
+    # 前面带解释文字时，末尾可能残留整体包裹的闭合围栏。
+    # 只在围栏数为奇数（说明它没有配对的开头）时才裁掉，避免误删正文里
+    # 最后一个完整代码块的闭合行。
+    if value.endswith("```") and value.count("```") % 2 == 1:
+        value = value[:-3].rstrip()
     return value
 
 
@@ -696,10 +821,21 @@ def draft_manifest_from_text(
         raise SkillPackError(f"没有可用的大模型：{exc}", code="SKILL_DRAFT_NO_MODEL") from exc
 
     prompt = f"【用户补充说明】\n{hints.strip() or '（无）'}\n\n【过程示例】\n{source_text.strip()[:12000]}"
+    # DeepSeek 默认开启思考：反推属于「照规范重组」，思考收益低还会让延迟翻倍，
+    # 显式关掉。其他厂商不传 extra_body，保持各自原有的默认行为。
+    from app.services import thinking_params
+
+    _vendor = (cfg.provider or "").lower()
+    extra_body = (
+        thinking_params.thinking_body("off", vendor=_vendor, model=cfg.model)
+        if _vendor == "deepseek"
+        else None
+    )
     try:
         reply = chat_text(
             [{"role": "system", "content": _DRAFT_SYSTEM}, {"role": "user", "content": prompt}],
             api_base=cfg.api_base, api_key=cfg.api_key, model=cfg.model,
+            extra_body=extra_body,
         )
     except Exception as exc:  # noqa: BLE001
         raise SkillPackError(f"大模型调用失败：{exc}", code="SKILL_DRAFT_LLM_FAILED") from exc

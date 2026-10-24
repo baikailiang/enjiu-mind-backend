@@ -27,6 +27,9 @@ curl -H "Authorization: Bearer <你的token>" \
   http://127.0.0.1:8000/api/v1/kgraph/health
 ```
 
+> 这个接口是**平台级**的：概念向量全平台共享一份，因此和 `/kgraph/ontology/seed`
+> 一样只对**平台超级管理员**开放，组织管理员 token 调用返回 `403 需要超级管理员权限`。
+
 返回里看 **`driver`** 字段：
 
 - `neo4j` + `ok: true` → ✅ 走真库

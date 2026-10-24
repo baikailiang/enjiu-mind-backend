@@ -72,18 +72,20 @@ def _chat_text(messages: list[dict], *, api_base: str, api_key: str,
                model: str) -> str:
     import httpx
 
-    from app.services import dashscope_client, volces_client, zhipu_client
+    from app.services import dashscope_client, endpoint_router, volces_client, zhipu_client
 
-    for probe, module in (
-        (dashscope_client.is_dashscope_native_base, dashscope_client),
-        (zhipu_client.is_zhipu_base, zhipu_client),
-        (volces_client.is_volces_base, volces_client),
-    ):
-        if probe(api_base):
-            text, _ = module.text_generation(
-                messages, model=model, api_key=api_key, api_base=api_base,
-                temperature=0.2)
-            return text
+    # 归属判定 → SDK 模块，一次完成（与摘要服务 / 图谱抽取同构，
+    # 判据统一在 endpoint_router，不再各自维护 probe 链）
+    client_mod = {
+        endpoint_router.KIND_DASHSCOPE_NATIVE: dashscope_client,
+        endpoint_router.KIND_ZHIPU: zhipu_client,
+        endpoint_router.KIND_VOLCES: volces_client,
+    }.get(endpoint_router.classify(api_base).kind)
+    if client_mod is not None:
+        text, _ = client_mod.text_generation(
+            messages, model=model, api_key=api_key, api_base=api_base,
+            temperature=0.2)
+        return text
     endpoint = api_base.rstrip("/") + "/chat/completions"
     response = httpx.post(
         endpoint,

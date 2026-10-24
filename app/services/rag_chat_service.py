@@ -275,7 +275,11 @@ def retrieval_failure_detail(
 
         kb = knowledge_service.get_by_id(db, kb_id)
         scope = f"知识库「{getattr(kb, 'name', None) or kb_id}」检索"
-    return f"{scope}：{unreachable_hint(embedding_config)}。原始错误：{raw}"
+    hint = unreachable_hint(embedding_config)
+    if embedding_config is None:
+        # raw 只是同一句「到模型中心登记」的重复，拼上反而让用户看两遍
+        return f"{scope}：{hint}"
+    return f"{scope}：{hint}。原始错误：{raw}"
 
 
 def resolve_kb_embedding(
@@ -379,7 +383,18 @@ SYSTEM_PROMPT = """你是企业知识库的多模态问答助手。请只依据�
 2. 在陈述对应事实的句末标注引用序号，格式如「实训项目共 12 个[1]」；引用序号必须与参考资料编号一致，不要凭空编序号。
 3. 参考资料里的音视频片段带有时间点，回答时可以自然引用（如「在 03:25 处讲到…[2]」）。
 4. 用中文回答，条理清晰；能分点就分点，不要输出与问题无关的客套。
-5. 不要在回答末尾重复罗列来源清单（界面上会单独展示）。"""
+5. 不要在回答末尾重复罗列来源清单（界面上会单独展示）。
+6. 历史对话只用于理解指代和上下文，不作为事实依据；事实必须来自本轮参考资料。"""
+
+
+_QUERY_REWRITE_SYSTEM_PROMPT = """你是检索查询改写器。请根据最近的对话，把用户最后一句话改写成一个可以独立检索的问题。
+
+要求：
+1. 只输出改写后的问题，不要回答问题，不要解释，不要加引号；
+2. 补全指代（它/这个/那个/上述/该）和省略的主语、对象；
+3. 保留原文中的专有名词、数字、时间等关键信息；
+4. 如果原问题已经独立完整，原样输出；
+5. 不超过 200 字。"""
 
 
 def build_context_block(sources: list[SourceReference]) -> str:
@@ -402,29 +417,203 @@ def build_context_block(sources: list[SourceReference]) -> str:
     return "\n\n".join(lines)
 
 
+def strip_history_citations(content: str, cited_indices: list[int]) -> str:
+    """去掉历史回答里的引用角标。
+
+    历史 sources 不会带给模型，角标序号在新一轮又从 1 开始；保留旧角标会让模型
+    把上一轮的 [1] 当成这一轮的 [1]。只删除本消息实际引用过的序号，避免误删
+    代码里的 [1] 之类的普通文本。
+    """
+    text = content or ""
+    numbers: list[str] = []
+    for item in cited_indices or []:
+        try:
+            number = int(item)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            numbers.append(str(number))
+    if numbers:
+        return re.sub(rf"\[(?:{'|'.join(numbers)})\]", "", text)
+    return _CITATION_ANCHOR_RE.sub("", text)
+
+
+def _history_pair_messages(turn: Any) -> list[dict[str, str]]:
+    if getattr(turn, "status", "") in {"failed", "streaming"}:
+        return []
+    user_content = str(getattr(turn, "user_content", "") or "").strip()
+    assistant_content = str(getattr(turn, "assistant_content", "") or "").strip()
+    if not user_content or not assistant_content:
+        return []
+    cited = list(getattr(turn, "cited_indices", None) or [])
+    assistant_content = strip_history_citations(assistant_content, cited)
+    if getattr(turn, "status", "") == "stopped":
+        assistant_content = f"[上轮回答未完成，内容不完整] {assistant_content}"
+    max_chars = max(100, settings.RAG_CHAT_HISTORY_MESSAGE_MAX_CHARS)
+    return [
+        {"role": "user", "content": user_content[:max_chars]},
+        {"role": "assistant", "content": assistant_content[:max_chars]},
+    ]
+
+
 def build_llm_messages(
     query: str,
     sources: list[SourceReference],
-    history: Optional[list[dict[str, str]]] = None,
+    history: Optional[list[Any]] = None,
 ) -> list[dict[str, str]]:
-    """组装 chat/completions 的 messages：system + 截断的历史 + 带编号资料的问题。"""
-    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
-    recent = (history or [])[-settings.RAG_CHAT_HISTORY_TURNS * 2 :]
-    for turn in recent:
-        role = str(turn.get("role") or "")
-        content = str(turn.get("content") or "").strip()
-        if role in {"user", "assistant"} and content:
-            messages.append({"role": role, "content": content[:2000]})
-    messages.append(
-        {
-            "role": "user",
-            "content": (
-                f"参考资料：\n{build_context_block(sources)}\n\n"
-                f"问题：{query}\n请依据参考资料回答，并按规则标注引用序号。"
-            ),
-        }
+    """组装 chat/completions 的 messages。
+
+    先保证 system + 本轮资料 + 本轮问题，剩余字符预算从最新历史往旧填；
+    历史只放完整的问答对，当前轮资料永远不会被裁掉。
+    """
+    current_block = (
+        f"参考资料：\n{build_context_block(sources)}\n\n"
+        f"问题：{query}\n请依据参考资料回答，并按规则标注引用序号。"
     )
+    budget = max(
+        0,
+        settings.RAG_CHAT_PROMPT_MAX_CHARS - len(SYSTEM_PROMPT) - len(current_block),
+    )
+    selected: list[list[dict[str, str]]] = []
+    for turn in reversed((history or [])[-max(1, settings.RAG_CHAT_HISTORY_TURNS) :]):
+        pair = _history_pair_messages(turn)
+        if not pair:
+            continue
+        cost = sum(len(item["content"]) for item in pair)
+        if cost > budget:
+            break
+        selected.append(pair)
+        budget -= cost
+    selected.reverse()
+    messages: list[dict[str, str]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+    for pair in selected:
+        messages.extend(pair)
+    messages.append({"role": "user", "content": current_block})
     return messages
+
+
+def should_rewrite_query(query: str, history: Optional[list[Any]]) -> bool:
+    """多轮检索改写开关：只在疑似追问时触发，避免每轮多一次 LLM 调用。"""
+    mode = str(settings.RAG_QUERY_REWRITE_MODE or "off").strip().lower()
+    if mode == "off" or not history:
+        return False
+    if mode == "always":
+        return True
+    if mode != "heuristic":
+        return False
+    if len(query) <= 30:
+        return True
+    return bool(
+        re.search(r"(它|他|她|其|该|这|那|上述|前面|刚才|继续|还有|呢|吗|么)", query)
+    )
+
+
+def _format_rewrite_history(history: list[Any], query: str) -> str:
+    lines: list[str] = []
+    max_turns = max(1, settings.RAG_QUERY_REWRITE_MAX_TURNS)
+    for turn in history[-max_turns:]:
+        user_content = str(getattr(turn, "user_content", "") or "").strip()
+        assistant_content = str(getattr(turn, "assistant_content", "") or "").strip()
+        if not user_content or not assistant_content:
+            continue
+        assistant_content = strip_history_citations(
+            assistant_content, list(getattr(turn, "cited_indices", None) or [])
+        )
+        lines.append(f"用户：{user_content[:1000]}")
+        lines.append(f"助手：{assistant_content[:1000]}")
+    lines.append(f"用户最后一句话：{query}")
+    return "\n".join(lines)
+
+
+def deepseek_thinking_off_body(llm_config: Any) -> Optional[dict[str, Any]]:
+    """DeepSeek 关闭思考模式的请求参数。
+
+    只对 DeepSeek 下发；RAG 作答和追问改写都用它，避免先消耗一段思考 token。
+    """
+    provider = str(getattr(llm_config, "provider", "") or "").lower()
+    if provider == "deepseek":
+        return {"thinking": {"type": "disabled"}}
+    return None
+
+
+def _rewrite_extra_body(llm_config: Any) -> Optional[dict[str, Any]]:
+    """追问改写的关闭思考参数。
+
+    DeepSeek 与阿里云 Qwen3 都关闭思考；其它厂商不认识这些参数，保持原样。
+    """
+    body = deepseek_thinking_off_body(llm_config)
+    if body is not None:
+        return body
+    provider = str(getattr(llm_config, "provider", "") or "").lower()
+    model = str(getattr(llm_config, "model", "") or "").lower()
+    if provider == "qwen" and "qwen" in model:
+        return {"enable_thinking": False}
+    return None
+
+
+async def rewrite_query(
+    llm_config: Any,
+    history: list[Any],
+    query: str,
+) -> str:
+    """用历史把追问改写成独立问题；任何失败都返回空串，由调用方回退。"""
+    if llm_config is None or not history:
+        return ""
+    from app.core.workflow_engine.executors.llm import chat_completion
+
+    messages = [
+        {"role": "system", "content": _QUERY_REWRITE_SYSTEM_PROMPT},
+        {"role": "user", "content": _format_rewrite_history(history, query)},
+    ]
+    extra_body = _rewrite_extra_body(llm_config)
+
+    async def _call(extra: Optional[dict[str, Any]]) -> str:
+        text, _usage, _finish = await chat_completion(
+            llm_config,
+            messages,
+            temperature=0.0,
+            max_tokens=max(16, settings.RAG_QUERY_REWRITE_MAX_TOKENS),
+            timeout=float(settings.RAG_QUERY_REWRITE_TIMEOUT),
+            stream=False,
+            extra_body=extra,
+        )
+        return text or ""
+
+    try:
+        text = await _call(extra_body)
+    except Exception:  # noqa: BLE001 - 改写失败不能影响 RAG
+        if extra_body is None:
+            log.warning("RAG 查询改写失败，回退原问题", exc_info=True)
+            return ""
+        # 个别版本不认关闭思考参数：退一步按原协议再试一次
+        try:
+            text = await _call(None)
+        except Exception:  # noqa: BLE001
+            log.warning("RAG 查询改写失败，回退原问题", exc_info=True)
+            return ""
+    candidate = (text or "").strip()
+    if not candidate:
+        return ""
+    candidate = candidate.splitlines()[0].strip().strip("“”\"'")
+    if candidate.startswith("问题："):
+        candidate = candidate[3:].strip()
+    if not candidate or len(candidate) > 200:
+        return ""
+    return candidate
+
+
+def fallback_retrieval_query(history: list[Any], query: str) -> str:
+    """改写失败时的兜底检索词：带上最近一轮用户问题，补全指代。
+
+    只拼用户问句、不拼助手回答，避免把上一轮的错误回答带进检索；长度仍受
+    query 上限约束。
+    """
+    if not history:
+        return query
+    last_user = str(getattr(history[-1], "user_content", "") or "").strip()
+    if not last_user or last_user == query:
+        return query
+    return f"{last_user} {query}"[:2000]
 
 
 def extract_citation_ids(answer: str, source_count: int) -> list[int]:

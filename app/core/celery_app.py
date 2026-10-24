@@ -11,13 +11,17 @@ celery_app = Celery(
     "enjiu_mind",
     broker=settings.CELERY_BROKER,
     backend=settings.CELERY_BACKEND,
-    include=["app.tasks.import_tasks"],
+    include=["app.tasks.import_tasks", "app.tasks.workflow_input_tasks"],
 )
 
 celery_app.conf.beat_schedule = {
     "sync-due-url-sources": {
         "task": "import_tasks.sync_due_url_sources",
         "schedule": 60.0,
+    },
+    "cleanup-expired-workflow-inputs": {
+        "task": "workflow_inputs.cleanup_expired",
+        "schedule": 1800.0,
     },
 }
 

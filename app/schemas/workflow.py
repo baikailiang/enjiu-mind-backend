@@ -35,6 +35,7 @@ class WorkflowSummary(BaseModel):
     icon: str
     version: int
     is_published: bool
+    has_unpublished_changes: bool = False
     published_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
@@ -85,9 +86,102 @@ class WorkflowVersionDetailOut(WorkflowVersionOut):
 
 class PublishRequest(BaseModel):
     note: str = Field(default="", max_length=255)
+    #: 乐观并发校验：发布时带上当前草稿 revision / 已发布版本，避免旧页面或双击
+    #: 把过期的草稿发布成新版本。不传时保持旧客户端兼容。
+    expected_revision: Optional[int] = Field(default=None, ge=0)
+    expected_version: Optional[int] = Field(default=None, ge=0)
 
 
 # ---------- 运行 ----------
+class WorkflowInputAssetOut(BaseModel):
+    """上传成功后的资产描述。运行输入里直接传这个对象（或其中的 ref）即可。"""
+
+    asset_id: int
+    kind: Literal["document", "image"]
+    name: str
+    content_type: str
+    size: int
+    ref: str
+    content_url: str
+    expires_at: datetime
+
+
+# ---------- AI 编排 ----------
+class CopilotSessionCreate(BaseModel):
+    #: 不设 min_length：空串交给服务层统一判 COPILOT_PROMPT_EMPTY，
+    #: 避免 ""（Pydantic 422）与 "   "（业务 400）两套状态码（真机缺陷 DEFECT-03）
+    prompt: str = Field(max_length=4000)
+    client_session_id: Optional[str] = Field(default=None, max_length=64)
+    #: create=新建草稿；edit=修改已有工作流（P1/P2）
+    mode: Literal["create", "edit"] = "create"
+    workflow_id: Optional[int] = Field(default=None, ge=1)
+    #: P2 节点级修改：只改这个节点
+    scope_node_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class CopilotSessionOut(BaseModel):
+    # model_name 是有意的业务字段，显式允许 model_ 前缀，避免 Pydantic 启动告警
+    model_config = ConfigDict(from_attributes=True, protected_namespaces=())
+
+    id: int
+    workflow_id: int
+    status: str
+    mode: str = "create"
+    scope_node_id: Optional[str] = None
+    prompt: str
+    node_count: int = 0
+    edge_count: int = 0
+    turn_no: int = 0
+    last_seq: int = 0
+    model_name: Optional[str] = None
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+    created_at: datetime
+    finished_at: Optional[datetime] = None
+
+
+class CopilotMessageOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    role: str
+    content: str
+    turn_no: int = 0
+    created_at: datetime
+
+
+class CopilotTurnOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    turn_no: int
+    prompt: str
+    after_revision: Optional[int] = None
+    status: str
+    created_at: datetime
+
+
+class CopilotSessionDetail(CopilotSessionOut):
+    #: 预览中的完整图（P1 编辑 / P2 多轮）
+    working_graph: Optional[dict[str, Any]] = None
+    messages: list[CopilotMessageOut] = Field(default_factory=list)
+    #: 已应用的轮次（P2 分轮撤销）
+    turns: list[CopilotTurnOut] = Field(default_factory=list)
+    #: 本轮暂停等待用户补充的信息（刷新后仍能展示问题与选项）
+    clarification: Optional[dict[str, Any]] = None
+
+
+class CopilotMessageCreate(BaseModel):
+    #: 同 CopilotSessionCreate：空串统一由服务层判 COPILOT_PROMPT_EMPTY
+    prompt: str = Field(max_length=4000)
+    scope_node_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class CopilotApplyRequest(BaseModel):
+    #: 可选：前端确认自己预览的是这一版
+    expected_revision: Optional[int] = Field(default=None, ge=0)
+
+
 class RunCreate(BaseModel):
     inputs: dict[str, Any] = Field(default_factory=dict)
     source: Literal["draft", "published"] = "published"
@@ -98,6 +192,7 @@ class RunSummary(BaseModel):
 
     id: int
     workflow_id: int
+    workflow_version_id: Optional[int] = None
     status: str
     trigger: str
     source: str
@@ -106,6 +201,10 @@ class RunSummary(BaseModel):
     error_message: Optional[str] = None
     error_node_id: Optional[str] = None
     error_code: Optional[str] = None
+    #: 触发人。列表/详情都返回，便于协作排查；实际正文权限另由 payload_visible 控制。
+    created_by: int
+    #: 当前查看者能否看到运行正文（inputs/outputs/节点正文/日志）。
+    payload_visible: bool = True
     created_at: datetime
 
 
@@ -122,6 +221,12 @@ class NodeExecutionOut(BaseModel):
     inputs: Optional[dict[str, Any]] = None
     outputs: Optional[dict[str, Any]] = None
     error_message: Optional[str] = None
+    # 节点级错误码 / 建议 / 上下文：从诊断表 wf_node_execution_logs 合并而来。
+    # 过去运行详情只有 error_message，多节点失败时用户拿不到错误码与排错建议，
+    # 而单节点试跑是有的（缺陷 Q4）。
+    error_code: Optional[str] = None
+    error_suggestion: Optional[str] = None
+    error_detail: Optional[dict[str, Any]] = None
     elapsed_time: float
     total_tokens: int
     prompt_tokens: int

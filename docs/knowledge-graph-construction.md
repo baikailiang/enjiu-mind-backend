@@ -296,7 +296,7 @@ curl -X POST -H "Authorization: Bearer <管理员token>" \
 | `POST /kgraph/reasoning/gap-analysis` | Graph-RAG 技能差距推理问答  |
 | `POST /kgraph/ontology/seed`          | 导入静态本体（管理员）         |
 | `GET /kgraph/ontology`                | 浏览静态本体（标准/岗位/技能/概念） |
-| `GET /kgraph/health`                  | 图存储驱动与健康状态 + **概念向量自检**（`vector_check`） |
+| `GET /kgraph/health`                  | 图存储驱动与健康状态 + **概念向量自检**（`vector_check`，仅平台超管） |
 
 前端另有「文档图谱预览」入口（读 `result_json["kg"]`）。
 

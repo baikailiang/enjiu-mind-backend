@@ -61,15 +61,30 @@ def _schema_error_detail(exc: SQLAlchemyError) -> str | None:
     return f"{label}：{reason}。{_MIGRATION_TIP}"
 
 
+_PROD_ENVS = {"prod", "production"}
+
+
+def _debug_detail_enabled() -> bool:
+    """
+    500 响应里是否附带原始异常（含 SQL 与参数）。
+
+    只看 APP_DEBUG 不够：它的默认值是 True，生产环境一旦漏配，SQL 明文就会随
+    500 一起返回给浏览器。这里再加一道环境判断——APP_ENV 为 prod/production 时
+    无论 APP_DEBUG 怎么配都不外泄，日志里仍然有完整堆栈。
+    """
+    env = (settings.APP_ENV or "").strip().lower()
+    return bool(settings.APP_DEBUG) and env not in _PROD_ENVS
+
+
 def _body(detail: str, exc: Exception) -> dict[str, str]:
     """
     响应体。detail 这个键名是 FastAPI 的惯例，前端 lib/api.ts 也只读它。
 
-    调试期把原始异常一起带上，省得再去翻服务端日志；APP_DEBUG 关掉后不外泄
-    SQL 语句和内部结构。
+    调试期把原始异常一起带上，省得再去翻服务端日志；非调试态（或生产环境）
+    不外泄 SQL 语句和内部结构。
     """
     payload = {"detail": detail}
-    if settings.APP_DEBUG:
+    if _debug_detail_enabled():
         payload["debug"] = f"{type(exc).__name__}: {exc}"
     return payload
 

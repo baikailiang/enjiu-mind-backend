@@ -22,7 +22,7 @@ import asyncio
 import json
 import logging
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Iterator, Optional
 
@@ -33,9 +33,24 @@ from sqlalchemy.orm import Session
 from app.api.deps import PermissionDep, get_current_active_user, get_db
 from app.core.config import settings
 from app.core.security import create_access_token, decode_access_token
+from app.db.session import SessionLocal
+from app.models.rag_chat import (
+    MESSAGE_STATUS_COMPLETED,
+    MESSAGE_STATUS_EMPTY,
+    MESSAGE_STATUS_FAILED,
+    MESSAGE_STATUS_STOPPED,
+)
 from app.models.user import User
-from app.schemas.chat import RagChatStreamRequest
+from app.schemas.chat import (
+    RagConversationOut,
+    RagConversationUpdate,
+    RagMessageOut,
+    RagMessagePage,
+    RagStreamRequest,
+)
+from app.schemas.common import Page
 from app.services import import_task_service, rag_chat_service
+from app.services import rag_conversation_service as conv_service
 
 log = logging.getLogger(__name__)
 
@@ -299,143 +314,348 @@ def _parse_range(value: str, size: int) -> Optional[tuple[int, int]]:
         return None
 
 
-@router.post(
-    "/rag/stream",
-    summary="多模态 RAG 流式问答（SSE）",
-)
-async def rag_chat_stream(
-    body: RagChatStreamRequest,
-    request: Request,
-    db: Annotated[Session, Depends(get_db)],
-    user: Annotated[User, Depends(get_current_active_user)],
-    ctx: PermissionDep,
-) -> StreamingResponse:
-    """检索 -> SSE 推引用源 -> 流式推回答增量 -> 结束统计。
-
-    所有 DB 读取都在进入流之前完成（依赖的 Session 生命周期到不了流内部）：
-    解析知识库向量模型、检索、解析作答模型。流里只剩 LLM 的网络往返。
-    """
-    started = time.monotonic()
-
-    # kb_id 可见性校验必须在**进入流之前**完成：流一旦开始就只能走 SSE error 事件，
-    # 回不了 HTTP 404。这里直接对 kb 行做钥匙包判定，而不是把安全全押在 Milvus
-    # 前置过滤上——旧 schema 集合曾会 fail-open（见 milvus_client），过滤可能形同虚设。
-    if body.kb_id is not None:
-        from app.services import knowledge_service
-
-        kb = knowledge_service.get_by_id(db, body.kb_id)
-        if kb is None or not ctx.can_read_row(
-            tenant_id=kb.tenant_id,
-            visibility=kb.visibility,
-            scope_id=kb.scope_id,
-            owner_id=kb.owner_id,
-        ):
-            # 用 404 而不是 403：不泄露「这个 kb 存在但你看不到」
-            raise HTTPException(status_code=404, detail="知识库不存在")
-
-    # ── 检索与引用源组装（线程池里跑，Milvus/向量服务都是同步客户端）──
-    embedding_config = rag_chat_service.resolve_kb_embedding(
-        db, body.kb_id, tenant_id=ctx.tenant_id
-    )
-    retrieval_error: Optional[str] = None
-    hits: list[dict[str, Any]] = []
+def _parse_sources(raw: Optional[str]) -> list[dict[str, Any]]:
+    if not raw:
+        return []
     try:
-        # 租户前置过滤（Pre-filtering）：相似度计算前就把无权数据剪掉
-        hits = await asyncio.to_thread(
-            rag_chat_service.retrieve_hits,
-            body.query,
-            kb_id=body.kb_id,
-            task_ids=body.doc_ids,
-            top_k=body.top_k,
-            embedding_config=embedding_config,
-            permission=ctx.milvus_prefilter(),
-        )
-    except Exception as exc:  # noqa: BLE001 - 检索失败转 error 事件，不让连接挂掉
-        log.exception("RAG 检索失败：kb_id=%s", body.kb_id)
-        # 只报一句「向量化服务不可达」用户无法定位，这里补上库名/模型名/地址与出路
-        retrieval_error = rag_chat_service.retrieval_failure_detail(
-            db,
-            kb_id=body.kb_id,
-            embedding_config=embedding_config,
-            raw=f"{type(exc).__name__}: {exc}",
-        )
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
 
-    sources = [rag_chat_service.hit_to_source(hit) for hit in hits]
-    source_payloads = [source.to_dict() for source in sources]
 
-    # ── 作答模型解析（同样在流外；失败转 error 事件）──
-    llm_config: Any = None
-    llm_error: Optional[str] = None
-    if retrieval_error is None and sources:
-        try:
-            llm_config = rag_chat_service.resolve_chat_llm(db, tenant_id=ctx.tenant_id)
-        except Exception as exc:  # noqa: BLE001
-            log.exception("RAG 作答模型解析失败")
-            llm_error = str(exc)
+def _parse_doc_ids(raw: Optional[str]) -> Optional[list[str]]:
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return [item for item in data if isinstance(item, str)]
 
-    messages: list[dict[str, str]] = []
-    if llm_config is not None:
-        history = [item.model_dump() for item in body.history] if body.history else None
-        messages = rag_chat_service.build_llm_messages(body.query, sources, history)
+
+def _conversation_out(conversation: Any) -> RagConversationOut:
+    kb_name = conversation.kb_name_snapshot or (
+        "全部知识库" if conversation.kb_id is None else f"知识库 #{conversation.kb_id}"
+    )
+    return RagConversationOut(
+        id=conversation.id,
+        title=conversation.title or "",
+        kb_id=conversation.kb_id,
+        kb_name=kb_name,
+        turn_count=conversation.turn_count,
+        last_message_at=conversation.last_message_at,
+        created_at=conversation.created_at or datetime.now(),
+        updated_at=conversation.updated_at or datetime.now(),
+    )
+
+
+def _message_out(message: Any) -> RagMessageOut:
+    role = message.role if message.role in ("user", "assistant") else "assistant"
+    return RagMessageOut(
+        id=message.id,
+        role=role,
+        content=message.content or "",
+        status=message.status,
+        sources=_parse_sources(message.sources_json),
+        error=message.error_message,
+        elapsed_ms=message.elapsed_ms,
+        created_at=message.created_at or datetime.now(),
+    )
+
+
+def _resolve_kb_scope(
+    db: Session, ctx: Any, kb_id: Optional[int]
+) -> tuple[Optional[int], str]:
+    """校验知识库可见性并返回名称快照。"""
+    if kb_id is None:
+        return None, "全部知识库"
+    from app.services import knowledge_service
+
+    kb = knowledge_service.get_by_id(db, kb_id)
+    if kb is None or not ctx.can_read_row(
+        tenant_id=kb.tenant_id,
+        visibility=kb.visibility,
+        scope_id=kb.scope_id,
+        owner_id=kb.owner_id,
+    ):
+        # 用 404 而不是 403：不泄露「这个知识库存在但你看不到」
+        raise HTTPException(status_code=404, detail="知识库不存在")
+    return kb.id, kb.name
+
+
+def _resolve_models(
+    db: Session, ctx: Any
+) -> tuple[Any, Any, Optional[str]]:
+    """解析作答模型与改写模型；失败不在这里中断，交给流内按有无命中处理。"""
+    try:
+        answer = rag_chat_service.resolve_chat_llm(db, tenant_id=ctx.tenant_id)
+        llm_error = None
+    except Exception as exc:  # noqa: BLE001
+        log.exception("RAG 作答模型解析失败")
+        answer = None
+        llm_error = str(exc)
+
+    rewrite = None
+    mode = str(settings.RAG_QUERY_REWRITE_MODE or "off").strip().lower()
+    if mode != "off" and answer is not None:
+        rewrite = answer
+        model_id = settings.RAG_QUERY_REWRITE_MODEL_ID or None
+        if model_id:
+            try:
+                rewrite = rag_chat_service.resolve_chat_llm(
+                    db, model_id=model_id, tenant_id=ctx.tenant_id
+                )
+            except Exception:  # noqa: BLE001
+                log.warning("专用改写模型不可用，回退作答模型", exc_info=True)
+                rewrite = answer
+    return answer, rewrite, llm_error
+
+
+def _best_effort_write(callback: Any, *args: Any, **kwargs: Any) -> bool:
+    """流内写库使用独立 Session；失败只记日志，不能打断已开始的 SSE。"""
+    try:
+        with SessionLocal() as session:
+            callback(session, *args, **kwargs)
+        return True
+    except Exception:  # noqa: BLE001
+        log.exception("RAG 会话落库失败")
+        return False
+
+
+def _stream_response(
+    *,
+    conversation: Any,
+    user_message: Any,
+    assistant_message: Any,
+    history: list[Any],
+    query: str,
+    kb_id: Optional[int],
+    doc_ids: Optional[list[str]],
+    embedding_config: Any,
+    answer_llm: Any,
+    rewrite_llm: Any,
+    llm_error: Optional[str],
+    permission: str,
+    top_k: Optional[int],
+    preset_retrieval_query: Optional[str] = None,
+    preset_rewrite_status: Optional[str] = None,
+    restore_snapshot: Optional[dict[str, Any]] = None,
+) -> StreamingResponse:
+    started = time.monotonic()
+    conversation_id = conversation.id
+    user_message_id = user_message.id
+    assistant_message_id = assistant_message.id
 
     from app.core.workflow_engine.executors.llm import chat_completion
 
     async def event_stream() -> AsyncIterator[str]:
         producer: Optional[asyncio.Task] = None
         queue: asyncio.Queue[str] = asyncio.Queue()
+        answer_parts: list[str] = []
+        source_payloads: list[dict[str, Any]] = []
+        sources: list[Any] = []
+
+        def elapsed_ms() -> int:
+            return int((time.monotonic() - started) * 1000)
+
+        def done_payload(status: str, **extra: Any) -> dict[str, Any]:
+            payload = {
+                "assistant_message_id": assistant_message_id,
+                "status": status,
+                "elapsed_ms": elapsed_ms(),
+            }
+            payload.update(extra)
+            return payload
+
         try:
-            # 事件一：引用源元数据永远先于文字
+            yield _sse(
+                "meta",
+                {
+                    "conversation_id": conversation_id,
+                    "user_message_id": user_message_id,
+                    "assistant_message_id": assistant_message_id,
+                    "title": conversation.title or "",
+                },
+            )
+
+            retrieval_query = preset_retrieval_query or query
+            rewrite_status = preset_rewrite_status or "skipped"
+            if (
+                not preset_retrieval_query
+                and rewrite_llm is not None
+                and rag_chat_service.should_rewrite_query(query, history)
+            ):
+                rewritten = await rag_chat_service.rewrite_query(rewrite_llm, history, query)
+                if rewritten:
+                    retrieval_query = rewritten
+                    rewrite_status = "success"
+                else:
+                    # 改写失败不能退化成单轮检索：带上最近一轮用户问题兜底
+                    retrieval_query = rag_chat_service.fallback_retrieval_query(
+                        history, query
+                    )
+                    rewrite_status = "fallback"
+                _best_effort_write(
+                    conv_service.save_retrieval_query,
+                    user_message_id,
+                    retrieval_query=retrieval_query,
+                    rewrite_status=rewrite_status,
+                )
+            elif not preset_retrieval_query:
+                _best_effort_write(
+                    conv_service.save_retrieval_query,
+                    user_message_id,
+                    retrieval_query=query,
+                    rewrite_status="skipped",
+                )
+
+            try:
+                hits = await asyncio.to_thread(
+                    rag_chat_service.retrieve_hits,
+                    retrieval_query,
+                    kb_id=kb_id,
+                    task_ids=doc_ids,
+                    top_k=top_k,
+                    embedding_config=embedding_config,
+                    permission=permission,
+                )
+            except Exception as exc:  # noqa: BLE001 - 检索失败转 error 事件
+                log.exception("RAG 检索失败：kb_id=%s", kb_id)
+                with SessionLocal() as detail_db:
+                    detail = rag_chat_service.retrieval_failure_detail(
+                        detail_db,
+                        kb_id=kb_id,
+                        embedding_config=embedding_config,
+                        raw=f"{type(exc).__name__}: {exc}",
+                    )
+                if restore_snapshot is not None:
+                    _best_effort_write(
+                        conv_service.restore_assistant_snapshot,
+                        assistant_message_id,
+                        restore_snapshot,
+                    )
+                    fallback_status = (
+                        restore_snapshot.get("status") or MESSAGE_STATUS_FAILED
+                    )
+                    error_text = "重新生成失败，已保留原回答"
+                else:
+                    _best_effort_write(
+                        conv_service.finalize_assistant,
+                        assistant_message_id,
+                        content="",
+                        status=MESSAGE_STATUS_FAILED,
+                        sources=[],
+                        cited_indices=[],
+                        elapsed_ms=elapsed_ms(),
+                        error_message="知识检索暂时不可用，请稍后再试",
+                        model_name=getattr(answer_llm, "model", None),
+                    )
+                    fallback_status = MESSAGE_STATUS_FAILED
+                    error_text = "知识检索暂时不可用，请稍后再试"
+                yield _sse(
+                    "sources",
+                    {"sources": [], "retrieved": 0, "elapsed_ms": elapsed_ms()},
+                )
+                yield _sse(
+                    "error",
+                    {
+                        "message": error_text,
+                        "detail": detail,
+                        "assistant_message_id": assistant_message_id,
+                    },
+                )
+                yield _sse("done", done_payload(fallback_status, error=True))
+                return
+
+            sources = [rag_chat_service.hit_to_source(hit) for hit in hits]
+            source_payloads = [source.to_dict() for source in sources]
+            if source_payloads:
+                _best_effort_write(
+                    conv_service.save_sources, assistant_message_id, source_payloads
+                )
             yield _sse(
                 "sources",
                 {
                     "sources": source_payloads,
                     "retrieved": len(source_payloads),
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    "elapsed_ms": elapsed_ms(),
                 },
             )
 
-            if retrieval_error is not None:
+            if not sources:
+                for piece in _typewriter(rag_chat_service.NO_SOURCE_REPLY):
+                    answer_parts.append(piece)
+                    yield _sse("message", {"delta": piece})
+                    await asyncio.sleep(0.015)
+                answer = "".join(answer_parts)
+                _best_effort_write(
+                    conv_service.finalize_assistant,
+                    assistant_message_id,
+                    content=answer,
+                    status=MESSAGE_STATUS_EMPTY,
+                    sources=[],
+                    cited_indices=[],
+                    elapsed_ms=elapsed_ms(),
+                    model_name=getattr(answer_llm, "model", None),
+                )
+                yield _sse(
+                    "done",
+                    done_payload(MESSAGE_STATUS_EMPTY, empty=True, answer_chars=len(answer)),
+                )
+                return
+
+            if llm_error is not None or answer_llm is None:
+                message = llm_error or "作答模型不可用"
+                if restore_snapshot is not None:
+                    _best_effort_write(
+                        conv_service.restore_assistant_snapshot,
+                        assistant_message_id,
+                        restore_snapshot,
+                    )
+                    fallback_status = (
+                        restore_snapshot.get("status") or MESSAGE_STATUS_FAILED
+                    )
+                    message = "重新生成失败，已保留原回答"
+                else:
+                    _best_effort_write(
+                        conv_service.finalize_assistant,
+                        assistant_message_id,
+                        content="",
+                        status=MESSAGE_STATUS_FAILED,
+                        sources=source_payloads,
+                        cited_indices=[],
+                        elapsed_ms=elapsed_ms(),
+                        error_message=message,
+                    )
+                    fallback_status = MESSAGE_STATUS_FAILED
                 yield _sse(
                     "error",
                     {
-                        "message": "知识检索暂时不可用，请稍后再试",
-                        "detail": retrieval_error,
+                        "message": message,
+                        "assistant_message_id": assistant_message_id,
                     },
                 )
-                yield _sse("done", {"elapsed_ms": int((time.monotonic() - started) * 1000), "error": True})
+                yield _sse("done", done_payload(fallback_status, error=True))
                 return
 
-            if not sources:
-                # 无命中兜底：不带着空资料去问大模型（那只会得到幻觉），
-                # 直接把固定话术按打字机节奏推完
-                for piece in _typewriter(rag_chat_service.NO_SOURCE_REPLY):
-                    yield _sse("message", {"delta": piece})
-                    await asyncio.sleep(0.015)
-                yield _sse(
-                    "done",
-                    {"elapsed_ms": int((time.monotonic() - started) * 1000), "empty": True},
-                )
-                return
+            messages = rag_chat_service.build_llm_messages(query, sources, history)
 
-            if llm_error is not None or llm_config is None:
-                yield _sse("error", {"message": llm_error or "作答模型不可用"})
-                yield _sse("done", {"elapsed_ms": int((time.monotonic() - started) * 1000), "error": True})
-                return
-
-            # 事件二：LLM 流式增量。chat_completion 的 emit_delta 是同步回调，
-            # 用无界队列桥接到这个异步生成器
             def emit(delta: str) -> None:
                 queue.put_nowait(delta)
 
             producer = asyncio.create_task(
                 chat_completion(
-                    llm_config,
+                    answer_llm,
                     messages,
                     temperature=0.3,
                     max_tokens=settings.RAG_MAX_TOKENS,
                     timeout=float(settings.RAG_TIMEOUT),
                     stream=True,
                     emit_delta=emit,
+                    extra_body=rag_chat_service.deepseek_thinking_off_body(answer_llm),
                 )
             )
             while True:
@@ -449,29 +669,94 @@ async def rag_chat_stream(
                     yield ": ping\n\n"
                     continue
                 if delta:
+                    answer_parts.append(delta)
                     yield _sse("message", {"delta": delta})
 
             answer, usage, finish_reason = await producer
             producer = None
+            cited_indices = rag_chat_service.extract_citation_ids(answer, len(sources))
+            _best_effort_write(
+                conv_service.finalize_assistant,
+                assistant_message_id,
+                content=answer,
+                status=MESSAGE_STATUS_COMPLETED,
+                sources=source_payloads,
+                cited_indices=cited_indices,
+                prompt_tokens=usage.prompt_tokens,
+                completion_tokens=usage.completion_tokens,
+                elapsed_ms=elapsed_ms(),
+                finish_reason=finish_reason,
+                model_name=getattr(answer_llm, "model", None),
+            )
             yield _sse(
                 "done",
-                {
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                    "answer_chars": len(answer),
-                    "finish_reason": finish_reason,
-                    "usage": {
+                done_payload(
+                    MESSAGE_STATUS_COMPLETED,
+                    answer_chars=len(answer),
+                    finish_reason=finish_reason,
+                    usage={
                         "prompt_tokens": usage.prompt_tokens,
                         "completion_tokens": usage.completion_tokens,
                     },
-                },
+                ),
             )
         except asyncio.CancelledError:
-            # 客户端点了「停止生成」断开连接：取消上游 LLM 请求，静默收尾
+            # 客户端「停止生成」断开连接：取消上游并保存已生成的部分内容
+            if producer is not None and not producer.done():
+                producer.cancel()
+            content = "".join(answer_parts)
+            if restore_snapshot is not None and not content:
+                _best_effort_write(
+                    conv_service.restore_assistant_snapshot,
+                    assistant_message_id,
+                    restore_snapshot,
+                )
+            else:
+                _best_effort_write(
+                    conv_service.finalize_assistant,
+                    assistant_message_id,
+                    content=content,
+                    status=MESSAGE_STATUS_STOPPED,
+                    sources=source_payloads,
+                    cited_indices=rag_chat_service.extract_citation_ids(
+                        content, len(sources)
+                    ),
+                    elapsed_ms=elapsed_ms(),
+                    model_name=getattr(answer_llm, "model", None),
+                )
             raise
         except Exception as exc:  # noqa: BLE001 - 流内任何异常都降级成 error 事件
             log.exception("RAG 流式回答中断")
-            yield _sse("error", {"message": "回答生成中断，请重试", "detail": str(exc)})
-            yield _sse("done", {"elapsed_ms": int((time.monotonic() - started) * 1000), "error": True})
+            content = "".join(answer_parts)
+            if restore_snapshot is not None and not content:
+                _best_effort_write(
+                    conv_service.restore_assistant_snapshot,
+                    assistant_message_id,
+                    restore_snapshot,
+                )
+            else:
+                _best_effort_write(
+                    conv_service.finalize_assistant,
+                    assistant_message_id,
+                    content=content,
+                    status=MESSAGE_STATUS_FAILED,
+                    sources=source_payloads,
+                    cited_indices=rag_chat_service.extract_citation_ids(
+                        content, len(sources)
+                    ),
+                    elapsed_ms=elapsed_ms(),
+                    error_message="回答生成中断，请重试",
+                    model_name=getattr(answer_llm, "model", None),
+                )
+            yield _sse(
+                "error",
+                {
+                    "message": "回答生成中断，请重试",
+                    "detail": str(exc),
+                    "assistant_message_id": assistant_message_id,
+                },
+            )
+            yield _sse("done", done_payload(MESSAGE_STATUS_FAILED, error=True))
         finally:
             if producer is not None and not producer.done():
                 producer.cancel()
@@ -484,6 +769,248 @@ async def rag_chat_stream(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+def _http_for_conversation_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, conv_service.DuplicateTurn):
+        return HTTPException(status_code=409, detail="该消息已提交，请刷新会话")
+    if isinstance(exc, conv_service.RagConversationError):
+        return HTTPException(status_code=exc.status_code, detail=str(exc))
+    return HTTPException(status_code=400, detail="会话操作失败")
+
+
+def _prepare_scope(
+    db: Session,
+    ctx: Any,
+    body: RagStreamRequest,
+) -> tuple[Optional[int], Optional[list[str]], str]:
+    """流开始前确定会话范围；新会话允许多种幂等重试形态。"""
+    if body.conversation_id is not None:
+        conversation = conv_service.get_owned_conversation(db, body.conversation_id, ctx)
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="会话不存在")
+        kb_id = conversation.kb_id
+        doc_ids = _parse_doc_ids(conversation.doc_ids_json)
+        if body.kb_id is not None and body.kb_id != kb_id:
+            raise HTTPException(status_code=400, detail="会话的知识库范围不匹配，请新开会话")
+        if body.doc_ids is not None and body.doc_ids != doc_ids:
+            raise HTTPException(status_code=400, detail="会话的文档范围不匹配，请新开会话")
+    else:
+        existing = (
+            conv_service.find_by_client_id(db, body.client_conversation_id, ctx)
+            if body.client_conversation_id
+            else None
+        )
+        if existing is not None:
+            if existing.is_deleted:
+                raise HTTPException(status_code=409, detail="会话已删除，请新开会话")
+            kb_id = existing.kb_id
+            doc_ids = _parse_doc_ids(existing.doc_ids_json)
+            if body.kb_id is not None and body.kb_id != kb_id:
+                raise HTTPException(status_code=400, detail="会话的知识库范围不匹配，请新开会话")
+            if body.doc_ids is not None and body.doc_ids != doc_ids:
+                raise HTTPException(status_code=400, detail="会话的文档范围不匹配，请新开会话")
+        else:
+            kb_id = body.kb_id
+            doc_ids = body.doc_ids
+    _, kb_name = _resolve_kb_scope(db, ctx, kb_id)
+    return kb_id, doc_ids, kb_name
+
+
+@router.post(
+    "/conversations/stream",
+    summary="发送 RAG 消息（SSE；首条消息创建会话）",
+)
+async def rag_chat_stream(
+    body: RagStreamRequest,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+) -> StreamingResponse:
+    """校验范围 -> 幂等建会话/落用户消息 -> 检索 -> SSE 流式回答 -> 落最终状态。"""
+    kb_id, doc_ids, kb_name = _prepare_scope(db, ctx, body)
+    embedding_config = rag_chat_service.resolve_kb_embedding(
+        db, kb_id, tenant_id=ctx.tenant_id
+    )
+    answer_llm, rewrite_llm, llm_error = _resolve_models(db, ctx)
+    permission = ctx.milvus_prefilter()
+
+    try:
+        prepared = conv_service.prepare_turn(
+            db,
+            ctx,
+            conversation_id=body.conversation_id,
+            client_conversation_id=body.client_conversation_id,
+            kb_id=kb_id,
+            kb_name=kb_name,
+            doc_ids=doc_ids,
+            query=body.query,
+            client_message_id=body.client_message_id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _http_for_conversation_error(exc) from exc
+
+    return _stream_response(
+        conversation=prepared.conversation,
+        user_message=prepared.user_message,
+        assistant_message=prepared.assistant_message,
+        history=prepared.history,
+        query=body.query,
+        kb_id=kb_id,
+        doc_ids=doc_ids,
+        embedding_config=embedding_config,
+        answer_llm=answer_llm,
+        rewrite_llm=rewrite_llm,
+        llm_error=llm_error,
+        permission=permission,
+        top_k=body.top_k,
+    )
+
+
+@router.post(
+    "/conversations/{conversation_id}/messages/{assistant_message_id}/regenerate",
+    summary="重新生成最后一条回答（SSE）",
+)
+async def rag_chat_regenerate(
+    conversation_id: int,
+    assistant_message_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+) -> StreamingResponse:
+    conversation = conv_service.get_owned_conversation(db, conversation_id, ctx)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    kb_id = conversation.kb_id
+    doc_ids = _parse_doc_ids(conversation.doc_ids_json)
+    _resolve_kb_scope(db, ctx, kb_id)
+    embedding_config = rag_chat_service.resolve_kb_embedding(
+        db, kb_id, tenant_id=ctx.tenant_id
+    )
+    answer_llm, rewrite_llm, llm_error = _resolve_models(db, ctx)
+    permission = ctx.milvus_prefilter()
+
+    try:
+        plan = conv_service.prepare_regenerate(
+            db, ctx, conversation_id=conversation_id, assistant_message_id=assistant_message_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _http_for_conversation_error(exc) from exc
+
+    return _stream_response(
+        conversation=plan.conversation,
+        user_message=plan.user_message,
+        assistant_message=plan.assistant_message,
+        history=plan.history,
+        query=plan.user_message.content,
+        kb_id=kb_id,
+        doc_ids=doc_ids,
+        embedding_config=embedding_config,
+        answer_llm=answer_llm,
+        rewrite_llm=rewrite_llm,
+        llm_error=llm_error,
+        permission=permission,
+        top_k=None,
+        preset_retrieval_query=plan.user_message.retrieval_query,
+        preset_rewrite_status=plan.user_message.rewrite_status,
+        restore_snapshot=plan.snapshot,
+    )
+
+
+@router.get(
+    "/conversations",
+    summary="当前用户的 RAG 会话列表",
+)
+def list_rag_conversations(
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+) -> Page[RagConversationOut]:
+    rows, total = conv_service.list_conversations(db, ctx, page=page, page_size=page_size)
+    return Page[RagConversationOut](
+        items=[_conversation_out(row) for row in rows],
+        total=total,
+        page=page,
+        size=page_size,
+    )
+
+
+@router.get(
+    "/conversations/{conversation_id}",
+    summary="RAG 会话详情",
+)
+def get_rag_conversation(
+    conversation_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+) -> RagConversationOut:
+    conversation = conv_service.get_owned_conversation(db, conversation_id, ctx)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    conv_service.reconcile_stale_streams(db, conversation_id)
+    db.refresh(conversation)
+    return _conversation_out(conversation)
+
+
+@router.patch(
+    "/conversations/{conversation_id}",
+    summary="会话重命名",
+)
+def rename_rag_conversation(
+    conversation_id: int,
+    body: RagConversationUpdate,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+) -> RagConversationOut:
+    conversation = conv_service.get_owned_conversation(db, conversation_id, ctx)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    conversation = conv_service.rename_conversation(db, conversation, body.title)
+    return _conversation_out(conversation)
+
+
+@router.delete(
+    "/conversations/{conversation_id}",
+    status_code=204,
+    summary="删除会话",
+)
+def delete_rag_conversation(
+    conversation_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+) -> Response:
+    conversation = conv_service.get_owned_conversation(db, conversation_id, ctx)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    try:
+        conv_service.delete_conversation(db, conversation)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_for_conversation_error(exc) from exc
+    return Response(status_code=204)
+
+
+@router.get(
+    "/conversations/{conversation_id}/messages",
+    summary="会话消息（游标分页）",
+)
+def list_rag_messages(
+    conversation_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+    before_id: Optional[int] = Query(default=None, ge=1),
+    limit: int = Query(default=50, ge=1, le=100),
+) -> RagMessagePage:
+    conversation = conv_service.get_owned_conversation(db, conversation_id, ctx)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    conv_service.reconcile_stale_streams(db, conversation_id)
+    rows, has_more, next_before_id = conv_service.list_messages(
+        db, conversation_id, before_id=before_id, limit=limit
+    )
+    return RagMessagePage(
+        items=[_message_out(row) for row in rows],
+        has_more=has_more,
+        next_before_id=next_before_id,
     )
 
 

@@ -44,6 +44,8 @@ import threading
 from pathlib import Path
 from typing import Callable, Optional
 
+from app.services import endpoint_router
+
 log = logging.getLogger(__name__)
 
 _lock = threading.Lock()
@@ -58,8 +60,14 @@ def is_dashscope_base(api_base: Optional[str]) -> bool:
     `dashscope-intl.aliyuncs.com`。结尾是 `/api/v1`（SDK 原生端点）还是
     `/compatible-mode/v1`（OpenAI 兼容端点）都算 —— 阿里云一律走本模块的 SDK
     调用，兼容端点由 `_dashscope_api_base` 换算成 SDK 端点。
+
+    判据在 `endpoint_router.classify`：**按域名等值 / 后缀匹配**，不再用子串
+    （子串会把 `http://gw.internal/aliyuncs.com/api/v1` 这种也算成阿里云）。
     """
-    return "aliyuncs.com" in str(api_base or "")
+    return endpoint_router.classify(api_base).kind in (
+        endpoint_router.KIND_DASHSCOPE_NATIVE,
+        endpoint_router.KIND_DASHSCOPE_COMPAT,
+    )
 
 
 def is_dashscope_native_base(api_base: Optional[str]) -> bool:
@@ -77,23 +85,24 @@ def is_dashscope_native_base(api_base: Optional[str]) -> bool:
     `InvalidParameter: url error, please check url`，官方要求改用
     `MultiModalConversation.call`。而这些模型走 `/compatible-mode/v1`
     正是官方文档给出的用法。所以按地址判定协议，别按厂商判定。
+
+    **判据是「阿里云域名 + /api/v1 路径」两个条件同时成立**（见
+    `endpoint_router`）：只看路径会把 `http://host:8000/api/v1` 这类自建网关
+    （vLLM / one-api / LiteLLM）误判成百炼，然后拿别人的域名去调 SDK，报一个
+    与真实原因无关的 url error。
     """
-    return "/api/v1" in str(api_base or "")
+    return endpoint_router.classify(api_base).kind == (
+        endpoint_router.KIND_DASHSCOPE_NATIVE
+    )
 
 
 def _dashscope_api_base(api_base: str) -> str:
     """把登记地址换算成 DashScope SDK 的原生端点（`.../api/v1`）。
 
-    模型中心里的百炼地址来自厂商目录的 OpenAI 兼容模板
-    （`https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`）；
-    SDK 要的是同一域名下的 `/api/v1`。北京 / 新加坡地域都一样，换的只是结尾
-    那一段。已经是 SDK 端点（或手填的其它地址）原样返回，不做猜测。
-    与 dashscope_embedding_client 的同名逻辑一致（那边管向量，这边管文本 / 多模态）。
+    逻辑已收到 `endpoint_router.dashscope_native_base`（向量 / 重排两个模块
+    原先各有一份副本，一起合并）；这里保留函数名，便于测试与调用点沿用。
     """
-    base = api_base.strip().rstrip("/")
-    if base.endswith("/compatible-mode/v1"):
-        return base[: -len("/compatible-mode/v1")] + "/api/v1"
-    return base
+    return endpoint_router.dashscope_native_base(api_base)
 
 
 def _import_sdk():
@@ -113,10 +122,35 @@ def _get(obj: object, key: str):
     return getattr(obj, key, None)
 
 
-def _check(resp, action: str) -> None:
+def _endpoint_hint(api_base: Optional[str]) -> str:
+    """给「url error」补一句能照着改的说明。
+
+    SDK 报的 `InvalidParameter: url error` 只说明「这个 URL 我不认」，完全不提
+    「为什么会按这套协议调」。加上地址判定的结果，才能区分两种完全不同的成因：
+    登记的是百炼地址但路径/域名写错，还是本来就是自建网关被登记成了 `/api/v1`。
+    """
+    ep = endpoint_router.classify(api_base)
+    if ep.looks_like_dashscope_native_path:
+        return (
+            f"当前地址 {ep.describe()} 的路径形如 DashScope 原生端点，但域名不是"
+            "阿里云。自建 / 第三方网关（vLLM、one-api、LiteLLM、FastGPT 等）"
+            "应登记它的 OpenAI 兼容地址（通常以 /v1 结尾，如 http://host:8000/v1）"
+        )
+    return (
+        f"本次按「{ep.label}」调用（{ep.describe()}）。"
+        "百炼请使用 *.aliyuncs.com 域名下的 /api/v1；自建网关请使用其 "
+        "OpenAI 兼容地址（通常以 /v1 结尾）"
+    )
+
+
+def _check(resp, action: str, api_base: Optional[str] = None) -> None:
     if getattr(resp, "status_code", None) != 200:
         code = getattr(resp, "code", "")
         message = str(getattr(resp, "message", "") or "")
+        # 只在报错文案本身提到 url 时追加提示：额度、鉴权、内容审核这些错
+        # 与协议判定无关，掺进去反而干扰排查
+        if api_base is not None and "url" in message.lower():
+            message = f"{message}（{_endpoint_hint(api_base)}）"
         raise RuntimeError(f"DashScope {action}失败（code={code}）：{message}")
 
 
@@ -158,7 +192,10 @@ def _message_text(resp) -> str:
 
 
 def _collect_stream(
-    resp, emit_delta: Optional[Callable[[str], None]], action: str
+    resp,
+    emit_delta: Optional[Callable[[str], None]],
+    action: str,
+    api_base: Optional[str] = None,
 ) -> tuple[str, dict]:
     """把 SDK 的流式响应收成 (全文, usage)。
 
@@ -166,19 +203,21 @@ def _collect_stream(
     响应一致（status_code / output / usage）。逐块校验状态码并累积正文；
     用量取最后一个带 usage 的 chunk（DashScope 在末尾的 chunk 里给累计值）。
     `emit_delta` 非空时逐块回调，供「逐字显示」的调用方使用。
+
+    `api_base` 只用于出错时补一句协议归属说明（见 `_endpoint_hint`）。
     """
     parts: list[str] = []
     usage: dict = {}
     if resp is None or not hasattr(resp, "__iter__"):
         # 兜底：SDK 没按流式返回（正常不会发生）时按单次响应处理，
         # 免得抛「object is not iterable」这种看不出原因的错
-        _check(resp, action)
+        _check(resp, action, api_base)
         text = _message_text(resp)
         if text and emit_delta is not None:
             emit_delta(text)
         return text, _usage_dict(resp)
     for chunk in resp:
-        _check(chunk, action)
+        _check(chunk, action, api_base)
         text = _message_text(chunk)
         if text:
             parts.append(text)
@@ -205,7 +244,8 @@ def text_generation(
     """纯文本生成（深度思考 / 对话）：返回 (正文, usage)。
 
     messages 沿用 OpenAI 兼容的 `[{role, content}]` 结构，DashScope SDK 直接认。
-    阿里云的模型（无论登记成 `.../api/v1` 还是 `.../compatible-mode/v1`）都走这里。
+    **只接管原生端点**（`.../api/v1`，判据见 `is_dashscope_native_base`）；
+    兼容端点（`.../compatible-mode/v1`）由调用方走 OpenAI 兼容流程。
 
     内部一律用流式（`stream=True` + `incremental_output=True`）：官方文档明确
     「Qwen3 商业版（思考模式）、Qwen3 开源版、QwQ、QVQ 只支持流式输出」，统一
@@ -238,7 +278,9 @@ def text_generation(
                 max_tokens=max_tokens,
                 **params,
             )
-            return _collect_stream(resp, emit_delta if stream else None, "文本生成")
+            return _collect_stream(
+                resp, emit_delta if stream else None, "文本生成", api_base
+            )
         finally:
             dashscope.base_http_api_url = old
 
@@ -283,7 +325,7 @@ def multimodal_describe(
             )
         finally:
             dashscope.base_http_api_url = old
-    _check(resp, "多模态画面理解")
+    _check(resp, "多模态画面理解", api_base)
 
     output = _get(resp, "output")
     if not _get(output, "choices"):

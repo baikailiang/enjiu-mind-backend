@@ -21,6 +21,7 @@
 """
 import json
 import logging
+import re
 import time
 from collections import deque
 from threading import Lock
@@ -46,6 +47,29 @@ def workflow_path_prefix() -> str:
     return f"{base}{WORKFLOW_ROUTER_PATH}"
 
 
+#: 运行输入上传：POST /workflows/{id}/inputs。
+#: 这条路径**不能**吃 4MB 的 DSL 闸门，但也不能完全不设防 —— 换成文件上限 +
+#: multipart 开销，既让 20MB 文档过得去，又仍然拦得住几个 GB 的请求。
+_INPUT_UPLOAD_RE = re.compile(r"/\d+/inputs/?$")
+
+
+def is_input_upload_path(path: str, prefixes: Optional[Iterable[str]] = None) -> bool:
+    for prefix in prefixes or (workflow_path_prefix(),):
+        normalized = prefix.rstrip("/")
+        if path.startswith(normalized) and _INPUT_UPLOAD_RE.search(path[len(normalized):]):
+            return True
+    return False
+
+
+def _input_request_limit() -> int:
+    try:
+        configured = int(getattr(settings, "WORKFLOW_INPUT_MAX_REQUEST_BYTES", 0) or 0)
+    except (TypeError, ValueError):
+        configured = 0
+    # 下限跟着 DSL 闸门走：配置写小了也不会让上传比普通请求更严格
+    return max(configured, _max_body_bytes())
+
+
 def _max_body_bytes() -> int:
     try:
         return int(getattr(settings, "WORKFLOW_MAX_REQUEST_BODY_BYTES", 0) or 0)
@@ -56,6 +80,20 @@ def _max_body_bytes() -> int:
 def _rate_limit_per_minute() -> int:
     try:
         return int(getattr(settings, "WORKFLOW_RUN_RATE_LIMIT_PER_MINUTE", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _upload_rate_limit_per_minute() -> int:
+    try:
+        return int(getattr(settings, "WORKFLOW_INPUT_UPLOAD_RATE_LIMIT_PER_MINUTE", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _copilot_rate_limit_per_minute() -> int:
+    try:
+        return int(getattr(settings, "WORKFLOW_COPILOT_RATE_LIMIT_PER_MINUTE", 0) or 0)
     except (TypeError, ValueError):
         return 0
 
@@ -140,9 +178,21 @@ class BodySizeLimitMiddleware:
         path = scope.get("path") or ""
         return any(path.startswith(prefix) for prefix in self.path_prefixes)
 
+    def limit_for(self, scope: dict) -> int:
+        """本条请求的有效上限；0 表示这个中间件不管它。"""
+        path = scope.get("path") or ""
+        if is_input_upload_path(path, self.path_prefixes):
+            return _input_request_limit()
+        if self.applies(scope):
+            return self.max_bytes
+        return 0
+
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
-        limit = self.max_bytes
-        if scope.get("type") != "http" or limit <= 0 or not self.applies(scope):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self.limit_for(scope)
+        if limit <= 0:
             await self.app(scope, receive, send)
             return
 
@@ -277,12 +327,28 @@ class SlidingWindowLimiter:
 
 #: 进程内单例：运行 / 单节点试跑共用一个窗口
 _RUN_LIMITER = SlidingWindowLimiter(limit=0)
+#: 上传单独一个窗口：上传慢、占存储，不应挤占运行配额，也不该被运行配额限制
+_UPLOAD_LIMITER = SlidingWindowLimiter(limit=0)
+#: AI 编排单独限流：一次生成会打大模型，不能被运行配额掩盖成本
+_COPILOT_LIMITER = SlidingWindowLimiter(limit=0)
 
 
 def get_run_limiter() -> SlidingWindowLimiter:
     """取限流器，并把配置里的配额同步进去（便于测试与运行期调参）。"""
     limiter = _RUN_LIMITER
     limiter.limit = _rate_limit_per_minute()
+    return limiter
+
+
+def get_upload_limiter() -> SlidingWindowLimiter:
+    limiter = _UPLOAD_LIMITER
+    limiter.limit = _upload_rate_limit_per_minute()
+    return limiter
+
+
+def get_copilot_limiter() -> SlidingWindowLimiter:
+    limiter = _COPILOT_LIMITER
+    limiter.limit = _copilot_rate_limit_per_minute()
     return limiter
 
 

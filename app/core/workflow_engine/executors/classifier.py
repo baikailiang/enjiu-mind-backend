@@ -15,8 +15,8 @@
 部署里分类器也能直接跑。
 
 分支机制与条件分支一致：命中类别的出边 sourceHandle = "case-<id>"；
-模型输出对不上任何类别时走 "else" 分支（未接 else 线则下游自然跳过），
-不再让整次运行失败。
+模型输出对不上任何类别、或明确回答「无法判断」时走 "else" 分支
+（未接 else 线则下游自然跳过），不再让整次运行失败。
 输出：{category, category_id}（未命中时两者为空串）
 """
 from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
@@ -27,7 +27,22 @@ from app.core.workflow_engine.executors.base import (
 )
 from app.core.workflow_engine.executors.llm import chat_completion, resolve_llm_config
 
-_SYSTEM = "你是一个意图分类器。根据用户输入，从给定类别中选择最匹配的一个。只输出该类别的名称，不要输出任何其他内容。"
+# 允许模型在「都不匹配」时明确弃权。为什么必须有这个出口：原提示词只说「选最匹配的一个」，
+# 模型只能硬挑 —— 真机验证过「你好，在吗」被分到「查订单」（18 秒、820 tokens 白烧），
+# 而 else 分支永远走不到，形同虚设。
+_SYSTEM = (
+    "你是一个意图分类器。根据用户输入，从给定类别中选择最匹配的一个，只输出该类别的名称。"
+    "如果所有类别都不匹配（例如打招呼、寒暄、与业务无关的问题），只输出「无法判断」。"
+    "不要输出任何其他内容。"
+)
+
+# 模型「弃权」时会输出的词。命中这些词一律按未命中处理（走 else），
+# 不再交给下面的「包含匹配」——否则类别名里带「判断」二字时会被误命中。
+_NO_MATCH_MARKERS = {"无法判断", "无法分类", "none", "unknown", "n/a"}
+
+# 模型经常带标点/引号输出（「无法判断。」「“none”」），比对弃权词前先剥掉这些装饰，
+# 否则「无法判断。」会被下面的包含匹配误命中名字叫「判断」的类别（自测抓到的坑）。
+_DECORATIONS = " \t\n\r。．.!！?？,，;；:：\"'“”‘’「」『』（）()[]【】<>《》"
 
 
 class QuestionClassifierExecutor(NodeExecutor):
@@ -53,7 +68,10 @@ class QuestionClassifierExecutor(NodeExecutor):
         class_lines = "\n".join(
             f"- {c['name']}" + (f"（{c['description']}）" if c.get("description") else "") for c in classes
         )
-        user_prompt = f"可选类别：\n{class_lines}\n\n用户输入：{query}\n\n输出类别名称："
+        user_prompt = (
+            f"可选类别：\n{class_lines}\n\n用户输入：{query}\n\n"
+            "输出类别名称（都不匹配则输出「无法判断」）："
+        )
 
         cfg = resolve_llm_config(
             provider=str(ctx.get("provider") or "custom"),
@@ -118,11 +136,15 @@ def _match_category(text: str, classes: list[dict]) -> dict | None:
     normalized = text.strip().lower()
     if not normalized:
         return None
-    # 1. 精确匹配名称或 id
+    # 1. 精确匹配名称或 id（真有类别就叫「无法判断」时，仍按类别走）
     for c in classes:
         if normalized == str(c["name"]).strip().lower() or normalized == str(c["id"]).strip().lower():
             return c
-    # 2. 包含匹配（模型输出可能带修饰）
+    # 2. 模型明确弃权 → 未命中（放在包含匹配之前，避免「无法判断」被类别名里的
+    #    「判断」二字误命中）。先剥掉标点/引号再比：模型很爱输出「无法判断。」
+    if normalized.strip(_DECORATIONS) in _NO_MATCH_MARKERS:
+        return None
+    # 3. 包含匹配（模型输出可能带修饰）
     for c in classes:
         name = str(c["name"]).strip().lower()
         if name and (name in normalized or normalized in name):

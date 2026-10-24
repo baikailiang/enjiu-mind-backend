@@ -129,6 +129,81 @@ def test_publish_versions_and_rollback(alice_env):
     publish(alice_env.client, wf2["id"])
 
 
+def test_publish_requires_manage_role(api_env):
+    login_as(api_env, 3)  # carol：组织 1 的普通成员
+    wf = create_workflow(api_env.client)
+    resp = api_env.client.post(f"/workflows/{wf['id']}/publish", json={"note": "member"})
+    assert resp.status_code == 403
+    assert "管理员" in resp.json()["detail"]
+
+
+def test_publish_rejects_stale_version_and_revision(alice_env):
+    wf = create_workflow(alice_env.client)
+    assert publish(alice_env.client, wf["id"]) == 1
+
+    stale_version = alice_env.client.post(
+        f"/workflows/{wf['id']}/publish",
+        json={"note": "", "expected_version": 0},
+    )
+    assert stale_version.status_code == 409
+    assert "新版本" in stale_version.json()["detail"]
+
+    stale_revision = alice_env.client.post(
+        f"/workflows/{wf['id']}/publish",
+        json={"note": "", "expected_revision": 999},
+    )
+    assert stale_revision.status_code == 409
+    assert "草稿" in stale_revision.json()["detail"]
+
+
+def test_published_run_records_version_id(alice_env):
+    wf = create_workflow(alice_env.client)
+    publish(alice_env.client, wf["id"])
+    version_id = alice_env.client.get(f"/workflows/{wf['id']}/versions").json()[0]["id"]
+
+    run = alice_env.client.post(
+        f"/workflows/{wf['id']}/run",
+        json={"inputs": {"q": "hi"}, "source": "published"},
+    )
+    assert run.status_code == 200, run.text
+    assert run.json()["workflow_version_id"] == version_id
+
+    draft_run = alice_env.client.post(
+        f"/workflows/{wf['id']}/run",
+        json={"inputs": {"q": "hi"}, "source": "draft"},
+    )
+    assert draft_run.status_code == 200, draft_run.text
+    assert draft_run.json()["workflow_version_id"] is None
+
+
+def test_version_detail_and_export_redact_secrets(alice_env):
+    graph = json.loads(json.dumps(LINEAR_GRAPH))
+    graph["nodes"][1]["data"]["api_key"] = "sk-should-not-leak"
+    graph["nodes"][1]["data"]["headers"] = {
+        "Authorization": "Bearer secret-token",
+        "X-Trace": "ok",
+    }
+    wf = create_workflow(alice_env.client, graph=graph)
+    publish(alice_env.client, wf["id"])
+
+    detail = alice_env.client.get(f"/workflows/{wf['id']}/versions/1")
+    assert detail.status_code == 200, detail.text
+    dumped = json.dumps(detail.json(), ensure_ascii=False)
+    assert "sk-should-not-leak" not in dumped
+    assert "secret-token" not in dumped
+    assert "***" in dumped
+
+    exported = alice_env.client.get(f"/workflows/{wf['id']}/export", params={"format": "json"})
+    assert exported.status_code == 200, exported.text
+    assert "sk-should-not-leak" not in exported.text
+    assert "secret-token" not in exported.text
+
+    # 数据库原始版本仍保留，回滚不能因为展示脱敏而丢配置。
+    rolled_back = alice_env.client.post(f"/workflows/{wf['id']}/versions/1/rollback")
+    assert rolled_back.status_code == 200
+    assert rolled_back.json()["graph_dsl"]["nodes"][1]["data"]["api_key"] == "sk-should-not-leak"
+
+
 def test_cannot_run_unpublished(alice_env):
     wf = create_workflow(alice_env.client)
     resp = alice_env.client.post(f"/workflows/{wf['id']}/run", json={"inputs": {"q": "hi"}})

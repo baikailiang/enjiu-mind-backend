@@ -20,3 +20,24 @@ from app.models.tenant import OrgUnit, Tenant, TenantMember, UserOrgUnit  # noqa
 from app.models.kg_alignment import KgAlignmentCandidate  # noqa: F401
 from app.models.mcp import McpServer, RegisteredTool  # noqa: F401
 from app.models.skill_pack import SkillPack, SkillPackFile, SkillPackImport  # noqa: F401
+from app.models.rag_chat import RagConversation, RagMessage  # noqa: F401
+from app.models.workflow_input_asset import WfInputAsset  # noqa: F401
+from app.models.workflow_app import WfWorkflowApp  # noqa: F401
+from app.models.dingtalk_channel import (  # noqa: F401
+    WfAppDingTalkChannel,
+    WfDingTalkMessage,
+)
+from app.models.feishu_channel import (  # noqa: F401
+    WfAppFeishuChannel,
+    WfFeishuMessage,
+)
+from app.models.workflow_conversation import (  # noqa: F401
+    WfAppConversation,
+    WfAppConversationTurn,
+)
+from app.models.workflow_copilot import (  # noqa: F401
+    WfCopilotEvent,
+    WfCopilotMessage,
+    WfCopilotSession,
+    WfCopilotTurn,
+)

@@ -79,7 +79,11 @@ class VariablePool:
             if full:
                 found, resolved = self.get_ref(full.group(1))
                 if not found:
-                    raise VariableResolutionError(f"变量引用不存在：{{#{full.group(1)}#}}", ref=full.group(1))
+                    # f-string 里 `{{{{` 才输出 `{{`、`}}}}` 才输出 `}}`。少一层转义会把
+                    # 引用语法显示成 `{#ref#}` —— 用户照抄这个写法必然是错的（真机验证发现）
+                    raise VariableResolutionError(
+                        f"变量引用不存在：{{{{#{full.group(1)}#}}}}", ref=full.group(1)
+                    )
                 return resolved
             return _REF_TOKEN_RE.sub(self._substitute, value)
         return value
@@ -101,7 +105,9 @@ class VariablePool:
     def _substitute(self, match: re.Match) -> str:
         found, value = self.get_ref(match.group(1))
         if not found:
-            raise VariableResolutionError(f"变量引用不存在：{{#{match.group(1)}#}}", ref=match.group(1))
+            raise VariableResolutionError(
+                f"变量引用不存在：{{{{#{match.group(1)}#}}}}", ref=match.group(1)
+            )
         return _to_text(value)
 
     def snapshot(self) -> dict[str, dict[str, Any]]:

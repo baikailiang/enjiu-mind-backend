@@ -5,7 +5,7 @@ AI 模型登记的服务层：增删改查 + 默认模型的唯一性维护。
 
 - **归属隔离**：模型默认只属于登记它的组织，列表 / 详情 / 运行时的解析都按
   「本租户 OR 平台级」过滤（见 `list_models` / `get_visible` / `_tenant_scope`）；
-- 大语言模型与视觉模型只允许云厂商（`deploy_type=cloud`），向量模型两种都行；
+- 大语言模型、视觉模型与重排序模型只允许云厂商（`deploy_type=cloud`），向量模型两种都行；
 - 云厂商模型必须选厂商，本地部署不允许带厂商；
 - 同一个模型在一个归属内只能登记一次（见 `duplicate_of`，显示名称不参与判定）；
 - 每个用途里只能有一个激活的模型，**按归属各算一个**（见 `_clear_other_defaults`）；
@@ -34,7 +34,7 @@ from app.services import model_catalog
 
 log = logging.getLogger(__name__)
 
-# 只有向量模型可以本地部署，另外两类必须走云厂商
+# 只有向量模型可以本地部署，其他用途必须走云厂商
 LOCAL_CAPABLE_TYPES = (MODEL_TYPE_EMBEDDING,)
 
 
@@ -48,7 +48,7 @@ def validate_payload(payload: AiModelCreate) -> None:
         payload.deploy_type == DEPLOY_TYPE_LOCAL
         and payload.model_type not in LOCAL_CAPABLE_TYPES
     ):
-        raise ModelValidationError("大语言模型与视觉模型只支持云厂商接入")
+        raise ModelValidationError("大语言模型、视觉模型与重排序模型只支持云厂商接入")
 
     if payload.deploy_type == DEPLOY_TYPE_CLOUD:
         if not payload.vendor:
@@ -64,7 +64,7 @@ def validate_payload(payload: AiModelCreate) -> None:
 
     # 向量模型不允许手动填写模型名：必须来自厂商目录（本地部署则来自本地清单）
     # 的候选。目录外的名字服务端查不到维度（见 _resolve_dimension），配置出来
-    # 的模型也没法保证能调通。另两类（llm / vlm）不在此限
+    # 的模型也没法保证能调通。其余用途（llm / vlm / rerank）不在此限
     if payload.model_type == MODEL_TYPE_EMBEDDING:
         if payload.deploy_type == DEPLOY_TYPE_LOCAL:
             choices = model_catalog.LOCAL_EMBEDDING_MODELS
@@ -92,7 +92,7 @@ def _resolve_dimension(
     物理属性，由服务端查目录定，不接受请求传入。返回 None 表示目录里没有这个
     模型名——create 已被 validate_payload 拦住（模型名必须在候选里），到不了这；
     update 里查不到（存量目录外模型名、未换名）保留原值。
-    另两类用途没有维度，一律返回 None。
+    另几类用途没有维度，一律返回 None。
     """
     if model_type != MODEL_TYPE_EMBEDDING:
         return None

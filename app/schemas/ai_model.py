@@ -9,7 +9,7 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-ModelType = Literal["embedding", "llm", "vlm"]
+ModelType = Literal["embedding", "llm", "vlm", "rerank"]
 DeployType = Literal["local", "cloud"]
 
 
@@ -30,7 +30,7 @@ class AiModelBase(BaseModel):
     model_config = ConfigDict(protected_namespaces=())
 
     name: str = Field(min_length=1, max_length=64, description="显示名称")
-    model_type: ModelType = Field(description="用途：embedding/llm/vlm")
+    model_type: ModelType = Field(description="用途：embedding/llm/vlm/rerank")
     deploy_type: DeployType = Field(description="部署方式：local/cloud")
     vendor: str = Field(default="", max_length=32, description="云厂商标识，本地部署留空")
     model_name: str = Field(min_length=1, max_length=128, description="调用时传的模型名")

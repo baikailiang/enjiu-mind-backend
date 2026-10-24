@@ -44,8 +44,12 @@ from app.schemas.skill_pack import (
     SkillPackMarketSearchResponse,
     SkillPackOut,
     SkillPackScriptPolicyRequest,
+    SkillHubInstallRequest,
+    SkillHubMarketItem,
+    SkillHubMarketSearchResponse,
 )
 from app.services import skill_pack_service as svc
+from app.services import skillhub_service as skillhub
 from app.services.skill_pack_service import SkillManifest, SkillPackError
 from app.services.storage import StorageError, get_storage
 
@@ -135,6 +139,7 @@ def _to_out(pack: SkillPack, risk_level: str) -> SkillPackOut:
         script_count=pack.script_count,
         file_count=pack.file_count,
         risk_level=risk_level,
+        requires_authorization=str(meta.get(skillhub.META_AUTH_KEY, "")).lower() in ("1", "true", "yes"),
         owner_id=pack.owner_id,
         created_at=pack.created_at,
         updated_at=pack.updated_at,
@@ -159,6 +164,14 @@ def _authored_files(manifest: SkillManifest, extra: Optional[dict[str, bytes]] =
             if rel and rel != "SKILL.md":
                 files[rel] = data
     return files
+
+
+def _merge_optional(current: Optional[str], incoming: Optional[str]) -> Optional[str]:
+    """部分更新语义：None = 客户端没提交该字段 → 沿用旧值；空串 = 显式清空。"""
+    if incoming is None:
+        return current
+    text = incoming.strip()
+    return text or None
 
 
 # ── 列表 / 详情 / 文件 / 导出 ───────────────────────────────────────────────
@@ -284,6 +297,73 @@ def market_install(
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+@router.get(
+    "/market/skillhub/search",
+    response_model=SkillHubMarketSearchResponse,
+    summary="搜索 SkillHub 市场（skillhub.cn）",
+)
+def skillhub_market_search(
+    ctx: OrgAdminDep,
+    q: str = Query(default="", max_length=100, description="关键词；留空取热门"),
+    page: int = Query(default=1, ge=1, le=100),
+    page_size: int = Query(default=20, ge=1, le=50),
+) -> SkillHubMarketSearchResponse:
+    try:
+        items, total = skillhub.search(q.strip(), page=page, page_size=page_size)
+    except SkillPackError as exc:
+        raise _http_for_error(exc) from exc
+    return SkillHubMarketSearchResponse(
+        items=[SkillHubMarketItem(**item) for item in items],
+        total=total,
+        page=page,
+        page_size=page_size,
+        query=q,
+    )
+
+
+@router.post(
+    "/market/skillhub/install",
+    response_model=SkillPackOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="从 SkillHub 安装（zip 直下，不走 git）",
+)
+def skillhub_market_install(
+    payload: SkillHubInstallRequest,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: OrgAdminDep,
+) -> SkillPackOut:
+    """下载 → 归一化 → 落库。
+
+    付费技能**允许安装**，只在 metadata 与响应里标 `requires_authorization=True`：
+    能不能真跑起来取决于管理员是否已在该平台拿到授权，这一步不由我们拦。
+    """
+    namespace = payload.namespace.strip()
+    slug = payload.slug.strip()
+    ref = f"{namespace}/{slug}"
+    history = {"tenant_id": ctx.tenant_id, "source_type": "market",
+               "source_ref": ref, "operator_id": ctx.user_id}
+    try:
+        detail = skillhub.fetch_detail(namespace, slug)  # 尽力而为，失败返回 {}
+        files = skillhub.download_pack(namespace, slug)
+        # 中文 name（如「喜鹊标书解读」）不合规，用 ASCII slug 兜底，原名另存
+        files, renamed_from = skillhub.normalize_import_name(files, fallback=slug)
+        meta = skillhub.build_metadata(
+            detail, namespace=namespace, slug=slug, renamed_from=renamed_from
+        )
+        pack, risk = _create(
+            db, ctx, files,
+            source_type="market",
+            source_url=f"https://skillhub.cn/skills/{ref}",
+            display_name=payload.display_name or skillhub.display_name_from(detail),
+            extra_metadata=meta,
+        )
+        return _to_out(pack, risk)
+    except SkillPackError as exc:
+        svc.record_import(db, result=SKILL_IMPORT_FAILED, message=str(exc), **history)
+        db.commit()
+        raise _http_for_error(exc) from exc
+
+
 @router.post("/draft", response_model=SkillPackDraftOut, summary="从示例反推技能包草稿")
 def draft_from_example(
     payload: SkillPackDraftRequest,
@@ -339,12 +419,20 @@ def _draft_out(manifest: SkillManifest, source_text: str) -> SkillPackDraftOut:
 
 
 def _create(
-    db: Session, ctx, files: dict[str, bytes], *, source_type: str, source_url: Optional[str] = None
+    db: Session,
+    ctx,
+    files: dict[str, bytes],
+    *,
+    source_type: str,
+    source_url: Optional[str] = None,
+    display_name: Optional[str] = None,
+    extra_metadata: Optional[dict[str, str]] = None,
 ) -> tuple[SkillPack, str]:
     """统一落库；返回 (pack, risk_level)。"""
     pack, analysis = svc.create_or_replace_pack(
         db, tenant_id=ctx.tenant_id, owner_id=ctx.user_id, files=files,
-        source_type=source_type, source_url=source_url,
+        source_type=source_type, source_url=source_url, display_name=display_name,
+        extra_metadata=extra_metadata,
     )
     return pack, analysis.risk_level
 
@@ -416,7 +504,8 @@ def create_authored(
         license=(payload.license or None),
         compatibility=(payload.compatibility or None),
         allowed_tools=(payload.allowed_tools or "").strip(),
-        body=payload.body or "",
+        # 用户可能把整份 SKILL.md（含 frontmatter）粘进正文，统一下剥掉再重新生成
+        body=svc.strip_frontmatter(payload.body or ""),
     )
     try:
         pack, analysis = svc.create_or_replace_pack(
@@ -446,19 +535,29 @@ def update_pack(
     # 保留已有附件，只重写 SKILL.md
     existing = svc.load_pack_files(db, pack)
     existing.pop("SKILL.md", None)
+    # 未提交（None）= 沿用库里的旧值；提交空串 = 显式清空。
+    # 编辑器只渲染部分字段，若这里一律 `payload.x or None`，编辑一次就会把
+    # license / compatibility / allowed_tools 抹掉（导入包尤其明显）。
     manifest = SkillManifest(
         name=pack.name,
         description=payload.description.strip(),
-        license=(payload.license or None),
-        compatibility=(payload.compatibility or None),
-        allowed_tools=(payload.allowed_tools or "").strip(),
-        body=payload.body or "",
+        license=_merge_optional(pack.license, payload.license),
+        compatibility=_merge_optional(pack.compatibility, payload.compatibility),
+        allowed_tools=_merge_optional(pack.allowed_tools, payload.allowed_tools) or "",
+        # 详情返回的 body 是整份 SKILL.md，编辑器会原样提交回来；不剥离会每次编辑叠一层 frontmatter
+        body=svc.strip_frontmatter(payload.body or ""),
     )
     try:
         pack, analysis = svc.create_or_replace_pack(
             db, tenant_id=ctx.tenant_id, owner_id=ctx.user_id,
             files=_authored_files(manifest, existing), source_type=pack.source_type or "authored",
-            display_name=payload.display_name, replace=True,
+            # 没提交就沿用；显式清空则回退成包名（display_name 是 NOT NULL，不能置空）
+            display_name=(
+                pack.display_name
+                if payload.display_name is None
+                else (payload.display_name.strip() or pack.name)
+            ),
+            replace=True,
         )
     except SkillPackError as exc:
         raise _http_for_error(exc) from exc

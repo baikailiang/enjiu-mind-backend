@@ -128,6 +128,43 @@ def test_node_config_validation():
         parse_graph(make_dsl([make_node("s", "start"), make_node("h", "http_request", {"url": "ftp://x"})], [make_edge("s", "h")]))
 
 
+def test_capability_tool_node_validation():
+    """能力调用节点按 source 校验；无 source 的旧 REST 配置仍然兼容。"""
+    def parse_tool(data):
+        return parse_graph(make_dsl(
+            [make_node("s", "start"), make_node("t", "tool_call", data), make_node("e", "end")],
+            [make_edge("s", "t"), make_edge("t", "e")],
+        ))
+
+    with pytest.raises(WorkflowDSLError, match="MCP 服务器"):
+        parse_tool({"source": "mcp", "tool_id": 1})
+    with pytest.raises(WorkflowDSLError, match="MCP 工具"):
+        parse_tool({"source": "mcp", "server_id": 1})
+    with pytest.raises(WorkflowDSLError, match="技能包"):
+        parse_tool({"source": "skill"})
+    with pytest.raises(WorkflowDSLError, match="来源"):
+        parse_tool({"source": "http"})
+    with pytest.raises(WorkflowDSLError, match="URL"):
+        parse_tool({})
+
+    mcp = parse_tool({"source": "mcp", "server_id": 16, "tool_id": 103}).node("t")
+    mcp_names = [v["name"] for v in node_output_schema(mcp)]
+    assert mcp_names == ["text", "structured", "raw", "source", "name"]
+    skill = parse_tool({"source": "skill", "skill_id": 32}).node("t")
+    assert [v["name"] for v in node_output_schema(skill)] == mcp_names
+    legacy = parse_tool({"url": "https://example.com/api"}).node("t")
+    assert [v["name"] for v in node_output_schema(legacy)] == ["status_code", "data", "body", "headers"]
+
+    with pytest.raises(WorkflowDSLError, match="脚本"):
+        parse_tool({"source": "skill", "skill_id": 32, "execution_mode": "script"})
+    with pytest.raises(WorkflowDSLError, match="执行方式"):
+        parse_tool({"source": "skill", "skill_id": 32, "execution_mode": "shell"})
+    parse_tool({
+        "source": "skill", "skill_id": 32, "execution_mode": "script",
+        "script_path": "scripts/main.py",
+    })
+
+
 def test_node_output_schema():
     start = make_node("s", "start", {"variables": [{"name": "q", "type": "string"}]})
     assert node_output_schema(parse_graph(make_dsl([start, make_node("e", "end")], [make_edge("s", "e")])).node("s"))[0]["name"] == "q"

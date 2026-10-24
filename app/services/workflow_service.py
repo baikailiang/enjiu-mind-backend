@@ -158,6 +158,13 @@ def update_workflow(
 
 def delete_workflow(db: Session, tenant_id: int, workflow_id: int) -> None:
     wf = get_workflow(db, tenant_id, workflow_id)
+    # 应用是工作流的发布 facade，工作流删除后不能留下孤儿访问入口。
+    from app.models.workflow_app import WfWorkflowApp
+
+    db.query(WfWorkflowApp).filter(
+        WfWorkflowApp.tenant_id == tenant_id,
+        WfWorkflowApp.workflow_id == workflow_id,
+    ).delete(synchronize_session=False)
     # 级联清理本租户的运行数据。
     # 注意 wf_node_execution_logs 是后加的诊断明细表（0018），三张表都要清：
     # 漏掉它会让每次删除工作流都在库里留下孤儿行——那些行里带着 inputs / outputs
@@ -235,8 +242,27 @@ def auto_version_note(graph: dict[str, Any] | None) -> str:
     return " · ".join(parts)
 
 
-def publish_workflow(db: Session, tenant_id: int, workflow_id: int, user_id: int, note: str = "") -> int:
+def publish_workflow(
+    db: Session,
+    tenant_id: int,
+    workflow_id: int,
+    user_id: int,
+    note: str = "",
+    *,
+    expected_revision: Optional[int] = None,
+    expected_version: Optional[int] = None,
+) -> int:
     wf = get_workflow(db, tenant_id, workflow_id, for_update=True)
+    if expected_revision is not None and wf.revision != expected_revision:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="草稿已在别处更新，已取消发布；请刷新页面后重试",
+        )
+    if expected_version is not None and wf.version != expected_version:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="该工作流已经发布过新版本，已取消本次发布；请刷新页面后重试",
+        )
     if wf.graph_dsl is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="草稿为空，请先编排工作流")
     parse_graph(wf.graph_dsl)  # 发布前强校验
@@ -272,6 +298,21 @@ def list_versions(db: Session, tenant_id: int, workflow_id: int) -> list[WfWorkf
         )
         .scalars()
         .all()
+    )
+
+
+def published_version_id(
+    db: Session, tenant_id: int, wf: WfWorkflow
+) -> Optional[int]:
+    """返回当前 published_graph_dsl 对应的版本行 id；老数据没有版本行时返回 None。"""
+    if not wf.published_graph_dsl:
+        return None
+    return db.scalar(
+        select(WfWorkflowVersion.id).where(
+            WfWorkflowVersion.tenant_id == tenant_id,
+            WfWorkflowVersion.workflow_id == wf.id,
+            WfWorkflowVersion.version == wf.version,
+        )
     )
 
 
@@ -412,26 +453,40 @@ def list_runs(db: Session, tenant_id: int, workflow_id: int, page: int = 1, page
 
 
 def list_node_executions(db: Session, tenant_id: int, run_id: int) -> list[WfNodeExecution]:
-    return (
-        db.execute(
-            select(WfNodeExecution)
-            .where(WfNodeExecution.tenant_id == tenant_id, WfNodeExecution.run_id == run_id)
-            .order_by(WfNodeExecution.sequence)
-        )
-        .scalars()
-        .all()
-    )
+    """按执行顺序取节点记录。
+
+    分两步查：先只取 id（小行，排序不会碰到大 JSON），再按 id 取整行。
+    节点输出最大可到几十万字符（文档正文），直接 `SELECT * ... ORDER BY sequence`
+    会让 MySQL 对含大 JSON 的整行做 filesort，默认 sort buffer 下报
+    `Out of sort memory` —— 运行明明成功了，详情接口却 500。
+    """
+    ids = db.execute(
+        select(WfNodeExecution.id)
+        .where(WfNodeExecution.tenant_id == tenant_id, WfNodeExecution.run_id == run_id)
+        .order_by(WfNodeExecution.sequence)
+    ).scalars().all()
+    if not ids:
+        return []
+    rows = db.execute(select(WfNodeExecution).where(WfNodeExecution.id.in_(ids))).scalars().all()
+    by_id = {row.id: row for row in rows}
+    return [by_id[item] for item in ids if item in by_id]
 
 
 def list_run_logs(db: Session, tenant_id: int, workflow_id: int, run_id: int) -> list[WfNodeExecutionLog]:
-    """运行级节点诊断日志（严格租户过滤；运行必须属于该租户的该工作流）。"""
+    """运行级节点诊断日志（严格租户过滤；运行必须属于该租户的该工作流）。
+
+    与 `list_node_executions` 同样分两步取，避免大 JSON 整行参与 filesort。
+    """
     get_run(db, tenant_id, workflow_id, run_id)
-    return (
-        db.execute(
-            select(WfNodeExecutionLog)
-            .where(WfNodeExecutionLog.tenant_id == tenant_id, WfNodeExecutionLog.run_id == run_id)
-            .order_by(WfNodeExecutionLog.sequence)
-        )
-        .scalars()
-        .all()
-    )
+    ids = db.execute(
+        select(WfNodeExecutionLog.id)
+        .where(WfNodeExecutionLog.tenant_id == tenant_id, WfNodeExecutionLog.run_id == run_id)
+        .order_by(WfNodeExecutionLog.sequence)
+    ).scalars().all()
+    if not ids:
+        return []
+    rows = db.execute(
+        select(WfNodeExecutionLog).where(WfNodeExecutionLog.id.in_(ids))
+    ).scalars().all()
+    by_id = {row.id: row for row in rows}
+    return [by_id[item] for item in ids if item in by_id]

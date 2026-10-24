@@ -25,7 +25,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.services import dashscope_client, volces_client, zhipu_client
+from app.services import dashscope_client, endpoint_router, volces_client, zhipu_client
 
 log = logging.getLogger(__name__)
 
@@ -198,28 +198,51 @@ def parse_summary_json(text: str) -> ParsedSummary:
 # ── LLM 同步调用（worker 是同步上下文） ────────────────────────────────────
 
 
-def chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str) -> str:
-    """一次同步对话调用，按地址路由（DashScope/智谱/火山 SDK 或 OpenAI 兼容）。"""
-    if dashscope_client.is_dashscope_native_base(api_base):
+def chat_text(
+    messages: list[dict],
+    *,
+    api_base: str,
+    api_key: str,
+    model: str,
+    extra_body: Optional[dict] = None,
+) -> str:
+    """一次同步对话调用，按地址路由（DashScope/智谱/火山 SDK 或 OpenAI 兼容）。
+
+    `extra_body` 是厂商特有的生成参数（如关闭思考），直接并进请求体；
+    不传则行为与原先完全一致。
+
+    归属判定只做一次（`endpoint_router.classify`），不再串三个 probe：原来的
+    写法里 dashscope 排第一，一旦判错后面两家永远轮不到，且判据散在多处。
+    """
+    ep = endpoint_router.classify(api_base)
+    if ep.kind == endpoint_router.KIND_DASHSCOPE_NATIVE:
         text, _ = dashscope_client.text_generation(
             messages, model=model, api_key=api_key, api_base=api_base,
-            temperature=SUMMARY_TEMPERATURE
+            temperature=SUMMARY_TEMPERATURE, extra_body=extra_body
         )
         return text
-    if zhipu_client.is_zhipu_base(api_base):
+    if ep.kind == endpoint_router.KIND_ZHIPU:
         text, _ = zhipu_client.text_generation(
             messages, model=model, api_key=api_key, api_base=api_base,
-            temperature=SUMMARY_TEMPERATURE
+            temperature=SUMMARY_TEMPERATURE, extra_body=extra_body
         )
         return text
-    if volces_client.is_volces_base(api_base):
+    if ep.kind == endpoint_router.KIND_VOLCES:
         text, _ = volces_client.text_generation(
             messages, model=model, api_key=api_key, api_base=api_base,
-            temperature=SUMMARY_TEMPERATURE
+            temperature=SUMMARY_TEMPERATURE, extra_body=extra_body
         )
         return text
 
     endpoint = api_base.rstrip("/") + "/chat/completions"
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "temperature": SUMMARY_TEMPERATURE,
+    }
+    if extra_body:
+        body.update(extra_body)
     try:
         response = httpx.post(
             endpoint,
@@ -227,12 +250,7 @@ def chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str) 
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {api_key}",
             },
-            json={
-                "model": model,
-                "messages": messages,
-                "stream": False,
-                "temperature": SUMMARY_TEMPERATURE,
-            },
+            json=body,
             timeout=settings.SUMMARY_TIMEOUT,
         )
         response.raise_for_status()
@@ -347,11 +365,31 @@ def summarize_document(
 
     last_error: Optional[Exception] = None
     messages = base_messages
+    # 概览是「照正文重组」，不需要推理：所有厂商统一按「关闭思考」发参数。
+    # 但各家的参数形态完全不同（阿里云 enable_thinking、智谱/火山 thinking.type、
+    # 月之暗面/百度 reasoning_effort、混元两者叠加…），差异全部记在
+    # `model_catalog.THINKING_PROFILES` 里，这里只做一次翻译，不按厂商写分支。
+    # 关闭不了的模型（glm-5.3 / glm-4.7 强制思考、kimi-k2.7-code 无参数、
+    # 未登记的 MiniMax / 百度模型）由那张表降级成最低档或返回空，不会报错。
+    from app.services import thinking_params
+
+    extra_body = thinking_params.thinking_body(
+        "off", vendor=(llm.provider or "").lower(), model=llm.model
+    )
+    # 少数组合会拒收这些参数：例如把 GLM-5.3 挂到阿里云兼容端点上，
+    # enable_thinking=false 不被接受、直接 400。这类失败不该让整份概览作废，
+    # 所以一旦调用失败就摘掉参数，用厂商默认行为把内容拿回来。
+    drop_extra_body = False
+
     for attempt in range(settings.SUMMARY_MAX_RETRIES + 1):
         reply = ""
         try:
             reply = chat_text(
-                messages, api_base=llm.api_base, api_key=llm.api_key, model=llm.model
+                messages,
+                api_base=llm.api_base,
+                api_key=llm.api_key,
+                model=llm.model,
+                extra_body=None if drop_extra_body else extra_body,
             )
             parsed = parse_summary_json(reply)
             # overview 是这份产物的主体，缺了等于没交作业。当成可重试的失败，
@@ -360,6 +398,16 @@ def summarize_document(
                 raise ValueError("模型没有返回 overview 字段")
         except (RuntimeError, ValueError) as exc:
             last_error = exc
+            # 调用层失败（参数被拒 / 网关不认识该字段）：下一轮不再带生成参数。
+            # 只是解析失败（ValueError）则保留参数，这两类失败的处置不同。
+            if extra_body and not drop_extra_body and isinstance(exc, RuntimeError):
+                drop_extra_body = True
+                log.warning(
+                    "知识概览：带思考参数调用失败，改用厂商默认参数重试 task_id=%s 参数=%s 原因=%s",
+                    task_id,
+                    extra_body,
+                    exc,
+                )
             if attempt < settings.SUMMARY_MAX_RETRIES:
                 # 只有真拿到回复才追加纠正轮；纯网络错误重发原问题即可
                 if reply:

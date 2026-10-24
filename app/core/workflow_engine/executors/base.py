@@ -35,11 +35,17 @@ class NodeExecutionContext:
     node: NodeSpec
     graph: GraphSpec
     pool: VariablePool
+    #: 当前运行所属工作流。用户上传的输入资产按 tenant + workflow 复核；
+    #: 单节点试跑没有工作流上下文（None），资产引用会被拒绝。
+    workflow_id: Optional[int] = None
     #: **发起这次运行的人**（端点上的 `user.id`）。节点要按"调用方"做数据权限过滤时靠它
     #: —— 例如知识检索节点必须用**调用方的钥匙包**拼 Milvus 前置过滤，而不是"库自己的租户"
     #: （后者对任何调用方都恒成立，等于这条路径上隔离失效）。单节点试跑/程序化调用可能为 None。
     user_id: Optional[int] = None
     inputs: dict[str, Any] = field(default_factory=dict)
+    #: 会话记忆：由应用层加载后传入。只有显式开启 use_conversation_history 的
+    #: LLM 节点会读取；其余节点完全忽略。
+    conversation_history: list[dict[str, str]] = field(default_factory=list)
     # LLM 流式增量回调（整图流式运行时由引擎注入）
     emit_delta: Callable[[str], None] = lambda _text: None
     # 是否处于流式调试模式

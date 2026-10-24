@@ -16,6 +16,7 @@ from app.core import request_limits
 from app.core.workflow_engine import WorkflowDSLError, parse_graph, upstream_variables
 from app.core.workflow_engine import runner as wf_runner
 from app.core.workflow_engine.errors import classify
+from app.core.workflow_engine.redaction import redact_obj
 from app.models.tenant import Tenant
 from app.models.user import User
 from app.schemas.common import Page
@@ -38,6 +39,7 @@ from app.schemas.workflow import (
     WorkflowVersionDetailOut,
     WorkflowVersionOut,
 )
+from app.services import workflow_run_access as run_access
 from app.services import workflow_service as svc
 from app.services.workflow_service import TenantContext
 
@@ -220,8 +222,13 @@ def delete_workflow(db: DbDep, ctx: TenantDep, workflow_id: int) -> dict:
 # ============================================================
 @router.post("/{workflow_id}/publish", summary="发布草图为新版本")
 def publish(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, body: PublishRequest) -> dict:
+    _require_manage(ctx)
     try:
-        version = svc.publish_workflow(db, ctx.tenant_id, workflow_id, user.id, body.note)
+        version = svc.publish_workflow(
+            db, ctx.tenant_id, workflow_id, user.id, body.note,
+            expected_revision=body.expected_revision,
+            expected_version=body.expected_version,
+        )
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
     return {"version": version}
@@ -254,7 +261,9 @@ def version_detail(db: DbDep, ctx: TenantDep, workflow_id: int, version: int) ->
         note=v.note,
         created_at=v.created_at,
         created_by=v.created_by,
-        graph_dsl=v.graph_dsl or {},
+        # 版本历史是给同租户成员看的：图里的 api_key/token 等敏感值统一掩码，
+        # 回滚仍使用数据库原始快照，不受这里影响。
+        graph_dsl=redact_obj(v.graph_dsl or {}),
         **svc.version_summary(v),
     )
 
@@ -270,6 +279,8 @@ def export_dsl(db: DbDep, ctx: TenantDep, workflow_id: int,
                fmt: Literal["yaml", "json"] = Query(default="yaml", alias="format")) -> Response:
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
     graph = wf.graph_dsl or {"version": "1.0", "nodes": [], "edges": [], "features": {}}
+    # 导出文件会离开系统边界：敏感配置只导出掩码值，避免把密钥带进下载文件。
+    graph = redact_obj(graph)
     if fmt == "yaml":
         content = svc.export_yaml(wf, graph)
         return Response(content, media_type="application/x-yaml; charset=utf-8",
@@ -330,12 +341,17 @@ def _release_request_session(db: Session) -> None:
 async def run_workflow(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, body: RunCreate) -> RunDetail:
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
     graph = _pick_graph(wf, body.source)
+    workflow_version_id = (
+        svc.published_version_id(db, ctx.tenant_id, wf)
+        if body.source == "published" else None
+    )
     _release_request_session(db)
     try:
         handle = await wf_runner.start_run(
             graph_dsl=graph, inputs=body.inputs,
             tenant_id=ctx.tenant_id, user_id=user.id, workflow_id=workflow_id,
             source=body.source, trigger="api",
+            workflow_version_id=workflow_version_id,
             stream=False,
         )
         await handle.finished.wait()
@@ -351,39 +367,102 @@ async def run_workflow(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: in
     return _run_detail(db, ctx.tenant_id, workflow_id, handle.run_id)
 
 
-def _run_detail(db: Session, tenant_id: int, workflow_id: int, run_id: int) -> RunDetail:
+def _run_detail(
+    db: Session,
+    tenant_id: int,
+    workflow_id: int,
+    run_id: int,
+    *,
+    payload_visible: bool = True,
+) -> RunDetail:
     run = svc.get_run(db, tenant_id, workflow_id, run_id)
     nodes = svc.list_node_executions(db, tenant_id, run_id)
+    # 紧凑表只有 error_message；错误码 / 排错建议 / 结构化上下文在诊断表里（缺陷 Q4），
+    # 按 node_id 合并过来，让运行详情与单节点试跑的口径一致。
+    diagnostics = {
+        row.node_id: row
+        for row in svc.list_run_logs(db, tenant_id, workflow_id, run_id)
+    }
+    node_items: list[NodeExecutionOut] = []
+    for node in nodes:
+        item = NodeExecutionOut.model_validate(node)
+        log_row = diagnostics.get(node.node_id)
+        if log_row is not None:
+            item.error_code = log_row.error_type
+            item.error_suggestion = log_row.error_suggestion
+            if payload_visible:
+                item.error_detail = log_row.error_detail
+        if not payload_visible:
+            # 元数据（节点名/状态/耗时/错误码）仍可见；正文和结构化诊断不返回。
+            # error_message 可能夹带模型/工具原文，按 payload 处理；错误码和节点还在。
+            item.inputs = None
+            item.outputs = None
+            item.error_message = None
+            item.error_detail = None
+            item.execution_metadata = None
+        node_items.append(item)
     return RunDetail(
-        id=run.id, workflow_id=run.workflow_id, status=run.status,
+        id=run.id, workflow_id=run.workflow_id,
+        workflow_version_id=run.workflow_version_id,
+        status=run.status,
         trigger=run.trigger, source=run.source,
         elapsed_time=run.elapsed_time, total_tokens=run.total_tokens,
-        error_message=run.error_message,
+        error_message=run.error_message if payload_visible else None,
         error_node_id=run.error_node_id, error_code=run.error_code,
+        created_by=run.created_by,
+        payload_visible=payload_visible,
         created_at=run.created_at,
-        inputs=run.inputs, outputs=run.outputs,
-        node_executions=[NodeExecutionOut.model_validate(n) for n in nodes],
+        inputs=run.inputs if payload_visible else None,
+        outputs=run.outputs if payload_visible else None,
+        node_executions=node_items,
     )
 
 
 @router.get("/{workflow_id}/runs/{run_id}/logs", summary="运行级节点排错日志（诊断明细）")
-def get_run_logs(db: DbDep, ctx: TenantDep, workflow_id: int, run_id: int) -> list[NodeExecutionLogOut]:
+def get_run_logs(
+    db: DbDep, ctx: TenantDep, perm: PermissionDep, workflow_id: int, run_id: int
+) -> list[NodeExecutionLogOut]:
+    run = svc.get_run(db, ctx.tenant_id, workflow_id, run_id)
+    if not run_access.can_view_run_payload(db, run, perm):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="运行正文受知识库/文件权限限制，无权查看节点日志",
+        )
     rows = svc.list_run_logs(db, ctx.tenant_id, workflow_id, run_id)
     return [NodeExecutionLogOut.model_validate(r) for r in rows]
 
 
 @router.get("/{workflow_id}/runs", summary="运行记录列表")
-def list_runs(db: DbDep, ctx: TenantDep, workflow_id: int,
-              page: int = Query(default=1, ge=1), page_size: int = Query(default=20, ge=1, le=100)) -> Page[RunSummary]:
-    items, total = svc.list_runs(db, ctx.tenant_id, workflow_id, page, page_size)
-    return Page[RunSummary](
-        items=[RunSummary.model_validate(r) for r in items], total=total, page=page, size=page_size,
-    )
+def list_runs(
+    db: DbDep, ctx: TenantDep, perm: PermissionDep, workflow_id: int,
+    page: int = Query(default=1, ge=1), page_size: int = Query(default=20, ge=1, le=100),
+) -> Page[RunSummary]:
+    runs, total = svc.list_runs(db, ctx.tenant_id, workflow_id, page, page_size)
+    visibility = run_access.payload_visibility_map(db, list(runs), perm)
+    items = []
+    for run in runs:
+        payload_visible = visibility.get(int(run.id), True)
+        items.append(
+            RunSummary.model_validate(run).model_copy(
+                update={
+                    "payload_visible": payload_visible,
+                    # 列表只保留稳定错误码/节点；原始 message 可能夹带正文。
+                    "error_message": run.error_message if payload_visible else None,
+                }
+            )
+        )
+    return Page[RunSummary](items=items, total=total, page=page, size=page_size)
 
 
 @router.get("/{workflow_id}/runs/{run_id}", summary="运行详情（含节点执行记录）")
-def get_run(db: DbDep, ctx: TenantDep, workflow_id: int, run_id: int) -> RunDetail:
-    return _run_detail(db, ctx.tenant_id, workflow_id, run_id)
+def get_run(
+    db: DbDep, ctx: TenantDep, perm: PermissionDep, workflow_id: int, run_id: int
+) -> RunDetail:
+    run = svc.get_run(db, ctx.tenant_id, workflow_id, run_id)
+    payload_visible = run_access.can_view_run_payload(db, run, perm)
+    return _run_detail(
+        db, ctx.tenant_id, workflow_id, run_id, payload_visible=payload_visible
+    )
 
 
 @router.post("/{workflow_id}/runs/{run_id}/stop", summary="停止进行中的运行")
@@ -431,6 +510,10 @@ async def run_stream_post(
 ) -> StreamingResponse:
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
     graph = _pick_graph(wf, body.source)
+    workflow_version_id = (
+        svc.published_version_id(db, ctx.tenant_id, wf)
+        if body.source == "published" else None
+    )
     # SSE 流会持续到整趟运行结束，而请求级会话要到流结束才被释放 —— 同样要在
     # 开跑前把连接还回池子（审计 #14，理由见 _release_request_session）
     _release_request_session(db)
@@ -439,6 +522,7 @@ async def run_stream_post(
             graph_dsl=graph, inputs=body.inputs,
             tenant_id=ctx.tenant_id, user_id=user.id, workflow_id=workflow_id,
             source=body.source, trigger="debug",
+            workflow_version_id=workflow_version_id,
             stream=True,
         )
     except WorkflowDSLError as exc:
@@ -462,12 +546,17 @@ async def run_stream_get(
         raise HTTPException(status_code=400, detail="inputs 必须是 JSON 对象字符串") from exc
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
     graph = _pick_graph(wf, source)
+    workflow_version_id = (
+        svc.published_version_id(db, ctx.tenant_id, wf)
+        if source == "published" else None
+    )
     _release_request_session(db)
     try:
         handle = await wf_runner.start_run(
             graph_dsl=graph, inputs=parsed_inputs,
             tenant_id=ctx.tenant_id, user_id=user.id, workflow_id=workflow_id,
             source=source, trigger="debug",
+            workflow_version_id=workflow_version_id,
             stream=True,
         )
     except WorkflowDSLError as exc:

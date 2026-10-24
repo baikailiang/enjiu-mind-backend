@@ -310,11 +310,12 @@ class MilvusMediaWriter:
 
 @component
 class MilvusMediaRetriever:
-    """向量检索。命中的音视频记录带 `start_time`（秒），前端拿它跳转播放。
+    """向量 + BM25 混合检索。命中的音视频记录带 `start_time`（秒），前端拿它跳转播放。
 
     过滤维度只开放 kb_id / media_type / content_kind / task_id 四项，取值在
     `milvus_client.build_filter` 里查白名单后才拼进表达式——这里刻意不做 Haystack
     那种通用 `filters` 字典，避免把 Milvus 的表达式拼接暴露给调用方。
+    `query` 是原始查询文本，供 BM25 通道使用；不传时退回纯向量检索。
     """
 
     def __init__(
@@ -334,6 +335,7 @@ class MilvusMediaRetriever:
     def run(
         self,
         embedding: list[float],
+        query: Optional[str] = None,
         top_k: Optional[int] = None,
         kb_id: Optional[int] = None,
         media_types: Optional[Sequence[str]] = None,
@@ -343,7 +345,8 @@ class MilvusMediaRetriever:
     ) -> dict:
         # 运行时传的优先，没传就用构造时的默认值。permission 是
         # permission_service.milvus_prefilter() 拼好的租户前置过滤表达式，
-        # None 表示不过滤（内部维护场景 / 未迁移集合）
+        # None 表示不过滤（内部维护场景 / 未迁移集合）。
+        # query 是原始查询文本，供 BM25 稀疏通道使用；不传则退回纯向量检索
         hits = milvus_client.search(
             embedding,
             top_k=top_k if top_k is not None else self.top_k,
@@ -354,6 +357,7 @@ class MilvusMediaRetriever:
             ),
             task_ids=task_ids,
             permission=permission,
+            query_text=query,
         )
         documents = [row_to_document(hit) for hit in hits]
         log.info("Haystack 检索命中 %d 条", len(documents))
@@ -373,7 +377,7 @@ class VendorChatGenerator:
     才交给 Haystack 自带的 `OpenAIGenerator`。
 
     路由判据与 `summary_service.chat_text`、各 executors 完全一致——按地址判断，
-    不硬编码厂商（见 `dashscope_client.is_dashscope_native_base` 等三个 probe）。
+    不硬编码厂商（统一走 `endpoint_router.classify`，一次判定给出协议归属）。
     注意阿里云用的是「原生端点」判定而不是「是不是阿里云」：兼容端点
     （`.../compatible-mode/v1`）走 OpenAI 兼容协议，见 llm.py 的说明。
     """
@@ -396,23 +400,30 @@ class VendorChatGenerator:
     @component.output_types(replies=list[str])
     def run(self, prompt: str) -> dict:
         # 惰性导入：与包内其它组件一样，不必为了构造组件就拉起这几家的 SDK
-        from app.services import dashscope_client, volces_client, zhipu_client
+        from app.services import (
+            dashscope_client,
+            endpoint_router,
+            volces_client,
+            zhipu_client,
+        )
 
         messages = [{"role": "user", "content": prompt}]
-        for probe, module in (
-            (dashscope_client.is_dashscope_native_base, dashscope_client),
-            (zhipu_client.is_zhipu_base, zhipu_client),
-            (volces_client.is_volces_base, volces_client),
-        ):
-            if probe(self.api_base):
-                text, _usage = module.text_generation(
-                    messages,
-                    model=self.model,
-                    api_key=self.api_key,
-                    api_base=self.api_base,
-                    max_tokens=self.max_tokens,
-                )
-                return {"replies": [text]}
+        # 归属判定 → SDK 模块。原来是「probe 函数 → 模块」的配对元组，加一家厂商
+        # 就要改这里和其它四个调用点；现在只在 endpoint_router 里加一个 kind
+        module = {
+            endpoint_router.KIND_DASHSCOPE_NATIVE: dashscope_client,
+            endpoint_router.KIND_ZHIPU: zhipu_client,
+            endpoint_router.KIND_VOLCES: volces_client,
+        }.get(endpoint_router.classify(self.api_base).kind)
+        if module is not None:
+            text, _usage = module.text_generation(
+                messages,
+                model=self.model,
+                api_key=self.api_key,
+                api_base=self.api_base,
+                max_tokens=self.max_tokens,
+            )
+            return {"replies": [text]}
         return {"replies": self._openai_compatible(prompt)}
 
     def _openai_compatible(self, prompt: str) -> list[str]:

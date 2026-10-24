@@ -75,15 +75,15 @@ def test_x_tenant_id_hint_is_ignored(api_env):
 
 
 def test_same_tenant_members_share_workflows(api_env):
-    """同组织成员共享工作流：carol（组织1 / member）可见、可发布，但无管理权（删除 403）。"""
+    """同组织成员共享工作流：carol（组织1 / member）可见，但发布/删除需要有管理权。"""
     login_as(api_env, 1)
     wf = api_env.client.post("/workflows", json={"name": "共享工作流", "graph_dsl": LINEAR_GRAPH}).json()
 
     login_as(api_env, 3)  # carol：组织1 的 member
     lst = api_env.client.get("/workflows").json()
     assert lst["total"] == 1 and lst["items"][0]["id"] == wf["id"]
-    assert api_env.client.post(f"/workflows/{wf['id']}/publish", json={"note": ""}).status_code == 200
-    # member 无管理权：删除被拒
+    # 发布和删除都属于管理动作
+    assert api_env.client.post(f"/workflows/{wf['id']}/publish", json={"note": ""}).status_code == 403
     assert api_env.client.delete(f"/workflows/{wf['id']}").status_code == 403
 
 

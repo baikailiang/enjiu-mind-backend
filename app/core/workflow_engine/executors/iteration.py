@@ -100,6 +100,8 @@ class IterationExecutor(NodeExecutor):
                     tenant_id=ctx.tenant_id,
                     # 子图也要带上发起人：否则子图里的知识检索节点会退化成「只按租户过滤」
                     user_id=ctx.user_id,
+                    # 子图里的文档 / LLM 节点同样要能按 tenant + workflow 读取上传资产
+                    workflow_id=ctx.workflow_id,
                     max_concurrency=1,
                     stream=False,
                     on_event=lambda event, _idx=index: _forward(ctx, _idx, event),

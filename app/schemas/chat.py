@@ -1,40 +1,94 @@
 """智能问答（多模态 RAG）相关 Schema。"""
+from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+_CLIENT_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
 
 
-class ChatHistoryItem(BaseModel):
-    """一轮对话历史（前端本地会话里带上，做多轮上下文）。"""
+class RagConversationOut(BaseModel):
+    """会话列表/详情的一条记录。"""
 
+    id: int
+    title: str
+    kb_id: Optional[int] = None
+    kb_name: str = ""
+    turn_count: int = 0
+    last_message_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RagConversationUpdate(BaseModel):
+    """会话重命名。"""
+
+    title: str = Field(min_length=1, max_length=100)
+
+    @field_validator("title")
+    @classmethod
+    def _title_not_blank(cls, v: str) -> str:
+        stripped = v.strip()
+        if not stripped:
+            raise ValueError("会话标题不能为空")
+        return stripped
+
+
+class RagMessageOut(BaseModel):
+    """消息列表中的一条消息。"""
+
+    id: int
     role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=4000)
+    content: str
+    status: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    error: Optional[str] = None
+    elapsed_ms: Optional[int] = None
+    created_at: datetime
 
 
-class RagChatStreamRequest(BaseModel):
-    """POST /chat/rag/stream 的请求体。"""
+class RagMessagePage(BaseModel):
+    """历史消息游标分页：按 id 升序返回，向上翻页用 next_before_id。"""
 
-    query: str = Field(min_length=1, max_length=2000, description="用户问题")
-    kb_id: Optional[int] = Field(default=None, ge=1, description="限定检索的知识库")
-    doc_ids: Optional[list[str]] = Field(
-        default=None, max_length=50, description="限定检索的文档（导入任务 task_id）列表"
+    items: list[RagMessageOut]
+    has_more: bool
+    next_before_id: Optional[int] = None
+
+
+class RagStreamRequest(BaseModel):
+    """发送一条 RAG 消息。conversation_id 为空时按 client_conversation_id 创建会话。"""
+
+    conversation_id: Optional[int] = Field(default=None, ge=1)
+    client_conversation_id: Optional[str] = Field(
+        default=None,
+        pattern=_CLIENT_ID_PATTERN,
+        description="新会话的首条消息幂等键，由前端生成",
     )
-    history: Optional[list[ChatHistoryItem]] = Field(
-        default=None, description="最近的对话历史，服务端按窗口截断"
+    kb_id: Optional[int] = Field(
+        default=None, ge=1, description="仅新会话使用：固定检索的知识库"
+    )
+    doc_ids: Optional[list[str]] = Field(
+        default=None, max_length=50, description="仅新会话使用：固定检索的文档列表"
+    )
+    query: str = Field(min_length=1, max_length=2000, description="用户问题")
+    client_message_id: str = Field(
+        pattern=_CLIENT_ID_PATTERN, description="用户消息幂等键，由前端生成"
     )
     top_k: Optional[int] = Field(default=None, ge=1, le=20, description="检索条数")
 
     @field_validator("query")
     @classmethod
     def _query_not_blank(cls, v: str) -> str:
-        # min_length=1 挡不住纯空格：那种输入会一路走到向量化才报错。这里在入口
-        # 就拦掉；strip 后返回 —— 首尾空白对语义检索没有意义，顺手去掉（返回值
-        # 语义从「原样」改为「去首尾空白」，不影响任何正常提问）。
-        # 该校验在 Field 的 min_length / max_length 之后运行，max_length 语义不变。
         stripped = v.strip()
         if not stripped:
             raise ValueError("问题不能为空或纯空白")
         return stripped
+
+    @model_validator(mode="after")
+    def _new_conversation_needs_client_id(self):
+        if self.conversation_id is None and not self.client_conversation_id:
+            raise ValueError("新会话缺少 client_conversation_id")
+        return self
 
 
 class RagSourceOut(BaseModel):

@@ -29,12 +29,15 @@ import tempfile
 from typing import Any
 
 from app.core.config import settings
+from app.core.workflow_engine import asset_materializer
 from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
+from app.core.workflow_engine.sandbox_types import SandboxInputFile
 from app.core.workflow_engine.executors.base import (
     NodeExecutionContext,
     NodeExecutionResult,
     NodeExecutor,
 )
+from app.services import sandbox_service
 
 _RESULT_MARK = "__WF_RESULT__"
 _DEFAULT_TIMEOUT = 60.0
@@ -192,7 +195,37 @@ class CodeExecutor(NodeExecutor):
         if not isinstance(variables, dict):
             variables = {"variables": variables}
 
+        use_sandbox = self._use_sandbox()
+        input_files: list[SandboxInputFile] = []
+        if asset_materializer.has_asset_refs(variables):
+            if not use_sandbox:
+                raise ClassifiedError(
+                    ErrorCode.SANDBOX_CONFIG_ERROR,
+                    "代码节点引用了上传文件，但当前是本地执行后端",
+                    suggestion=(
+                        "文件变量只支持 OpenSandbox 隔离执行："
+                        "把 CODE_EXECUTION_BACKEND 设为 opensandbox 并配置沙箱服务后重试。"
+                    ),
+                )
+            materialized = await asyncio.to_thread(
+                asset_materializer.materialize_code_variables,
+                variables,
+                tenant_id=ctx.tenant_id,
+                workflow_id=ctx.workflow_id,
+            )
+            variables = materialized.value
+            input_files = materialized.files
+            if input_files:
+                ctx.emit_log(
+                    "info",
+                    f"已复制 {len(input_files)} 个文件到沙箱 {asset_materializer.INPUT_DIR}"
+                    f"（合计 {materialized.total_bytes // 1024}KB）",
+                )
+
         payload = json.dumps({"code": code, "variables": variables}, ensure_ascii=False)
+
+        if use_sandbox:
+            return await self._execute_in_sandbox(ctx, language, payload, timeout, input_files)
 
         if language == "python3":
             command = [sys.executable, "-I", "-c", _PY_RUNNER]
@@ -280,6 +313,104 @@ class CodeExecutor(NodeExecutor):
         return NodeExecutionResult(
             outputs=outputs,
             metadata={"language": language, "logs": logs[-50:], "timeout": timeout},
+        )
+
+    @staticmethod
+    def _use_sandbox() -> bool:
+        backend = str(
+            getattr(settings, "CODE_EXECUTION_BACKEND", "auto") or "auto"
+        ).strip().lower()
+        if backend == "local":
+            return False
+        if backend == "opensandbox":
+            return True
+        if backend != "auto":
+            raise ClassifiedError(
+                ErrorCode.SANDBOX_CONFIG_ERROR,
+                f"CODE_EXECUTION_BACKEND 配置非法：{backend!r}",
+                suggestion="只支持 auto / opensandbox / local。",
+            )
+        # auto：配置了 OpenSandbox 就优先隔离执行；未配置时保留原来的本地路径。
+        return sandbox_service.is_configured()
+
+    async def _execute_in_sandbox(
+        self,
+        ctx: NodeExecutionContext,
+        language: str,
+        payload: str,
+        timeout: float,
+        input_files: list[SandboxInputFile],
+    ) -> NodeExecutionResult:
+        runner_name = "runner.py" if language == "python3" else "runner.js"
+        runner = _PY_RUNNER if language == "python3" else _JS_RUNNER
+        if language == "python3":
+            command = [
+                "sh", "-c", 'exec "$0" -I "$1" < "$2"',
+                "python3", f"/workspace/{runner_name}", "/workspace/payload.json",
+            ]
+        else:
+            command = [
+                "sh", "-c", 'exec "$0" "$1" < "$2"',
+                "node", f"/workspace/{runner_name}", "/workspace/payload.json",
+            ]
+        result = await sandbox_service.run_files(
+            {runner_name: runner.encode("utf-8"), "payload.json": payload.encode("utf-8")},
+            command,
+            timeout=timeout,
+            kind="code",
+            input_files=input_files,
+            metadata={"node_id": ctx.node.id, "language": language},
+        )
+        parsed = _parse_result(result.stdout)
+        if parsed is None:
+            detail = (result.stderr or result.error_message or "").strip()[:800] or "无输出"
+            raise ClassifiedError(
+                ErrorCode.CODE_RUNTIME_ERROR,
+                f"代码在隔离沙箱中异常退出（退出码 {result.exit_code}）：{detail}",
+                suggestion=(
+                    "查看运行详情中的 stderr；确认沙箱镜像包含所需解释器和依赖，"
+                    "并检查脚本是否主动退出或输出超限。"
+                ),
+                detail={
+                    "sandbox_id": result.sandbox_id,
+                    "exit_code": result.exit_code,
+                    "truncated": result.truncated,
+                },
+            )
+        ok, result_value, error = parsed
+        if not ok:
+            if error and error.startswith("SyntaxError"):
+                raise SyntaxError(error)
+            raise ClassifiedError(
+                ErrorCode.CODE_RUNTIME_ERROR,
+                error or "代码执行失败",
+                suggestion="查看代码与变量后重试；沙箱内的 stderr 只在运行详情中保留。",
+                detail={
+                    "sandbox_id": result.sandbox_id,
+                    "exit_code": result.exit_code,
+                },
+            )
+
+        outputs = _apply_output_contract(
+            _ensure_serializable(result_value), ctx.get("outputs"), ctx.node.id
+        )
+        logs = [
+            line for line in result.stdout.splitlines()
+            if line and not line.startswith(_RESULT_MARK)
+        ]
+        return NodeExecutionResult(
+            outputs=outputs,
+            metadata={
+                "language": language,
+                "logs": logs[-50:],
+                "timeout": timeout,
+                "execution_backend": "opensandbox",
+                "sandbox_id": result.sandbox_id,
+                "duration_ms": result.duration_ms,
+                "output_truncated": result.truncated,
+                "input_file_count": len(input_files),
+                "input_file_bytes": sum(len(item.data) for item in input_files),
+            },
         )
 
 

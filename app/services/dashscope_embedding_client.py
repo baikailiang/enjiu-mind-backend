@@ -35,6 +35,7 @@ import dashscope
 from dashscope import TextEmbedding
 
 from app.core.config import settings
+from app.services import endpoint_router
 # config_from_model 在这里转出去，与另两条链路（embedding_client /
 # zhipu_embedding_client）保持同一套入口，调用方不必关心配置是从哪个模块解析的
 from app.services.embedding_client import EmbeddingConfig, config_from_model
@@ -75,12 +76,12 @@ def _dashscope_api_base(api_base: str) -> str:
     （`https://{业务空间ID}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1`）；
     SDK 要的是同一个域名下的 `.../api/v1`（官方文档的调用示例就是在
     `dashscope.base_http_api_url` 上设置这个地址）。北京 / 新加坡地域都一样，
-    换的只是结尾那一段。已经是 SDK 端点（或手填的其它地址）原样返回，不做猜测。
+    换的只是结尾那一段。
+
+    实现已收到 `endpoint_router.dashscope_native_base`（文本 / 多模态与重排
+    原先各有一份副本，一起合并）；这里保留函数名供调用点与测试沿用。
     """
-    base = api_base.strip().rstrip("/")
-    if base.endswith("/compatible-mode/v1"):
-        return base[: -len("/compatible-mode/v1")] + "/api/v1"
-    return base
+    return endpoint_router.dashscope_native_base(api_base)
 
 
 def is_dashscope_base(api_base: str) -> bool:
@@ -88,8 +89,15 @@ def is_dashscope_base(api_base: str) -> bool:
 
     给需要在两条向量化链路之间做路由的模块用：百炼的地址（含业务空间专属域名）
     走本模块，其余（本地部署、别家厂商）走 embedding_client 的 OpenAI 兼容接口。
+
+    判据在 `endpoint_router.classify`：按 hostname 等值 / 后缀匹配，不再用
+    `"aliyuncs.com" in api_base` 那种子串判断（子串会把路径里带这串域名的
+    自建网关也算成阿里云）。
     """
-    return "aliyuncs.com" in api_base
+    return endpoint_router.classify(api_base).kind in (
+        endpoint_router.KIND_DASHSCOPE_NATIVE,
+        endpoint_router.KIND_DASHSCOPE_COMPAT,
+    )
 
 
 def _active_config(config: Optional[EmbeddingConfig]) -> EmbeddingConfig:

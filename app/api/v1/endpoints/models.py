@@ -109,7 +109,7 @@ def get_vendor_catalog(
     db: Annotated[Session, Depends(get_db)],
     ctx: PermissionDep,
 ) -> dict:
-    """三类用途各自可选的云厂商、接口地址与推荐模型。
+    """各类用途可选的云厂商、接口地址与推荐模型。
 
     前端的厂商下拉、接口地址自动填充、模型名候选全部取自这里，
     不在前端再维护一份，免得两边对不上。
@@ -123,7 +123,7 @@ def list_models(
     db: Annotated[Session, Depends(get_db)],
     ctx: PermissionDep,
     model_type: Optional[str] = Query(
-        default=None, description="按用途筛：embedding/llm/vlm"
+        default=None, description="按用途筛：embedding/llm/vlm/rerank"
     ),
 ) -> AiModelListResponse:
     """列出**当前用户可见**的模型：本组织的 + 平台级共享的。

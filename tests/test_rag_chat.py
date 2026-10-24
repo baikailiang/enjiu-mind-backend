@@ -3,7 +3,6 @@
 API 测试沿用 workflow 集成测试的模式：SQLite 内存库 + 依赖覆写，
 LLM 与检索全部打桩，不发真实网络请求。
 """
-import json
 import threading
 from types import SimpleNamespace
 
@@ -143,20 +142,120 @@ def test_build_context_block_numbers_and_time_labels():
     assert "[2] 来源：方案.pdf（章节「课程体系」）" in block
 
 
+def _history_turn(index: int, *, status: str = "completed", cited=None):
+    from app.services.rag_conversation_service import HistoryTurn
+
+    return HistoryTurn(
+        user_message_id=index * 2,
+        assistant_message_id=index * 2 + 1,
+        user_content=f"问题{index}",
+        assistant_content=f"回答{index}[1]",
+        status=status,
+        cited_indices=cited if cited is not None else [1],
+    )
+
+
 def test_build_llm_messages_truncates_history():
-    history = [
-        {"role": "user", "content": f"问题{i}"} if i % 2 == 0
-        else {"role": "assistant", "content": f"回答{i}"}
-        for i in range(40)
-    ]
+    history = [_history_turn(i) for i in range(20)]
     sources = [rag_chat_service.hit_to_source(_video_hit())]
     messages = rag_chat_service.build_llm_messages("新问题", sources, history)
     assert messages[0]["role"] == "system"
-    # 默认 6 轮 = 12 条历史
+    # 默认 6 轮 = 12 条历史 + system + 本轮问题
     assert len(messages) == 1 + 12 + 1
     assert messages[-1]["role"] == "user"
     assert "新问题" in messages[-1]["content"]
     assert "[1] 来源：实验讲解.mp4" in messages[-1]["content"]
+
+
+def test_build_llm_messages_strips_history_citations_and_marks_stopped():
+    history = [
+        _history_turn(1, cited=[1]),
+        _history_turn(2, status="stopped", cited=[1]),
+    ]
+    sources = [rag_chat_service.hit_to_source(_video_hit())]
+    messages = rag_chat_service.build_llm_messages("新问题", sources, history)
+    assistant_texts = [m["content"] for m in messages if m["role"] == "assistant"]
+    assert assistant_texts[0] == "回答1"
+    assert assistant_texts[1].startswith("[上轮回答未完成")
+    assert "[1]" not in assistant_texts[1]
+
+
+def test_history_failed_turns_are_skipped(monkeypatch):
+    history = [_history_turn(1, status="failed")]
+    sources = [rag_chat_service.hit_to_source(_video_hit())]
+    messages = rag_chat_service.build_llm_messages("新问题", sources, history)
+    assert len(messages) == 2  # system + 本轮问题
+    assert messages[-1]["role"] == "user"
+
+
+def test_deepseek_thinking_off_helpers():
+    from app.core.workflow_engine.executors.llm import LlmConfig
+
+    deepseek = LlmConfig("deepseek", "deepseek-flash", "https://api.deepseek.com/v1", "k")
+    qwen = LlmConfig("qwen", "qwen3.8-max", "https://x", "k")
+    zhipu = LlmConfig("zhipu", "glm-4", "https://x", "k")
+
+    # RAG 作答只关 DeepSeek；Qwen 作答维持原状
+    assert rag_chat_service.deepseek_thinking_off_body(deepseek) == {
+        "thinking": {"type": "disabled"}
+    }
+    assert rag_chat_service.deepseek_thinking_off_body(qwen) is None
+    assert rag_chat_service.deepseek_thinking_off_body(zhipu) is None
+
+    # 追问改写：DeepSeek / Qwen 都关闭思考
+    assert rag_chat_service._rewrite_extra_body(deepseek) == {
+        "thinking": {"type": "disabled"}
+    }
+    assert rag_chat_service._rewrite_extra_body(qwen) == {"enable_thinking": False}
+    assert rag_chat_service._rewrite_extra_body(zhipu) is None
+
+
+def test_rewrite_query_sends_deepseek_thinking_off(monkeypatch):
+    import asyncio
+    from app.core.workflow_engine.executors import llm as wf_llm
+    from app.core.workflow_engine.executors.llm import LlmConfig
+
+    captured = {}
+
+    async def fake_chat_completion(cfg, messages, **kwargs):
+        captured["extra_body"] = kwargs.get("extra_body")
+        return "图书馆寒暑假开放时间", wf_llm.TokenUsage(), "stop"
+
+    monkeypatch.setattr(wf_llm, "chat_completion", fake_chat_completion)
+    result = asyncio.run(
+        rag_chat_service.rewrite_query(
+            LlmConfig("deepseek", "deepseek-flash", "https://api.deepseek.com/v1", "k"),
+            [_history_turn(1)],
+            "那寒暑假呢？",
+        )
+    )
+    assert result == "图书馆寒暑假开放时间"
+    assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
+
+
+def test_fallback_retrieval_query_uses_last_user_message():
+    history = [_history_turn(1)]
+    assert (
+        rag_chat_service.fallback_retrieval_query(history, "那寒暑假呢？")
+        == "问题1 那寒暑假呢？"
+    )
+    assert rag_chat_service.fallback_retrieval_query([], "独立问题") == "独立问题"
+
+
+def test_should_rewrite_query_modes(monkeypatch):
+    history = [_history_turn(1)]
+    monkeypatch.setattr(settings, "RAG_QUERY_REWRITE_MODE", "off")
+    assert rag_chat_service.should_rewrite_query("那它呢", history) is False
+    monkeypatch.setattr(settings, "RAG_QUERY_REWRITE_MODE", "always")
+    assert rag_chat_service.should_rewrite_query("图书馆开放时间", history) is True
+    monkeypatch.setattr(settings, "RAG_QUERY_REWRITE_MODE", "heuristic")
+    assert rag_chat_service.should_rewrite_query("那它几点关门", history) is True
+    assert (
+        rag_chat_service.should_rewrite_query(
+            "Please explain the architecture of the retrieval pipeline", history
+        )
+        is False
+    )
 
 
 def test_extract_citation_ids():
@@ -211,152 +310,6 @@ def api_env():
     return SimpleNamespace(
         client=TestClient(app), session_factory=session_factory, lock=threading.Lock()
     )
-
-
-def _parse_sse(raw: str) -> list[tuple[str, dict]]:
-    events: list[tuple[str, dict]] = []
-    for block in raw.split("\n\n"):
-        event, data_lines = "", []
-        for line in block.split("\n"):
-            if line.startswith("event:"):
-                event = line[6:].strip()
-            elif line.startswith("data:"):
-                data_lines.append(line[5:].strip())
-        if event and data_lines:
-            events.append((event, json.loads("\n".join(data_lines))))
-    return events
-
-
-def _stub_llm(monkeypatch, pieces=("实训", "共 12 个", "[1]。")):
-    """把 workflow 的流式 LLM 调用替换成同步推三段文本。"""
-    from app.core.workflow_engine.executors import llm as wf_llm
-
-    async def fake_chat_completion(cfg, messages, **kwargs):
-        for piece in pieces:
-            kwargs["emit_delta"](piece)
-        return "".join(pieces), wf_llm.TokenUsage(prompt_tokens=10, completion_tokens=5), "stop"
-
-    monkeypatch.setattr(wf_llm, "chat_completion", fake_chat_completion)
-
-
-def test_rag_stream_happy_path_event_protocol(api_env, monkeypatch):
-    """事件顺序与载荷：sources 先行 -> message 增量 -> done 统计。"""
-    monkeypatch.setattr(
-        rag_chat_service, "retrieve_hits", lambda query, **kw: [_video_hit()]
-    )
-    from app.core.workflow_engine.executors.llm import LlmConfig
-
-    monkeypatch.setattr(
-        rag_chat_service,
-        "resolve_chat_llm",
-        lambda db, *a, **kw: LlmConfig("zhipu", "glm-4", "https://x", "k"),
-    )
-    _stub_llm(monkeypatch)
-
-    resp = api_env.client.post("/chat/rag/stream", json={"query": "实训有几个"})
-    assert resp.status_code == 200
-    assert resp.headers["content-type"].startswith("text/event-stream")
-    events = _parse_sse(resp.text)
-
-    assert [e[0] for e in events] == ["sources", "message", "message", "message", "done"]
-    sources_event = events[0][1]
-    assert sources_event["retrieved"] == 1
-    assert sources_event["sources"][0]["doc_type"] == "video"
-    assert sources_event["sources"][0]["media_url"] == "/api/v1/chat/media/taskv1"
-    assert sources_event["sources"][0]["formatted_time"] == "02:05 - 02:40"
-    deltas = [e[1]["delta"] for e in events if e[0] == "message"]
-    assert "".join(deltas) == "实训共 12 个[1]。"
-    done = events[-1][1]
-    assert done["answer_chars"] == len("实训共 12 个[1]。")
-    assert done["finish_reason"] == "stop"
-    assert done["usage"]["completion_tokens"] == 5
-
-
-def test_rag_stream_empty_retrieval_short_circuits(api_env, monkeypatch):
-    """无命中：不发 LLM 请求，兜底话术打字机推送 + done.empty。"""
-    monkeypatch.setattr(rag_chat_service, "retrieve_hits", lambda query, **kw: [])
-    called = {"llm": False}
-    from app.core.workflow_engine.executors import llm as wf_llm
-
-    async def fail_if_called(cfg, messages, **kw):
-        called["llm"] = True
-        raise AssertionError("无命中时不应调用 LLM")
-
-    monkeypatch.setattr(wf_llm, "chat_completion", fail_if_called)
-
-    resp = api_env.client.post("/chat/rag/stream", json={"query": "无关问题"})
-    events = _parse_sse(resp.text)
-    kinds = [e[0] for e in events]
-    assert kinds[0] == "sources"
-    assert kinds[-1] == "done"
-    assert events[-1][1]["empty"] is True
-    assert "message" in kinds
-    answer = "".join(e[1]["delta"] for e in events if e[0] == "message")
-    assert "没有检索到" in answer
-    assert called["llm"] is False
-
-
-def test_rag_stream_retrieval_failure_degrades_to_error_event(api_env, monkeypatch):
-    """检索挂了：sources 空数组 + error 事件 + done.error，连接不炸。"""
-
-    def boom(query, **kw):
-        raise RuntimeError("Milvus 不可达")
-
-    monkeypatch.setattr(rag_chat_service, "retrieve_hits", boom)
-
-    resp = api_env.client.post("/chat/rag/stream", json={"query": "x"})
-    assert resp.status_code == 200
-    events = _parse_sse(resp.text)
-    kinds = [e[0] for e in events]
-    assert kinds == ["sources", "error", "done"]
-    assert events[0][1]["sources"] == []
-    assert "知识检索暂时不可用" in events[1][1]["message"]
-    assert events[-1][1]["error"] is True
-
-
-def test_rag_stream_llm_failure_sends_error_after_sources(api_env, monkeypatch):
-    monkeypatch.setattr(
-        rag_chat_service, "retrieve_hits", lambda query, **kw: [_video_hit()]
-    )
-    from app.core.workflow_engine.executors import llm as wf_llm
-
-    monkeypatch.setattr(
-        rag_chat_service,
-        "resolve_chat_llm",
-        lambda db, *a, **kw: wf_llm.LlmConfig("zhipu", "glm-4", "https://x", "k"),
-    )
-
-    async def boom(cfg, messages, **kw):
-        raise RuntimeError("LLM 429")
-
-    monkeypatch.setattr(wf_llm, "chat_completion", boom)
-
-    resp = api_env.client.post("/chat/rag/stream", json={"query": "x"})
-    events = _parse_sse(resp.text)
-    kinds = [e[0] for e in events]
-    assert kinds[0] == "sources" and "error" in kinds and kinds[-1] == "done"
-    assert events[-1][1]["error"] is True
-
-
-def test_rag_stream_missing_llm_record_reports_friendly_error(api_env, monkeypatch):
-    monkeypatch.setattr(
-        rag_chat_service, "retrieve_hits", lambda query, **kw: [_video_hit()]
-    )
-
-    def no_model(db, *a, **kw):
-        raise RuntimeError("模型中心里没有可用的大语言模型")
-
-    monkeypatch.setattr(rag_chat_service, "resolve_chat_llm", no_model)
-
-    resp = api_env.client.post("/chat/rag/stream", json={"query": "x"})
-    events = _parse_sse(resp.text)
-    error_event = next(e[1] for e in events if e[0] == "error")
-    assert "模型中心" in error_event["message"]
-
-
-def test_rag_stream_rejects_blank_query(api_env):
-    resp = api_env.client.post("/chat/rag/stream", json={"query": ""})
-    assert resp.status_code == 422
 
 
 # ── 媒体端点 ────────────────────────────────────────────────────────────────

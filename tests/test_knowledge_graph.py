@@ -1088,23 +1088,43 @@ class TestTaskGraphEndpoint:
 class TestKgraphHealthEndpoint:
     """`GET /kgraph/health` 要带上概念向量自检 —— 这是「静默失效」唯一的可见窗口。"""
 
-    def _client(self, monkeypatch, *, graph_ok: bool = True):
+    def _client(self, monkeypatch, *, graph_ok: bool = True, superuser: bool = True):
         from types import SimpleNamespace
 
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from app.api.deps import get_current_active_user
+        from app.api.deps import get_current_active_user, get_current_superuser
         from app.api.v1.endpoints import kgraph as kgraph_router
 
         app = FastAPI()
         app.include_router(kgraph_router.router)
-        app.dependency_overrides[get_current_active_user] = (
-            lambda: SimpleNamespace(id=1, is_active=True))
+        if superuser:
+            app.dependency_overrides[get_current_active_user] = (
+                lambda: SimpleNamespace(id=1, is_active=True, is_superuser=True))
+            app.dependency_overrides[get_current_superuser] = (
+                lambda: SimpleNamespace(id=1, is_active=True, is_superuser=True))
+        else:
+            # 非超管：让真实的 get_current_superuser 跑一遍 → 403
+            app.dependency_overrides[get_current_active_user] = (
+                lambda: SimpleNamespace(id=2, is_active=True, is_superuser=False))
         monkeypatch.setattr(
             kgraph_router, "graph_status",
             lambda: {"driver": "neo4j", "ok": graph_ok, "nodes": 251, "rels": 333})
         return TestClient(app), kgraph_router
+
+    def test_health_requires_superuser(self, monkeypatch):
+        """概念向量是全平台共享资产，卡片只在平台运营里 —— 接口口径必须一致。"""
+        called = {"n": 0}
+
+        client, router = self._client(monkeypatch, superuser=False)
+        monkeypatch.setattr(
+            router.kg_ontology, "concept_vector_health",
+            lambda refresh=False: called.__setitem__("n", called["n"] + 1) or {"status": "ok"})
+
+        resp = client.get("/kgraph/health")
+        assert resp.status_code == 403
+        assert called["n"] == 0, "权限拦截要在体检之前生效"
 
     def test_health_includes_vector_check(self, monkeypatch):
         client, router = self._client(monkeypatch)

@@ -114,6 +114,11 @@ class WfWorkflow(Base):
         DateTime, server_default=func.now(), onupdate=func.now(), nullable=False, comment="更新时间"
     )
 
+    @property
+    def has_unpublished_changes(self) -> bool:
+        """是否曾发布过、且当前草稿又保存过（发布基线仍在，只是已分叉）。"""
+        return bool(self.published_graph_dsl is not None and not self.is_published)
+
     def __repr__(self) -> str:  # pragma: no cover
         return f"<WfWorkflow id={self.id} tenant={self.tenant_id} name={self.name!r}>"
 
@@ -151,6 +156,12 @@ class WfWorkflowRun(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键")
     tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="租户ID")
     workflow_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="工作流ID")
+    app_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="来源工作流应用 ID；普通编辑器运行/调试为空"
+    )
+    conversation_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="会话记忆 ID；未开启记忆时为空"
+    )
     workflow_version_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, comment="运行的版本快照ID")
     # 运行基于哪份图：draft=编辑调试 / published=已发布
     source: Mapped[str] = mapped_column(
@@ -165,6 +176,11 @@ class WfWorkflowRun(Base):
     )
     inputs: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True, comment="运行输入快照")
     outputs: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON, nullable=True, comment="运行输出快照（End 节点聚合）")
+    #: 运行正文（inputs/outputs/节点正文/日志）涉及的受控资源。空对象表示已确认没有
+    #: 受控资源；NULL 表示存量/未知，读取时按更保守的规则处理。
+    payload_scope_json: Mapped[Optional[dict[str, Any]]] = mapped_column(
+        JSON, nullable=True, comment="运行正文数据范围：kb_ids / asset_ids"
+    )
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment="失败原因（简明）")
     # ---- 失败定位（可观测性）----
     error_node_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, comment="首个失败节点ID")

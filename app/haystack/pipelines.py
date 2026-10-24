@@ -202,6 +202,7 @@ def search(
         {
             "text_embedder": {"text": query},
             "retriever": {
+                "query": query,
                 "task_ids": list(task_ids) if task_ids else None,
                 "permission": permission,
             },
@@ -327,7 +328,10 @@ def answer(
     result = pipeline.run(
         {
             "text_embedder": {"text": query},
-            "retriever": {"task_ids": list(task_ids) if task_ids else None},
+            "retriever": {
+                "query": query,
+                "task_ids": list(task_ids) if task_ids else None,
+            },
             "prompt_builder": {"question": query},
         },
         include_outputs_from={"retriever"},

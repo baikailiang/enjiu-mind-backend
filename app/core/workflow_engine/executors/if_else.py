@@ -24,6 +24,10 @@ from app.core.workflow_engine.executors.base import (
 _OPS = {
     "eq": lambda a, b: a == b,
     "ne": lambda a, b: a != b,
+    # 数值等于/不等于：两侧都必须能转成数字，非数值或缺失值不命中。
+    # eq/ne 保持严格相等语义不变（10 与 "10" 不相等）。
+    "num_eq": lambda a, b: _num_eq(a, b),
+    "num_ne": lambda a, b: _num_ne(a, b),
     "gt": lambda a, b: _cmp(a, b) > 0,
     "gte": lambda a, b: _cmp(a, b) >= 0,
     "lt": lambda a, b: _cmp(a, b) < 0,
@@ -116,6 +120,23 @@ def _as_number(v: Any) -> float | None:
         except ValueError:
             return None
     return None
+
+
+def _num_pair(a: Any, b: Any) -> tuple[float, float] | None:
+    na, nb = _as_number(a), _as_number(b)
+    if na is None or nb is None:
+        return None
+    return na, nb
+
+
+def _num_eq(a: Any, b: Any) -> bool:
+    pair = _num_pair(a, b)
+    return pair is not None and pair[0] == pair[1]
+
+
+def _num_ne(a: Any, b: Any) -> bool:
+    pair = _num_pair(a, b)
+    return pair is not None and pair[0] != pair[1]
 
 
 def _is_empty(v: Any) -> bool:

@@ -24,6 +24,9 @@ class SkillPackOut(BaseModel):
     script_count: int = 0
     file_count: int = 0
     risk_level: str = "low"
+    #: 是否需要授权才能使用（SkillHub 的付费 / 按次计费 / 服务化技能）。
+    #: 只做标注，不拦截安装与启用 —— 由管理员自行判断能否拿到授权。
+    requires_authorization: bool = False
     owner_id: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -72,8 +75,14 @@ class SkillPackGitImportRequest(BaseModel):
 
 
 class SkillPackMarketItem(BaseModel):
+    """市场搜索结果。
+
+    注意：**没有 description 字段**。上游 skills.sh 的搜索接口只返回
+    `id / source / skillId / name / installs`，不提供描述；早先这里留了个恒为空的
+    description，容易让人以为「有描述但没取到」，故直接去掉。
+    """
+
     name: str
-    description: str = ""
     installs: int = 0
     source: str = ""
     install_url: str = ""
@@ -88,6 +97,43 @@ class SkillPackMarketSearchResponse(BaseModel):
 class SkillPackMarketInstallRequest(BaseModel):
     source: str = Field(..., min_length=3, max_length=200, description="owner/repo")
     skill_name: Optional[str] = Field(default=None, max_length=64, description="仓库里的技能目录名")
+
+
+class SkillHubMarketItem(BaseModel):
+    """SkillHub（skillhub.cn）搜索结果。
+
+    比 skills.sh 富：上游直接给中文描述、下载量、认证与定价，
+    所以这里能如实展示「需授权」，而 skills.sh 那边只有一个名字。
+    """
+
+    name: str
+    slug: str
+    namespace: str
+    description: str = ""
+    version: str = ""
+    downloads: int = 0
+    category: str = ""
+    verified: bool = False
+    #: 付费 / 按次计费 / 服务化 → 装进来也要先在 SkillHub 授权
+    requires_authorization: bool = False
+    pricing_type: str = ""
+    install_url: str = ""
+
+
+class SkillHubMarketSearchResponse(BaseModel):
+    items: list[SkillHubMarketItem]
+    total: int
+    page: int = 1
+    page_size: int = 20
+    query: str = ""
+
+
+class SkillHubInstallRequest(BaseModel):
+    """从 SkillHub 安装：`(namespace, slug)` 唯一确定一个技能。"""
+
+    namespace: str = Field(..., min_length=2, max_length=64, description="发布者 handle，如 org-kkw9656k")
+    slug: str = Field(..., min_length=1, max_length=128, description="技能 slug")
+    display_name: Optional[str] = Field(default=None, max_length=100, description="界面显示名（可中文）")
 
 
 class SkillPackScriptPolicyRequest(BaseModel):

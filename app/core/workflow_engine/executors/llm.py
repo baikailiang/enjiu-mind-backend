@@ -8,15 +8,18 @@ VLM_{PROVIDER}_API_KEY（与项目 vlm_client 同一套配置约定，本模块�
 等节点复用（后两者不填 model_type、恒为空串，因此不走模型中心、沿用环境变量链路，
 行为与老版本一致）。
 """
+import asyncio
 import json
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional
 
 import httpx
 
 from app.core.config import settings
-from app.services import dashscope_client, volces_client, zhipu_client
+from app.core.workflow_engine import image_input
+from app.services import dashscope_client, endpoint_router, volces_client, zhipu_client
 from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
 from app.core.workflow_engine.executors.base import (
     NodeExecutionContext,
@@ -29,6 +32,11 @@ log = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT = 120.0
 _MAX_TIMEOUT = 600.0
+
+#: 温度上界。协议上的取值区间是 [0, 2)，**2.0 本身不合法**（阿里云百炼的
+#: 兼容端点会直接 400："Temperature should be in [0.0, 2.0)"）。取 1.99
+#: 作为「能稳定被所有厂商接受的最大值」，与 2.0 的采样差异可以忽略。
+_MAX_TEMPERATURE = 1.99
 
 # 常见厂商的 OpenAI 兼容 base（未配置 api_base 时的兜底）
 VENDOR_DEFAULT_BASES = {
@@ -106,16 +114,27 @@ def resolve_llm_config(
         raise ClassifiedError(
             ErrorCode.LLM_CONFIG_ERROR,
             f"LLM 节点 {node_id or '(llm)'} 未配置模型，且环境变量 VLM_{provider.upper()}_MODEL 为空",
+            suggestion="在节点里选一个模型（模型中心已登记的模型可直接选），或配置环境变量 VLM_{}_MODEL。".format(
+                provider.upper()
+            ),
         )
     if not api_key:
         raise ClassifiedError(
             ErrorCode.LLM_CONFIG_ERROR,
             f"LLM 节点 {node_id or '(llm)'} 缺少 API Key：请在节点中填写，或配置环境变量 VLM_{provider.upper()}_API_KEY",
+            suggestion=(
+                "优先在「模型中心」为这个模型登记 API Key，再从节点里选择它；"
+                f"或在节点上直接填 api_key，或配置环境变量 VLM_{provider.upper()}_API_KEY。"
+            ),
         )
     if not api_base:
         raise ClassifiedError(
             ErrorCode.LLM_CONFIG_ERROR,
             f"LLM 节点 {node_id or '(llm)'} 无法确定 API 地址（provider={provider}，可配置节点 api_base）",
+            suggestion=(
+                "在节点上填 api_base（OpenAI 兼容地址，如 https://dashscope.aliyuncs.com/compatible-mode/v1），"
+                "或在模型中心登记该模型的接口地址。"
+            ),
         )
     return LlmConfig(provider=provider, model=model, api_base=api_base, api_key=api_key)
 
@@ -167,9 +186,103 @@ def _center_model_config(
 
 
 
+#: 带图请求的 max_tokens 下限。实测（2026-10-20）qwen3.8-max 带图时 `max_tokens=32`
+#: 会把预算全给思考过程：接口 200、正文空串、finish_reason=stop —— 最难排查的一种失败。
+#: 有图时输入侧 token 本来就高，这个下限只是把「几乎必然空正文」的配置顶上去，
+#: 执行器会同时打一条 warn 日志说明改动，不静默替用户改值。
+_VISION_MIN_MAX_TOKENS = 512
+
+#: 上游「我不认图」类报错的判别词。只在**这次请求确实带了图**时才看这些词，
+#: 避免把纯文本调用的普通 400 误判成能力问题。
+#:
+#: **必须是否定式短语**（「不支持图片」而不是「图片」）。原先这里放的是裸的
+#: "image" / "vision"，于是任何提到 image 的 400 都会命中——图片尺寸不符、
+#: 格式不支持、URL 取不到、图片过大，全被说成 `MODEL_NO_VISION`，并建议用户
+#: 「去模型中心换视觉模型」。真机实测（W23）8×8 小图返回
+#: `The image length and width do not meet the model restrictions`，
+#: 用户按建议换了模型依然失败：误导方向的代价远高于漏判。
+#: 漏判的代价只是落到 `LLM_API_ERROR`（文案带上游原文，仍可排查）。
+_NO_VISION_HINTS = (
+    "not support image",
+    "not support vision",
+    "not support multimodal",
+    "not support multi-modal",
+    "does not support images",
+    "unsupported image input",
+    "no vision",
+    "not a vision",
+    "text-only",
+    "text only",
+    "不支持图片",
+    "不支持图像",
+    "不支持多模态",
+    "不支持视觉",
+)
+
+
+def _looks_like_no_vision(detail: str) -> bool:
+    low = (detail or "").lower()
+    return any(hint in low for hint in _NO_VISION_HINTS)
+
+
+#: 上游「图片尺寸不达标」类报错的判别词（W23 起真机见过两种表达）。
+#: 单独成一类而不是并进 LLM_API_ERROR：用户要做的动作完全不同 ——
+#: 换一张正常尺寸的图，而不是去查密钥、地址或者换模型。
+_IMAGE_TOO_SMALL_HINTS = (
+    "image length and width",
+    "width and height",
+    "larger than 10",
+    "图片尺寸",
+    "图片分辨率",
+)
+
+
+def _looks_like_image_too_small(detail: str) -> bool:
+    low = (detail or "").lower()
+    if any(hint in low for hint in _IMAGE_TOO_SMALL_HINTS):
+        return True
+    # 兜底：同时提到宽高与「必须更大 / 不满足限制」才算，避免把「图片过大」也吞进来
+    return (
+        ("height" in low and "width" in low)
+        and any(word in low for word in ("larger", "greater", "at least", "restriction"))
+        and not any(word in low for word in ("exceed", "too large", "maximum", "过大"))
+    )
+
+
+def _vision_cfg(cfg: LlmConfig) -> LlmConfig:
+    """带图请求的接口地址改写：DashScope 原生端点 → 同域兼容端点。
+
+    为什么必须改写：模型中心给「视觉理解」登记的是 SDK 原生端点
+    （`.../api/v1`，导入侧识图走 `MultiModalConversation.call` 用的就是它），
+    而本执行器只实现了 SDK 的**文本**方法 `Generation.call`，它不吃 content
+    数组 —— 一加图就报 `InvalidParameter: url error`，错误信息把人误导到
+    「地址填错了」上去。同一个模型换到 `.../compatible-mode/v1` 就正常返回，
+    实测 `prompt_tokens_details.image_tokens=72`，图片确实进去了。
+
+    只改带图请求，纯文本链路（原生端点 + SDK）一个字节都不动；也不改模型中心
+    的登记值（那条记录同时服务于导入侧识图，改了会把那边弄坏）。
+    """
+    try:
+        endpoint = endpoint_router.classify(cfg.api_base)
+    except Exception:  # noqa: BLE001 - 判定失败就按原地址走，别把链路搞挂
+        return cfg
+    if endpoint.kind != endpoint_router.KIND_DASHSCOPE_NATIVE:
+        return cfg
+    base = endpoint.base
+    if not base.endswith(endpoint_router.NATIVE_PATH):
+        return cfg
+    compat = base[: -len(endpoint_router.NATIVE_PATH)] + "/compatible-mode/v1"
+    log.info(
+        "LLM 带图请求：接口地址由 %s 改写为 %s（原生端点只实现了文本 SDK 调用）",
+        cfg.api_base,
+        compat,
+    )
+    return replace(cfg, api_base=compat)
+
+
 async def chat_completion(
     cfg: LlmConfig,
-    messages: list[dict[str, str]],
+    messages: list[dict],
     *,
     temperature: float = 0.7,
     max_tokens: Optional[int] = None,
@@ -197,8 +310,24 @@ async def chat_completion(
     智谱端点（open.bigmodel.cn）走智谱 SDK（chat.completions.create）；
     火山端点（ark.cn-beijing.volces.com）走 Ark SDK（responses.create）。
     其余 OpenAI 兼容端点保持走下面的 chat/completions 流程。
+
+    归属只判一次（`endpoint_router.classify`）：阿里云的判定是「阿里云域名 +
+    `/api/v1` 路径」两个条件，自建网关写成 `http://host:8000/api/v1` 不会再被
+    误当成百炼。
+
+    **带图请求**（`content` 是数组）：先按 `_vision_cfg` 把 DashScope 原生端点
+    改写成同域兼容端点，再走下面的分支 —— 原生端点这条分支只实现了 SDK 的文本
+    方法，喂 content 数组会报与真实原因无关的 `url error`。
     """
-    if dashscope_client.is_dashscope_native_base(cfg.api_base):
+    has_images = image_input.message_has_images(messages)
+    # 温度兜底钳制：这里是**所有**模型调用的唯一出口（LLM 节点、问题分类器、
+    # 参数提取器都从这里走）。把 2.0 送上游必然 400，所以统一在出口挡住，
+    # 免得每个执行器各写一遍、漏一个就复发（分类器原先自己 min(t, 2.0)）。
+    temperature = _num(temperature, 0.7, 0.0, _MAX_TEMPERATURE)
+    if has_images:
+        cfg = _vision_cfg(cfg)
+    ep = endpoint_router.classify(cfg.api_base)
+    if ep.kind == endpoint_router.KIND_DASHSCOPE_NATIVE:
         _text, _usage = dashscope_client.text_generation(
             messages,
             model=cfg.model,
@@ -222,9 +351,8 @@ async def chat_completion(
             _tu.completion_tokens = int(_usage["output_tokens"])
         return _text, _tu, None
 
-    if zhipu_client.is_zhipu_base(cfg.api_base):
-        _text, _usage = zhipu_client.text_generation(
-            messages,
+    if ep.kind == endpoint_router.KIND_ZHIPU:
+        _kwargs = dict(
             model=cfg.model,
             api_key=cfg.api_key,
             api_base=cfg.api_base,
@@ -232,7 +360,22 @@ async def chat_completion(
             max_tokens=max_tokens,
             extra_body=extra_body,
         )
-        if _text:
+        if stream:
+            # 智谱走同步 SDK：直接在事件循环里遍历会阻塞 SSE 消费者，
+            # 增量只能等生成结束才一起发出去。放到工作线程，并让增量回调
+            # 切回事件循环，保证 RAG / 产物的队列能实时取到。
+            loop = asyncio.get_running_loop()
+            _text, _usage = await asyncio.to_thread(
+                zhipu_client.text_generation,
+                messages,
+                stream=True,
+                emit_delta=lambda delta: loop.call_soon_threadsafe(emit_delta, delta),
+                **_kwargs,
+            )
+        else:
+            _text, _usage = zhipu_client.text_generation(messages, **_kwargs)
+        # 流式增量已在 SDK 侧逐段回调；非流式保持原来的「最后补一次全文」
+        if _text and not stream:
             emit_delta(_text)
         _tu = TokenUsage()
         if _usage.get("prompt_tokens") is not None:
@@ -241,9 +384,8 @@ async def chat_completion(
             _tu.completion_tokens = int(_usage["completion_tokens"])
         return _text, _tu, None
 
-    if volces_client.is_volces_base(cfg.api_base):
-        _text, _usage = volces_client.text_generation(
-            messages,
+    if ep.kind == endpoint_router.KIND_VOLCES:
+        _kwargs = dict(
             model=cfg.model,
             api_key=cfg.api_key,
             api_base=cfg.api_base,
@@ -251,7 +393,21 @@ async def chat_completion(
             max_tokens=max_tokens,
             extra_body=extra_body,
         )
-        if _text:
+        if stream:
+            # Ark SDK 同样是同步调用：放工作线程遍历事件流，增量回调切回事件循环，
+            # 避免阻塞正在消费 SSE 队列的协程。
+            loop = asyncio.get_running_loop()
+            _text, _usage = await asyncio.to_thread(
+                volces_client.text_generation,
+                messages,
+                stream=True,
+                emit_delta=lambda delta: loop.call_soon_threadsafe(emit_delta, delta),
+                **_kwargs,
+            )
+        else:
+            _text, _usage = volces_client.text_generation(messages, **_kwargs)
+        # 流式增量已在 SDK 侧逐段回调；非流式保持原来的「最后补一次全文」
+        if _text and not stream:
             emit_delta(_text)
         _tu = TokenUsage()
         # Ark responses 用量键名是 input/output_tokens，与 OpenAI 不同
@@ -324,12 +480,68 @@ async def chat_completion(
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
 
-    def _raise(resp: httpx.Response) -> None:
-        if resp.status_code >= 400:
+    async def _error_detail(resp: httpx.Response) -> str:
+        """读 4xx/5xx 的响应体。
+
+        **必须异步读**：流式分支的响应还没被消费，`resp.read()` 会抛
+        `ResponseNotRead` 并落到 reason_phrase —— 用户只看到「400：Bad Request」，
+        真正的原因（图片尺寸、参数非法、额度不足）全丢了。真机 W23 的
+        1×1 图片 400 就是这么被吞成一句 Bad Request 的。
+        """
+        raw = b""
+        aread = getattr(resp, "aread", None)
+        if aread is not None:
             try:
-                detail = resp.read().decode("utf-8", errors="replace")[:500]
+                raw = await aread()
             except Exception:  # noqa: BLE001
-                detail = resp.reason_phrase
+                raw = b""
+        if not raw:
+            try:
+                raw = resp.read()
+            except Exception:  # noqa: BLE001
+                raw = b""
+        if not raw:
+            return resp.reason_phrase
+        text = raw.decode("utf-8", errors="replace")[:500]
+        # 部分网关连错误也按 SSE 帧回（`data: {...}`），去掉前缀让原文能直接读
+        if text.lstrip().startswith("data:"):
+            text = text.lstrip()[5:].strip()
+        return text
+
+    async def _raise(resp: httpx.Response) -> None:
+        if resp.status_code >= 400:
+            detail = await _error_detail(resp)
+            if has_images and _looks_like_image_too_small(detail):
+                # 带图 + 上游说尺寸不达标：不是密钥/地址问题，也不是模型不认图
+                raise ClassifiedError(
+                    ErrorCode.IMAGE_TOO_SMALL,
+                    f"图片尺寸不符合模型要求（HTTP {resp.status_code}）：{detail}",
+                    suggestion=(
+                        "换一张正常尺寸的图片：长宽都要大于 10px（截图、相机照片都满足）。"
+                        "1×1 这类占位图会被模型直接拒收。"
+                    ),
+                    detail={
+                        "status": resp.status_code,
+                        "model": cfg.model,
+                        "provider": cfg.provider,
+                    },
+                )
+            if has_images and _looks_like_no_vision(detail):
+                # 带图 + 上游说「不认识 image/vision」= 选错模型，不是地址或密钥问题。
+                # 单独归类，否则用户拿到 LLM_API_ERROR 只会去查配置
+                raise ClassifiedError(
+                    ErrorCode.MODEL_NO_VISION,
+                    f"模型 {cfg.model} 不接受图片（HTTP {resp.status_code}）：{detail}",
+                    suggestion=(
+                        "到模型中心选一个「视觉理解」模型（如 qwen3.8-max / GLM-4V）；"
+                        "或去掉节点里的图片，继续用当前这个深度思考模型。"
+                    ),
+                    detail={
+                        "status": resp.status_code,
+                        "model": cfg.model,
+                        "provider": cfg.provider,
+                    },
+                )
             raise ClassifiedError(
                 ErrorCode.LLM_API_ERROR,
                 f"LLM 接口返回 {resp.status_code}：{detail}",
@@ -346,53 +558,137 @@ async def chat_completion(
             timeout=timeout, trust_env=settings.LLM_TRUST_ENV
         )
 
-    async with client:
-        if stream:
-            async with client.stream("POST", url, json=body, headers=headers) as resp:
-                _raise(resp)
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    chunk_raw = line[5:].strip()
-                    if not chunk_raw:
-                        continue
-                    if chunk_raw == "[DONE]":
-                        break
-                    try:
-                        _absorb(json.loads(chunk_raw))
-                    except json.JSONDecodeError:
-                        continue
-        else:
-            resp = await client.post(url, json=body, headers=headers)
-            _raise(resp)
-            # 2xx 也可能不是 JSON（网关/反代的 HTML 错误页、代理拦截页）。原来直接
-            # resp.json()，JSONDecodeError 会一路冒到 classify 变成 INTERNAL_ERROR，
-            # 用户看不到「上游返回了非 JSON」这个真正原因，也无法据此排错。
-            try:
-                payload = resp.json()
-            except ValueError as exc:
-                raise ClassifiedError(
-                    ErrorCode.LLM_API_ERROR,
-                    f"LLM 接口返回的不是 JSON（HTTP {resp.status_code}）：{resp.text[:200]}",
-                    suggestion=(
-                        "确认 api_base 指向 OpenAI 兼容的 /chat/completions 端点"
-                        "（不少网关出错时返回 HTML 错误页或空响应）。"
-                    ),
-                    detail={"status": resp.status_code, "body_preview": resp.text[:500]},
-                ) from exc
-            if not isinstance(payload, dict):
-                raise ClassifiedError(
-                    ErrorCode.LLM_API_ERROR,
-                    f"LLM 接口返回的 JSON 不是对象：{type(payload).__name__}",
-                    suggestion="确认 api_base 是 OpenAI 兼容端点；本平台按 chat/completions 的响应结构解析。",
-                    detail={"status": resp.status_code},
-                )
-            _absorb(payload)
+    started = time.monotonic()
+    try:
+        async with client:
+            if stream:
+                async with client.stream("POST", url, json=body, headers=headers) as resp:
+                    await _raise(resp)
+                    async for line in resp.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        chunk_raw = line[5:].strip()
+                        if not chunk_raw:
+                            continue
+                        if chunk_raw == "[DONE]":
+                            break
+                        try:
+                            _absorb(json.loads(chunk_raw))
+                        except json.JSONDecodeError:
+                            continue
+            else:
+                resp = await client.post(url, json=body, headers=headers)
+                await _raise(resp)
+                # 2xx 也可能不是 JSON（网关/反代的 HTML 错误页、代理拦截页）。原来直接
+                # resp.json()，JSONDecodeError 会一路冒到 classify 变成 INTERNAL_ERROR，
+                # 用户看不到「上游返回了非 JSON」这个真正原因，也无法据此排错。
+                try:
+                    payload = resp.json()
+                except ValueError as exc:
+                    raise ClassifiedError(
+                        ErrorCode.LLM_API_ERROR,
+                        f"LLM 接口返回的不是 JSON（HTTP {resp.status_code}）：{resp.text[:200]}",
+                        suggestion=(
+                            "确认 api_base 指向 OpenAI 兼容的 /chat/completions 端点"
+                            "（不少网关出错时返回 HTML 错误页或空响应）。"
+                        ),
+                        detail={"status": resp.status_code, "body_preview": resp.text[:500]},
+                    ) from exc
+                if not isinstance(payload, dict):
+                    raise ClassifiedError(
+                        ErrorCode.LLM_API_ERROR,
+                        f"LLM 接口返回的 JSON 不是对象：{type(payload).__name__}",
+                        suggestion="确认 api_base 是 OpenAI 兼容端点；本平台按 chat/completions 的响应结构解析。",
+                        detail={"status": resp.status_code},
+                    )
+                _absorb(payload)
+    except httpx.TimeoutException as exc:
+        # 模型推理超时单独归类（缺陷 D3）。旧版让 httpx.TimeoutException 一路冒到
+        # classify 的 HTTP_TIMEOUT 分支，前端看到的是「HTTP 请求超时：」——冒号后面
+        # 还是空的，用户会跑去排查 HTTP 节点/网络，而真正原因是模型生成没跑完。
+        produced = sum(len(t) for t in text_parts)
+        raise ClassifiedError(
+            ErrorCode.LLM_TIMEOUT,
+            f"模型 {cfg.model} 在 {timeout:g}s 内没有返回完整响应"
+            + (f"（已输出 {produced} 字，剩余部分被截断）" if produced else ""),
+            suggestion=(
+                "在节点配置里调大「超时」（长文本/多字段提取建议 180s 以上）；"
+                "同时调大「最大输出 token」，或减少字段数量、缩短字段描述；"
+                "仍不够就把输入拆成多段分别提取。"
+            ),
+            detail={
+                "model": cfg.model,
+                "provider": cfg.provider,
+                "timeout": timeout,
+                "elapsed": round(time.monotonic() - started, 2),
+                "partial_chars": produced,
+            },
+        ) from exc
+    except httpx.ConnectError as exc:
+        # 地址打不通（DNS 失败 / 端口没开 / 被防火墙拦）。旧行为是一路冒到
+        # classify 的 HTTP_CONNECTION_ERROR 分支：文案「无法建立连接」**不带模型名**，
+        # 且与 LLM_TIMEOUT 的专用化口径不一致，用户会被引去排查 HTTP 节点（真机 O4）。
+        # 这一层拿得到 cfg，能给出模型名与 api_base，排错方向才是准的。
+        raise ClassifiedError(
+            ErrorCode.LLM_API_ERROR,
+            f"模型服务地址不可达：{cfg.model} @ {cfg.api_base}（{exc or '连接失败'}）",
+            suggestion=(
+                "先确认 api_base 写对：应是厂商的 OpenAI 兼容根地址（形如 "
+                "https://host/compatible-mode/v1），不要带 /chat/completions；"
+                "再确认本机能访问该域名（代理/防火墙/VPN）。服务端代理开关见 "
+                "LLM_TRUST_ENV：开着会把本机代理套到请求上，本地代理常把 SSE 缓冲掉。"
+            ),
+            detail={
+                "model": cfg.model,
+                "provider": cfg.provider,
+                "api_base": cfg.api_base,
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
+    except httpx.HTTPError as exc:
+        # 其余传输层异常（代理握手失败、协议不支持、连接中途被掐断等）同样归到
+        # LLM_API_ERROR：对 LLM 节点来说，「上游没正常应答」和「请求没发出去」
+        # 是同一件事，都该带着模型名报出来。
+        raise ClassifiedError(
+            ErrorCode.LLM_API_ERROR,
+            f"模型 {cfg.model} 请求失败（{type(exc).__name__}）：{exc or '无详细信息'}",
+            suggestion=(
+                "确认 api_base 协议/路径正确（需 https 或内网 http），代理可用；"
+                "503/连接重置类问题可开启节点重试或调大超时。"
+            ),
+            detail={
+                "model": cfg.model,
+                "provider": cfg.provider,
+                "api_base": cfg.api_base,
+                "error_type": type(exc).__name__,
+            },
+        ) from exc
 
     if reasoning_chars:
         log.info("LLM 思考过程共 %d 字，正文 %d 字",
                  reasoning_chars, sum(len(t) for t in text_parts))
-    return "".join(text_parts), usage, finish_reason
+    text = "".join(text_parts)
+    if has_images and not text.strip():
+        # 实测：带图 + max_tokens 偏小时，思考过程会把预算吃光 —— 接口 200、
+        # finish_reason=stop、正文空串。不主动报错的话，下游拿到空串照样跑下去，
+        # 最终现象是「工作流跑通了但输出是空的」，比直接失败难查得多
+        raise ClassifiedError(
+            ErrorCode.LLM_EMPTY_RESPONSE,
+            f"模型 {cfg.model} 带图返回了空正文（finish_reason={finish_reason or '未知'}）",
+            suggestion=(
+                "多半是思考过程把 max_tokens 用光了：调大「最大输出 token」（带图建议 512 以上）；"
+                "如果仍然为空，说明这个模型不接受图片，换「视觉理解」模型再试。"
+            ),
+            detail={
+                "model": cfg.model,
+                "provider": cfg.provider,
+                "finish_reason": finish_reason,
+                "prompt_tokens": usage.prompt_tokens,
+                "completion_tokens": usage.completion_tokens,
+            },
+            usage=usage,
+        )
+    return text, usage, finish_reason
 
 
 class LlmExecutor(NodeExecutor):
@@ -409,30 +705,149 @@ class LlmExecutor(NodeExecutor):
             node_id=ctx.node.id,
             tenant_id=ctx.tenant_id,
         )
-        # 2. 解析提示词中的变量引用
+        # 2. 解析提示词与图片地址中的变量引用（images 支持数组，resolve_config 递归解析）
         config = ctx.resolve_config(
             {
                 "system_prompt": ctx.get("system_prompt") or "",
                 "prompt": ctx.get("prompt") or "",
+                "images": ctx.get("images") or [],
             }
         )
         system_prompt = str(config.get("system_prompt") or "")
         prompt = str(config.get("prompt") or "")
-        if not system_prompt and not prompt:
+
+        # 会话上下文：只有显式开启的 LLM 节点才读取；其他节点完全忽略这个字段。
+        # 历史由应用层加载并裁剪，这里只做角色/空值校验和节点级轮数限制。
+        history_messages: list[dict[str, str]] = []
+        if settings.WORKFLOW_LLM_HISTORY_ENABLED and ctx.get("use_conversation_history") is True:
+            raw_turns = ctx.get("history_turns")
+            try:
+                turns = int(raw_turns)
+            except (TypeError, ValueError):
+                turns = int(settings.WORKFLOW_LLM_HISTORY_TURNS or 6)
+            turns = max(1, min(turns, 20))
+            for item in (ctx.conversation_history or [])[-(turns * 2):]:
+                if not isinstance(item, dict):
+                    continue
+                role = str(item.get("role") or "")
+                content = str(item.get("content") or "")
+                if role not in ("user", "assistant") or not content.strip():
+                    continue
+                history_messages.append({"role": role, "content": content})
+            if history_messages:
+                ctx.emit_log(
+                    "info",
+                    f"已注入 {len(history_messages)} 条会话历史（最近 {turns} 轮）",
+                )
+
+        # 图片地址归一化：拍平嵌套数组、去空去重、最多 MAX_IMAGES 张。
+        # 超过上限不报错（用户多半是把数组整个拖进来的），但要说清丢了几张
+        image_refs = image_input.normalize_refs(config.get("images"))
+        dropped = image_input.count_refs(config.get("images")) - len(image_refs)
+        if dropped > 0:
+            ctx.emit_log(
+                "warn",
+                f"图片最多 {image_input.MAX_IMAGES} 张，已忽略多余的 {dropped} 张",
+            )
+
+        if not system_prompt and not prompt and not image_refs:
             raise ClassifiedError(
                 ErrorCode.LLM_CONFIG_ERROR,
                 f"LLM 节点 {ctx.node.id} 的提示词为空",
-                suggestion="请在节点中填写 system_prompt 或 prompt（支持变量引用）。",
+                suggestion="请在节点中填写 system_prompt 或 prompt（支持变量引用），或加入图片输入。",
             )
 
-        messages: list[dict[str, str]] = []
+        # 3. 图片取值：URL / data URL / 上传资产 → 校验类型与体积 → base64 内联。
+        #    「先取值再拼消息」是有意为之：任何一张取不到都整体失败，避免少喂一张图
+        #    却拿到一个看起来正常的错误结论
+        async def _load_asset(asset_id: int) -> bytes:
+            from app.services import workflow_input_service as assets
+
+            try:
+                data, _info = await asyncio.to_thread(
+                    assets.read_asset_bytes,
+                    asset_id,
+                    tenant_id=ctx.tenant_id,
+                    workflow_id=ctx.workflow_id,
+                    kind=assets.KIND_IMAGE,
+                )
+            except assets.InputAssetError as exc:
+                raise ClassifiedError(
+                    ErrorCode.INPUT_ASSET_INVALID,
+                    str(exc),
+                    suggestion=exc.suggestion,
+                ) from exc
+            except assets.InputAssetStorageError as exc:
+                raise ClassifiedError(
+                    ErrorCode.IMAGE_FETCH_FAILED,
+                    str(exc),
+                    suggestion="稍后重试；若持续失败，请联系管理员检查对象存储。",
+                ) from exc
+            return data
+
+        image_parts: list[image_input.ImagePart] = (
+            await image_input.load_image_parts(image_refs, asset_loader=_load_asset)
+            if image_refs
+            else []
+        )
+        if image_parts:
+            model_type = str(ctx.get("model_type") or "").strip().lower()
+            if model_type and model_type != "vlm":
+                # 软提示不硬拦：model_type 只是用途声明，不是能力证明
+                # （deepseek-flash 登记成 vlm 能识图，qwen3.8-max 在 llm 分组里也能识图）
+                ctx.emit_log(
+                    "warn",
+                    "当前选的是「深度思考」模型。若它不支持图片，会返回 MODEL_NO_VISION 或空正文，"
+                    "可到模型中心换一个「视觉理解」模型。",
+                )
+            ctx.emit_log("info", f"已加载 {len(image_parts)} 张图片（合计 {sum(p.size for p in image_parts) // 1024}KB）")
+
+        image_detail = str(ctx.get("image_detail") or "auto").strip().lower()
+        messages: list[dict] = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
-        if prompt:
+        messages.extend(history_messages)
+        if image_parts:
+            # content 数组形态：文字 + 图片分段（OpenAI 兼容结构，各厂商分支自己适配）
+            messages.append(
+                {
+                    "role": "user",
+                    "content": image_input.build_user_content(prompt, image_parts, image_detail),
+                }
+            )
+        elif prompt:
             messages.append({"role": "user", "content": prompt})
 
-        temperature = _num(ctx.get("temperature"), 0.7, 0.0, 2.0)
+        # 温度：上界取半开区间 [0, 2) 的「最大合法值」1.99。
+        # 为什么不是 2.0：OpenAI 兼容协议上各家约束并不统一 —— 阿里云百炼的
+        # 兼容端点明确要求 [0.0, 2.0)，填满 2.0 会被上游裸 400 拒绝
+        # （真机实测 W5B：`Temperature should be in [0.0, 2.0)`，且是英文原文，
+        # 用户既看不懂也改不动）。钳到 1.99 既不会把合法请求变成非法，
+        # 也不静默吞掉用户意图 —— 真顶到上界时打一条 warn 说清楚。
+        raw_temperature = ctx.get("temperature")
+        temperature = _num(raw_temperature, 0.7, 0.0, _MAX_TEMPERATURE)
+        if _at_temperature_ceiling(raw_temperature):
+            ctx.emit_log(
+                "warn",
+                f"温度超出部分厂商的取值上限（[0, 2) 半开区间），"
+                f"本次按 {_MAX_TEMPERATURE:g} 执行。要更强的发散性建议改提示词，"
+                "继续拉高温度只会被上游拒绝。",
+            )
         max_tokens = ctx.get("max_tokens")
+        if image_parts and max_tokens:
+            try:
+                budget = int(max_tokens)
+            except (TypeError, ValueError):
+                budget = 0
+            if 0 < budget < _VISION_MIN_MAX_TOKENS:
+                # 只顶「明显会空正文」的配置，并留一条 warn —— 静默改用户的参数
+                # 比空正文更讨厌，所以必须让他看见
+                ctx.emit_log(
+                    "warn",
+                    f"带图请求的 max_tokens={budget} 偏小（思考过程会先吃掉预算），"
+                    f"本次按 {_VISION_MIN_MAX_TOKENS} 执行",
+                )
+                max_tokens = _VISION_MIN_MAX_TOKENS
         timeout = _clamp_timeout(ctx.get("timeout"))
         want_stream = ctx.stream_enabled and ctx.get("stream", True) is not False
 
@@ -463,6 +878,27 @@ class LlmExecutor(NodeExecutor):
             emit_delta=_emit_delta,
         )
 
+        metadata: dict[str, Any] = {
+            "inputs": {"system_prompt": system_prompt, "prompt": prompt},
+            "model": cfg.model,
+            "provider": cfg.provider,
+            "stream": want_stream,
+            "reply_to_user": reply_to_user,
+            "temperature": temperature,
+        }
+        if image_parts:
+            # 只记元信息：metadata 是 JSON 落库字段，把 base64 塞进去会让单行涨到
+            # 几 MB，运行记录表与诊断接口一起变慢（缩略图走单独取流端点）
+            metadata["images"] = [
+                {
+                    "source": part.source,
+                    "mime": part.mime,
+                    "bytes": part.size,
+                    "origin": part.origin,
+                }
+                for part in image_parts
+            ]
+            metadata["image_detail"] = image_detail
         return NodeExecutionResult(
             outputs={
                 "text": text,
@@ -470,14 +906,7 @@ class LlmExecutor(NodeExecutor):
                 "finish_reason": finish_reason or "",
                 "usage": usage.to_dict(),
             },
-            metadata={
-                "inputs": {"system_prompt": system_prompt, "prompt": prompt},
-                "model": cfg.model,
-                "provider": cfg.provider,
-                "stream": want_stream,
-                "reply_to_user": reply_to_user,
-                "temperature": temperature,
-            },
+            metadata=metadata,
             usage=usage,
         )
 
@@ -492,6 +921,17 @@ def _num(raw: Any, default: float, lo: float, hi: float) -> float:
     except (TypeError, ValueError):
         return default
     return max(lo, min(v, hi))
+
+
+def _at_temperature_ceiling(raw: Any) -> bool:
+    """用户是否把温度拉到了「协议上界或更高」（> = 2.0）。
+
+    只用于决定要不要打 warn，不参与取值计算。
+    """
+    try:
+        return float(raw) >= _MAX_TEMPERATURE + 1e-9
+    except (TypeError, ValueError):
+        return False
 
 
 def _clamp_timeout(raw: Any) -> float:

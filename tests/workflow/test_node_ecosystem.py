@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from app.core.workflow_engine import GraphEngine, WorkflowEventType, parse_graph
-from app.core.workflow_engine.errors import ErrorCode, classify
+from app.core.workflow_engine.errors import ClassifiedError, ErrorCode, classify
 from app.core.workflow_engine.variables import VariablePool
 from app.core.workflow_engine.executors import (
     AnswerExecutor,
@@ -321,6 +321,45 @@ async def test_classifier_no_classes_config():
         await QuestionClassifierExecutor().execute(build_ctx(node))
 
 
+@pytest.mark.asyncio
+async def test_classifier_abstain_routes_else(monkeypatch):
+    """模型明确弃权（「无法判断」）→ 走 else，而不是硬塞进某个类别。
+
+    真机验证发现的场景：没有「其他」类别时，模型会把「你好，在吗」硬分到「查订单」。
+    提示词现在允许它弃权，这条锁住弃权确实落到 else。
+    """
+    _mock_llm_text(monkeypatch, "无法判断")
+    result, _ = await run_graph(_classifier_graph(), {"q": "你好，在吗"})
+    assert result.status == "succeeded"
+    assert result.node_states["cls_1"].metadata["branch"] == "else"
+    assert result.node_states["cls_1"].outputs == {"category": "", "category_id": ""}
+
+
+def test_classifier_abstain_with_punctuation_not_misrouted():
+    """「无法判断。」带标点也不能被「包含匹配」误命中名字里带「判断」的类别。"""
+    from app.core.workflow_engine.executors.classifier import _match_category
+
+    classes = [
+        {"id": "judge", "name": "判断", "description": ""},
+        {"id": "order", "name": "查订单", "description": ""},
+    ]
+    for text in ["无法判断", "无法判断。", "「无法判断」", " 无法判断 ", "NONE", "无法分类。"]:
+        assert _match_category(text, classes) is None, f"{text!r} 被误命中"
+    # 业务类别照常命中（带标点/引号也不受影响）
+    for text in ["查订单", "查订单。", "「查订单」", "分类结果：查订单"]:
+        matched = _match_category(text, classes)
+        assert matched and matched["id"] == "order", f"{text!r} 未命中"
+
+
+def test_classifier_abstain_marker_still_matches_same_named_class():
+    """真有类别就叫「无法判断」时，仍按类别走（精确匹配优先于弃权词）。"""
+    from app.core.workflow_engine.executors.classifier import _match_category
+
+    classes = [{"id": "unknown", "name": "无法判断", "description": ""}]
+    matched = _match_category("无法判断", classes)
+    assert matched and matched["id"] == "unknown"
+
+
 # ============================================================
 # 4. 参数提取器
 # ============================================================
@@ -472,6 +511,59 @@ async def test_document_pdf_with_mocked_extractor(monkeypatch):
     assert "PDF 提取的正文" in result.outputs["text"]
 
 
+@pytest.mark.asyncio
+async def test_document_pptx_and_xlsx_go_through_extractor(monkeypatch):
+    """pptx / xlsx 与 pdf / docx 走同一条富文档链路。
+
+    `DocumentConverter()` 不带参数时 docling 默认就允许 PPTX / XLSX，所以这两个
+    格式不需要额外的解析器，只要门禁放行即可。这里锁住「放行 + 确实交给了
+    解析器 + file_type 如实上报」三件事。
+    """
+    import app.core.workflow_engine.executors.document as doc_mod
+
+    _mock_http_raw(monkeypatch, lambda request: httpx.Response(200, content=b"PK\x03\x04fake"))
+    calls: list[str] = []
+
+    def _fake(file_bytes: bytes, ext: str) -> str:
+        calls.append(ext)
+        return f"{ext} 提取的正文"
+
+    monkeypatch.setattr(doc_mod, "_do_extract", _fake)
+
+    for ext in ("pptx", "xlsx"):
+        node = _doc_node(f"https://cdn.example.com/files/deck.{ext}", max_chars=500)
+        result = await DocumentExtractorExecutor().execute(build_ctx(node))
+        assert result.outputs["file_type"] == ext
+        assert f".{ext} 提取的正文" in result.outputs["text"]
+
+    assert calls == [".pptx", ".xlsx"]
+
+
+def test_document_supported_hint_covers_every_accepted_ext():
+    """报错文案里的格式清单必须与门禁的两个集合逐项对齐。
+
+    历史问题：实现接受 `.markdown` / `.log`，而提示只写了 `.txt/.md/.csv/.json`，
+    用户传 .log 能跑却看不到它被支持。清单集中到 `_SUPPORTED_HINT` 后由本用例盯住。
+    """
+    import app.core.workflow_engine.executors.document as doc_mod
+
+    every_ext = doc_mod._TEXT_EXTS | doc_mod._RICH_EXTS
+    for ext in every_ext:
+        assert ext in doc_mod._SUPPORTED_HINT, f"报错文案漏了 {ext}"
+    assert ".pptx" in every_ext and ".xlsx" in every_ext
+
+
+@pytest.mark.asyncio
+async def test_document_unsupported_type_message_lists_new_formats():
+    """仍然不支持的格式（如 .gif）报错时，要告诉用户 pptx/xlsx 是可以的。"""
+    node = _doc_node("https://cdn.example.com/files/anim.gif")
+    with pytest.raises(Exception) as exc_info:
+        await DocumentExtractorExecutor().execute(build_ctx(node))
+    assert exc_info.value.code == ErrorCode.UNSUPPORTED_FILE_TYPE
+    for ext in (".pdf", ".docx", ".pptx", ".xlsx", ".markdown", ".log"):
+        assert ext in exc_info.value.message
+
+
 # ============================================================
 # 6. 列表操作
 # ============================================================
@@ -506,6 +598,136 @@ async def test_list_operator_input_not_list():
     from app.core.workflow_engine.errors import ClassifiedError
 
     assert exc_info.value.code == ErrorCode.LIST_OPERATOR_INPUT_NOT_LIST
+
+
+@pytest.mark.asyncio
+async def test_list_operator_parses_json_array_string():
+    node = build_node("l", "list_operator", {"input": "{{#x.v#}}"})
+    pool = VariablePool()
+    pool.set_node_outputs("x", {"v": '[{"text": "a"}, {"text": "b"}]'})
+    result = await ListOperatorExecutor().execute(build_ctx(node, pool))
+    assert result.outputs == {"items": [{"text": "a"}, {"text": "b"}], "count": 2}
+    assert result.metadata["coerced_from_json_string"] is True
+
+
+@pytest.mark.asyncio
+async def test_list_operator_invalid_json_string_rejected():
+    node = build_node("l", "list_operator", {"input": "{{#x.v#}}"})
+    pool = VariablePool()
+    pool.set_node_outputs("x", {"v": "[1, 2"})
+    with pytest.raises(ClassifiedError) as exc:
+        await ListOperatorExecutor().execute(build_ctx(node, pool))
+    assert exc.value.code == ErrorCode.LIST_OPERATOR_INPUT_NOT_LIST
+
+
+@pytest.mark.asyncio
+async def test_list_operator_numeric_equality_operators():
+    items = [{"v": 10}, {"v": "10"}, {"v": "10.0"}, {"v": 9}, {"v": "abc"}, {"v": None}]
+    pool = VariablePool()
+    pool.set_node_outputs("x", {"v": items})
+
+    eq_node = build_node("l", "list_operator", {
+        "input": "{{#x.v#}}",
+        "filter": {"field": "v", "operator": "num_eq", "value": "10"},
+    })
+    eq_result = await ListOperatorExecutor().execute(build_ctx(eq_node, pool))
+    assert eq_result.outputs["items"] == [{"v": 10}, {"v": "10"}, {"v": "10.0"}]
+
+    ne_node = build_node("l", "list_operator", {
+        "input": "{{#x.v#}}",
+        "filter": {"field": "v", "operator": "num_ne", "value": 10},
+    })
+    ne_result = await ListOperatorExecutor().execute(build_ctx(ne_node, pool))
+    # 非数值/缺失值不参与数值比较，不会被 num_ne 放行
+    assert ne_result.outputs["items"] == [{"v": 9}]
+
+
+@pytest.mark.asyncio
+async def test_list_operator_strict_eq_unchanged():
+    items = [{"v": 10}, {"v": "10"}]
+    node = build_node("l", "list_operator", {
+        "input": items,
+        "filter": {"field": "v", "operator": "eq", "value": "10"},
+    })
+    result = await ListOperatorExecutor().execute(build_ctx(node))
+    assert result.outputs["items"] == [{"v": "10"}]
+
+
+@pytest.mark.asyncio
+async def test_list_operator_sort_keeps_non_numeric_last():
+    items = [
+        {"name": "a", "score": 1},
+        {"name": "b"},
+        {"name": "c", "score": "10.5"},
+        {"name": "d", "score": 3},
+        {"name": "e", "score": "oops"},
+        {"name": "f", "score": None},
+    ]
+    pool = VariablePool()
+    pool.set_node_outputs("x", {"v": items})
+
+    desc_node = build_node("l", "list_operator", {
+        "input": "{{#x.v#}}",
+        "sort": {"field": "score", "order": "desc"},
+    })
+    desc = await ListOperatorExecutor().execute(build_ctx(desc_node, pool))
+    assert [x["name"] for x in desc.outputs["items"]] == ["c", "d", "a", "e", "b", "f"]
+
+    asc_node = build_node("l", "list_operator", {
+        "input": "{{#x.v#}}",
+        "sort": {"field": "score", "order": "asc"},
+    })
+    asc = await ListOperatorExecutor().execute(build_ctx(asc_node, pool))
+    assert [x["name"] for x in asc.outputs["items"]] == ["a", "d", "c", "b", "f", "e"]
+
+
+@pytest.mark.asyncio
+async def test_list_operator_map_missing_modes():
+    items = [{"text": "a"}, {"other": 1}, {"text": None}, {"text": "b"}]
+    pool = VariablePool()
+    pool.set_node_outputs("x", {"v": items})
+
+    keep_node = build_node("l", "list_operator", {
+        "input": "{{#x.v#}}",
+        "map_field": "text",
+    })
+    keep = await ListOperatorExecutor().execute(build_ctx(keep_node, pool))
+    assert keep.outputs == {"items": ["a", None, None, "b"], "count": 4}
+
+    skip_node = build_node("l", "list_operator", {
+        "input": "{{#x.v#}}",
+        "map_field": "text",
+        "map_missing": "skip",
+    })
+    skip = await ListOperatorExecutor().execute(build_ctx(skip_node, pool))
+    assert skip.outputs == {"items": ["a", "b"], "count": 2}
+
+    error_node = build_node("l", "list_operator", {
+        "input": "{{#x.v#}}",
+        "map_field": "text",
+        "map_missing": "error",
+    })
+    with pytest.raises(ClassifiedError) as exc:
+        await ListOperatorExecutor().execute(build_ctx(error_node, pool))
+    assert exc.value.code == ErrorCode.LIST_OPERATOR_MAP_MISSING
+    assert exc.value.detail == {"field": "text", "index": 1}
+
+
+@pytest.mark.asyncio
+async def test_list_operator_limit_zero_and_blank():
+    items = [1, 2, 3]
+
+    zero = await ListOperatorExecutor().execute(
+        build_ctx(build_node("l", "list_operator", {"input": items, "limit": 0}))
+    )
+    assert zero.outputs == {"items": [], "count": 0}
+    assert "slice[0:0]" in zero.metadata["steps"]
+
+    blank = await ListOperatorExecutor().execute(
+        build_ctx(build_node("l", "list_operator", {"input": items, "limit": ""}))
+    )
+    assert blank.outputs == {"items": [1, 2, 3], "count": 3}
+    assert not any(step.startswith("slice") for step in blank.metadata["steps"])
 
 
 # ============================================================
@@ -603,10 +825,287 @@ async def test_tool_missing_token_fails_fast():
 
 
 # ============================================================
-# 8. 直接回复（Answer）：流式推送
+# 7b. 能力调用：MCP 工具 / 技能包
+# ============================================================
+class _FakeSession:
+    def __init__(self, objects):
+        self._objects = objects
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def get(self, model, ident):
+        return self._objects.get((getattr(model, "__name__", ""), ident))
+
+
+def _patch_session(monkeypatch, objects):
+    import app.db.session as db_session
+
+    monkeypatch.setattr(db_session, "SessionLocal", lambda: _FakeSession(objects))
+
+
+def _mcp_objects(*, enabled=True, tenant_id=1):
+    from types import SimpleNamespace
+
+    from app.models.mcp import TOOL_SOURCE_MCP
+
+    server = SimpleNamespace(
+        id=16, tenant_id=tenant_id, name="演示 MCP", transport="streamable_http",
+        url="https://mcp.example.com/mcp", command=None, args=None, headers="{}",
+        auth_type="none", is_enabled=enabled,
+    )
+    schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer"},
+            "deep": {"type": "boolean"},
+        },
+        "required": ["query"],
+    }
+    tool = SimpleNamespace(
+        id=103, mcp_server_id=16, source_type=TOOL_SOURCE_MCP,
+        name="演示 MCP__search", original_name="search", is_active=True,
+        input_schema=json.dumps(schema),
+    )
+    return {("McpServer", 16): server, ("RegisteredTool", 103): tool}
+
+
+def _capability_ctx(node, pool=None, tenant_id=1):
+    ctx = build_ctx(node, pool)
+    ctx.tenant_id = tenant_id
+    return ctx
+
+
+@pytest.mark.asyncio
+async def test_tool_mcp_resolves_coerces_and_calls_tool(monkeypatch):
+    from app.services import mcp_client
+
+    _patch_session(monkeypatch, _mcp_objects())
+    seen = {}
+
+    async def fake_call(server, tool_name, arguments, *, timeout=30):
+        seen.update(server=server, tool_name=tool_name, arguments=arguments, timeout=timeout)
+        return {
+            "content": [{"type": "text", "text": "MCP 返回内容"}],
+            "structured": {"items": [1, 2]},
+        }
+
+    monkeypatch.setattr(mcp_client, "call_tool", fake_call)
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "hello"})
+    node = build_node("t", "tool_call", {
+        "source": "mcp", "server_id": 16, "tool_id": 103, "timeout": 12,
+        "arguments": {"query": "{{#start_1.q#}}", "limit": "3", "deep": "true"},
+    })
+
+    result = await ToolCallExecutor().execute(_capability_ctx(node, pool))
+
+    assert seen["tool_name"] == "search"
+    assert seen["arguments"] == {"query": "hello", "limit": 3, "deep": True}
+    assert seen["timeout"] == 12
+    assert seen["server"].name == "演示 MCP"
+    assert result.outputs == {
+        "text": "MCP 返回内容",
+        "structured": {"items": [1, 2]},
+        "raw": [{"type": "text", "text": "MCP 返回内容"}],
+        "source": "mcp",
+        "name": "演示 MCP__search",
+    }
+    assert result.metadata["inputs"]["server_name"] == "演示 MCP"
+    assert result.metadata["duration_ms"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_tool_mcp_missing_required_argument(monkeypatch):
+    _patch_session(monkeypatch, _mcp_objects())
+    node = build_node("t", "tool_call", {
+        "source": "mcp", "server_id": 16, "tool_id": 103, "arguments": {},
+    })
+    with pytest.raises(ClassifiedError) as exc_info:
+        await ToolCallExecutor().execute(_capability_ctx(node))
+    assert exc_info.value.code == ErrorCode.REQUIRED_PARAM_MISSING
+
+
+@pytest.mark.asyncio
+async def test_tool_mcp_timeout_includes_connection(monkeypatch):
+    import asyncio
+
+    from app.services import mcp_client
+
+    _patch_session(monkeypatch, _mcp_objects())
+
+    async def slow_call(server, tool_name, arguments, *, timeout=30):
+        await asyncio.sleep(5)
+        return {"content": [], "structured": {}}
+
+    monkeypatch.setattr(mcp_client, "call_tool", slow_call)
+    node = build_node("t", "tool_call", {
+        "source": "mcp", "server_id": 16, "tool_id": 103,
+        "arguments": {"query": "x"}, "timeout": 1,
+    })
+    with pytest.raises(ClassifiedError) as exc_info:
+        await ToolCallExecutor().execute(_capability_ctx(node))
+    assert exc_info.value.code == ErrorCode.TOOL_TIMEOUT_ERROR
+    assert "含连接" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_tool_mcp_tool_error_is_not_parse_error(monkeypatch):
+    """工具返回 isError 是「入参被拒」，不该显示成「返回内容无法解析」。
+
+    真机案例：read_wiki_structure 的 repoName 填了「你好」，工具回
+    `Invalid repoName format: "你好"`，过去被归成 TOOL_RESPONSE_PARSE_ERROR，
+    用户照着提示去查序列化/网络，而真正要改的是节点入参。
+    """
+    from app.services import mcp_client
+
+    _patch_session(monkeypatch, _mcp_objects())
+
+    async def reject_call(server, tool_name, arguments, *, timeout=30):
+        raise mcp_client.McpClientError(
+            "MCP 工具 search 返回错误",
+            code="MCP_TOOL_ERROR",
+            detail={
+                "tool": "search",
+                "content": [{"type": "text", "text": 'Invalid query format: "你好"'}],
+            },
+        )
+
+    monkeypatch.setattr(mcp_client, "call_tool", reject_call)
+    node = build_node("t", "tool_call", {
+        "source": "mcp", "server_id": 16, "tool_id": 103,
+        "arguments": {"query": "你好"},
+    })
+    with pytest.raises(ClassifiedError) as exc_info:
+        await ToolCallExecutor().execute(_capability_ctx(node))
+
+    assert exc_info.value.code == ErrorCode.TOOL_INVALID_REQUEST
+    text = str(exc_info.value)
+    # 工具原文必须透出，否则用户不知道到底哪个参数不对
+    assert 'Invalid query format: "你好"' in text
+    # 建议要指向「改参数」，而不是「查解析」
+    assert "inputSchema" in (exc_info.value.suggestion or "")
+    # 入参随 detail 一起落库，便于对照报错定位到具体字段
+    assert exc_info.value.detail["arguments"] == {"query": "你好"}
+
+
+@pytest.mark.asyncio
+async def test_tool_mcp_connect_error_is_not_parse_error(monkeypatch):
+    from app.services import mcp_client
+
+    _patch_session(monkeypatch, _mcp_objects())
+
+    async def refuse(server, tool_name, arguments, *, timeout=30):
+        raise mcp_client.McpClientError("连接被拒绝", code="MCP_CONNECT_ERROR")
+
+    monkeypatch.setattr(mcp_client, "call_tool", refuse)
+    node = build_node("t", "tool_call", {
+        "source": "mcp", "server_id": 16, "tool_id": 103, "arguments": {"query": "x"},
+    })
+    with pytest.raises(ClassifiedError) as exc_info:
+        await ToolCallExecutor().execute(_capability_ctx(node))
+    assert exc_info.value.code == ErrorCode.HTTP_CONNECTION_ERROR
+
+
+@pytest.mark.asyncio
+async def test_tool_mcp_disabled_server_rejected(monkeypatch):
+    _patch_session(monkeypatch, _mcp_objects(enabled=False))
+    node = build_node("t", "tool_call", {"source": "mcp", "server_id": 16, "tool_id": 103})
+    with pytest.raises(ClassifiedError) as exc_info:
+        await ToolCallExecutor().execute(_capability_ctx(node))
+    assert exc_info.value.code == ErrorCode.TOOL_INVALID_REQUEST
+    assert "停用" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_tool_skill_uses_skill_md_as_system_prompt(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.core.workflow_engine.executors import tool_call as tc_mod
+    from app.core.workflow_engine.executors import llm as llm_mod
+    from app.core.workflow_engine.executors.base import TokenUsage
+    from app.models.skill_pack import SKILL_STATUS_ENABLED
+
+    pack = SimpleNamespace(
+        id=32, tenant_id=1, name="course-outline", display_name="课程大纲生成",
+        status=SKILL_STATUS_ENABLED, script_count=2, scripts_enabled=False,
+        storage_prefix=None,
+    )
+    _patch_session(monkeypatch, {("SkillPack", 32): pack})
+    monkeypatch.setattr(tc_mod, "_load_skill_body", lambda *args, **kwargs: "技能正文：请按章节输出大纲")
+    monkeypatch.setattr(
+        llm_mod,
+        "resolve_llm_config",
+        lambda **kwargs: SimpleNamespace(provider="zhipu", model="glm-4-flash", api_base="https://x", api_key="k"),
+    )
+    captured = {}
+
+    async def fake_chat(cfg, messages, **kwargs):
+        captured["messages"] = messages
+        captured["kwargs"] = kwargs
+        return "技能执行结果", TokenUsage(prompt_tokens=10, completion_tokens=5), "stop"
+
+    monkeypatch.setattr(llm_mod, "chat_completion", fake_chat)
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "生成一门 Python 入门课"})
+    node = build_node("t", "tool_call", {
+        "source": "skill", "skill_id": 32, "input": "{{#start_1.q#}}",
+        "provider": "zhipu", "model": "glm-4-flash", "model_type": "llm",
+        "temperature": 0.3, "max_tokens": 1024, "timeout": 60,
+    })
+
+    result = await ToolCallExecutor().execute(_capability_ctx(node, pool))
+
+    assert captured["messages"][0]["role"] == "system"
+    assert "课程大纲生成" in captured["messages"][0]["content"]
+    assert "技能正文：请按章节输出大纲" in captured["messages"][0]["content"]
+    assert captured["messages"][1] == {"role": "user", "content": "生成一门 Python 入门课"}
+    assert captured["kwargs"]["temperature"] == 0.3
+    assert captured["kwargs"]["max_tokens"] == 1024
+    assert captured["kwargs"]["timeout"] == 60
+    assert result.outputs["text"] == "技能执行结果"
+    assert result.outputs["source"] == "skill"
+    assert result.outputs["name"] == "课程大纲生成"
+    assert result.metadata["scripts_skipped"] is True
+    assert result.usage is not None and result.usage.completion_tokens == 5
+
+
+@pytest.mark.asyncio
+async def test_tool_skill_disabled_rejected(monkeypatch):
+    from types import SimpleNamespace
+
+    from app.models.skill_pack import SKILL_STATUS_DISABLED
+
+    pack = SimpleNamespace(
+        id=32, tenant_id=1, name="course-outline", display_name="课程大纲生成",
+        status=SKILL_STATUS_DISABLED, script_count=0, scripts_enabled=False,
+    )
+    _patch_session(monkeypatch, {("SkillPack", 32): pack})
+    node = build_node("t", "tool_call", {"source": "skill", "skill_id": 32, "input": "x"})
+    with pytest.raises(ClassifiedError) as exc_info:
+        await ToolCallExecutor().execute(_capability_ctx(node))
+    assert exc_info.value.code == ErrorCode.TOOL_INVALID_REQUEST
+    assert "未启用" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_tool_unknown_source_rejected():
+    node = build_node("t", "tool_call", {"source": "workflow", "url": "https://x"})
+    with pytest.raises(ClassifiedError) as exc_info:
+        await ToolCallExecutor().execute(build_ctx(node))
+    assert exc_info.value.code == ErrorCode.TOOL_INVALID_REQUEST
+    assert "来源不支持" in str(exc_info.value)
+
+
+# ============================================================
+# 8. 直接回复（Answer）：渲染完整文本（不再假流式推送）
 # ============================================================
 @pytest.mark.asyncio
-async def test_answer_streams_events(monkeypatch):
+async def test_answer_renders_full_text_without_answer_events(monkeypatch):
     import app.core.workflow_engine.executors.llm as llm_mod
 
     sse = (
@@ -643,10 +1142,12 @@ async def test_answer_streams_events(monkeypatch):
     result = await engine.run()
     assert result.status == "succeeded"
     assert result.outputs == {"final": "回复：你好，世界"}
-    answers = collector.by_type("answer")
-    assert answers, "应发出 answer 流式事件"
-    assert "".join(e.payload["chunk"] for e in answers) == "回复：你好，世界"
-    # 节点 delta 也在渲染（画布卡片流式效果）
+    # 当前契约：answer 节点**不再**切块推 answer 事件（假流式已按设计移除，见提交 727b549；
+    # 真实的内容流只存在于 LLM 节点）。它只把渲染结果整段推给画布卡片做预览。
+    answers_from_ans = [
+        e for e in collector.by_type("answer") if e.payload.get("node_id") == "ans_1"
+    ]
+    assert answers_from_ans == [], "answer 节点不应再发 answer 流式事件"
     deltas = [e.payload["delta"] for e in collector.by_type("node.delta") if e.payload["node_id"] == "ans_1"]
     assert "".join(deltas) == "回复：你好，世界"
 

@@ -157,6 +157,10 @@ def test_prefilter_superuser_is_tenant_wide(db_env, monkeypatch):
 
 def test_do_search_refuses_without_identity(db_env, monkeypatch):
     """拿不到身份就拒绝检索，而不是退回"只过滤租户"。"""
+    from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
+
     monkeypatch.setattr(knowledge_mod, "_resolve_kb_embedding_config", lambda _kb: None)
-    with pytest.raises(ValueError):
+    with pytest.raises(ClassifiedError) as ei:
         knowledge_mod._do_search("x", KB_PUBLIC, 5, None)
+    # 身份缺失有专属错误码，不再混进「知识库不存在」
+    assert ei.value.code == ErrorCode.KNOWLEDGE_ACCESS_DENIED

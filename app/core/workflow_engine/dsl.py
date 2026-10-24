@@ -24,6 +24,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from app.core.workflow_engine.extractor_schema import (
+    ExtractorConfigError,
+    validate_extractor_config,
+)
+
 # 支持的节点类型（与前端 registry 保持一致）
 NODE_TYPES = {
     "start",
@@ -366,9 +371,13 @@ def _validate_node_config(node: NodeSpec, *, _depth: int = 0) -> None:
     elif node.type == "parameter_extractor":
         if "input" not in data:
             raise WorkflowDSLError(f"参数提取节点 {node.id} 缺少 input 配置")
-        fields = data.get("fields")
-        if not isinstance(fields, list) or not fields:
-            raise WorkflowDSLError(f"参数提取节点 {node.id} 至少需要一个提取字段")
+        # 字段 Schema 的校验与执行器共用 extractor_schema 里的同一份规则：
+        # 旧实现这里只看「fields 非空」，于是重复字段名、object/integer 这类非法
+        # 类型都能发布成功，直到运行时才报错（而且报的是误导性的「值 X 无法转换」）
+        try:
+            validate_extractor_config(data)
+        except ExtractorConfigError as exc:
+            raise WorkflowDSLError(f"参数提取节点 {node.id}：{exc}") from exc
     elif node.type == "variable_assigner":
         if not data.get("target"):
             raise WorkflowDSLError(f"赋值节点 {node.id} 未指定目标全局变量")
@@ -382,12 +391,60 @@ def _validate_node_config(node: NodeSpec, *, _depth: int = 0) -> None:
         if "input" not in data:
             raise WorkflowDSLError(f"列表操作节点 {node.id} 缺少 input 配置")
     elif node.type == "tool_call":
-        url = str(data.get("url") or "").strip()
-        if not url:
-            raise WorkflowDSLError(f"工具节点 {node.id} 未配置 URL")
-        method = str(data.get("method") or "GET").upper()
-        if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
-            raise WorkflowDSLError(f"工具节点 {node.id} 非法的 Method：{method}")
+        source = str(data.get("source") or "").strip().lower()
+        if source == "mcp":
+            if not data.get("server_id"):
+                raise WorkflowDSLError(f"能力调用节点 {node.id} 未选择 MCP 服务器")
+            if not data.get("tool_id"):
+                raise WorkflowDSLError(f"能力调用节点 {node.id} 未选择 MCP 工具")
+        elif source == "skill":
+            if not data.get("skill_id"):
+                raise WorkflowDSLError(f"能力调用节点 {node.id} 未选择技能包")
+            execution_mode = str(data.get("execution_mode") or "llm").strip().lower()
+            if execution_mode not in ("llm", "script", "agent"):
+                raise WorkflowDSLError(
+                    f"能力调用节点 {node.id} 的技能执行方式只能为 llm/script/agent"
+                )
+            if execution_mode == "script" and not str(data.get("script_path") or "").strip():
+                raise WorkflowDSLError(f"能力调用节点 {node.id} 未选择要执行的技能脚本")
+            file_inputs = data.get("file_inputs")
+            if file_inputs:
+                if execution_mode not in ("script", "agent"):
+                    raise WorkflowDSLError(
+                        f"能力调用节点 {node.id} 的文件输入仅支持脚本执行或 Agent 执行"
+                    )
+                if not isinstance(file_inputs, list):
+                    raise WorkflowDSLError(
+                        f"能力调用节点 {node.id} 的 file_inputs 必须是 [{{name, value}}] 数组"
+                    )
+                names: set[str] = set()
+                for item in file_inputs:
+                    if not isinstance(item, dict):
+                        raise WorkflowDSLError(
+                            f"能力调用节点 {node.id} 的文件输入项必须是 {{name, value}} 对象"
+                        )
+                    file_name = str(item.get("name") or "").strip()
+                    if not file_name or len(file_name) > 64 or any(
+                        ord(ch) < 0x20 for ch in file_name
+                    ):
+                        raise WorkflowDSLError(
+                            f"能力调用节点 {node.id} 的文件输入名称非法"
+                        )
+                    if file_name in names:
+                        raise WorkflowDSLError(
+                            f"能力调用节点 {node.id} 的文件输入名称重复：{file_name}"
+                        )
+                    names.add(file_name)
+        elif source:
+            raise WorkflowDSLError(f"能力调用节点 {node.id} 的来源只能为 mcp/skill")
+        else:
+            # 兼容历史配置：没有 source 时仍按 REST 工具调用校验
+            url = str(data.get("url") or "").strip()
+            if not url:
+                raise WorkflowDSLError(f"工具节点 {node.id} 未配置 URL")
+            method = str(data.get("method") or "GET").upper()
+            if method not in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+                raise WorkflowDSLError(f"工具节点 {node.id} 非法的 Method：{method}")
     elif node.type == "answer":
         if "answer" not in data:
             raise WorkflowDSLError(f"回复节点 {node.id} 缺少 answer 模板配置")
@@ -516,7 +573,17 @@ def node_output_schema(node: NodeSpec) -> list[dict[str, str]]:
         out = []
         for v in node.get("fields") or []:
             if isinstance(v, dict) and v.get("name"):
-                out.append({"name": v["name"], "type": v.get("type", "string"), "description": v.get("description", "")})
+                item = {
+                    "name": v["name"],
+                    "type": v.get("type", "string"),
+                    "description": v.get("description", ""),
+                }
+                if not v.get("required"):
+                    # 可选字段在「原文没提到」时不会出现在输出里，引用它会得到
+                    # VARIABLE_NOT_FOUND。变量选择器据此打「可能缺失」标记，
+                    # 免得用户以为所有字段都一定拿得到（缺陷 D10）
+                    item["may_be_missing"] = "true"
+                out.append(item)
         return out
     if t == "variable_assigner":
         return [{"name": "value", "type": "any", "description": "赋值后的最新值"}]
@@ -532,6 +599,15 @@ def node_output_schema(node: NodeSpec) -> list[dict[str, str]]:
             {"name": "count", "type": "number", "description": "条数"},
         ]
     if t == "tool_call":
+        source = str(node.get("source") or "").strip().lower()
+        if source in ("mcp", "skill"):
+            return [
+                {"name": "text", "type": "string", "description": "调用结果文本"},
+                {"name": "structured", "type": "object", "description": "结构化结果（MCP structuredContent；技能为空）"},
+                {"name": "raw", "type": "any", "description": "原始返回（MCP content；技能为 usage/finish_reason）"},
+                {"name": "source", "type": "string", "description": "来源：mcp / skill"},
+                {"name": "name", "type": "string", "description": "工具名或技能名"},
+            ]
         return [
             {"name": "status_code", "type": "number", "description": "HTTP 状态码"},
             {"name": "data", "type": "any", "description": "按 response_key 提取的数据（未配置则为整个 JSON）"},

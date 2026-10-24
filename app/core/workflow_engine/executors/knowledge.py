@@ -21,6 +21,11 @@ bge-m3 + Milvus 向量检索），本模块只做编排，不改动任何既有�
 import asyncio
 from typing import Optional, Any
 
+from app.core.workflow_engine.errors import (
+    ClassifiedError,
+    ErrorCode,
+    KnowledgeBaseUnavailable,
+)
 from app.core.workflow_engine.executors.base import (
     NodeExecutionContext,
     NodeExecutionResult,
@@ -56,9 +61,15 @@ def _require_caller_ctx(user_id: Optional[int]):
     with SessionLocal() as db:  # type: ignore[call-arg]
         ctx = _resolve_caller_ctx(db, user_id)
     if ctx is None:
-        raise ValueError(
-            "知识库检索节点缺少调用方身份，无法按可见范围过滤，拒绝检索"
-            f"（user_id={user_id!r}）"
+        raise ClassifiedError(
+            ErrorCode.KNOWLEDGE_ACCESS_DENIED,
+            f"知识库检索节点缺少调用方身份，无法按可见范围过滤，拒绝检索"
+            f"（user_id={user_id!r}）",
+            suggestion=(
+                "检索结果必须按调用方可见范围过滤（PRIVATE 仅所有者、SCOPE 需组织钥匙）。"
+                "请在带登录态的工作流运行入口执行；程序化调用需显式传入 user_id。"
+            ),
+            detail={"user_id": user_id},
         )
     return ctx
 
@@ -130,10 +141,10 @@ def _check_kb(
     with SessionLocal() as db:  # type: ignore[call-arg]
         kb = db.get(KnowledgeBase, kb_id)
         if kb is None or kb.is_deleted:
-            raise ValueError(f"知识库 {kb_id} 不存在或已删除")
+            raise KnowledgeBaseUnavailable(f"知识库 {kb_id} 不存在或已删除")
         kb_tenant = getattr(kb, "tenant_id", None)
         if tenant_id is not None and kb_tenant is not None and int(kb_tenant) != int(tenant_id):
-            raise ValueError(f"知识库 {kb_id} 不存在或已删除")
+            raise KnowledgeBaseUnavailable(f"知识库 {kb_id} 不存在或已删除")
         ctx = _resolve_caller_ctx(db, user_id)
         if ctx is None or not ctx.can_read_row(
             tenant_id=kb_tenant,
@@ -141,7 +152,7 @@ def _check_kb(
             scope_id=getattr(kb, "scope_id", None),
             owner_id=getattr(kb, "owner_id", None),
         ):
-            raise ValueError(f"知识库 {kb_id} 不存在或已删除")
+            raise KnowledgeBaseUnavailable(f"知识库 {kb_id} 不存在或已删除")
 
 
 class KnowledgeRetrievalExecutor(NodeExecutor):
@@ -157,10 +168,35 @@ class KnowledgeRetrievalExecutor(NodeExecutor):
         try:
             kb_id = int(config.get("kb_id"))
         except (TypeError, ValueError) as exc:
-            raise ValueError(f"知识库检索节点 {ctx.node.id} 的 kb_id 非法：{config.get('kb_id')!r}") from exc
+            raw = config.get("kb_id")
+            raise ClassifiedError(
+                ErrorCode.KNOWLEDGE_CONFIG_INVALID,
+                (
+                    f"知识库检索节点 {ctx.node.id} 未选择知识库"
+                    if raw in (None, "")
+                    else f"知识库检索节点 {ctx.node.id} 的 kb_id 非法：{raw!r}"
+                ),
+                suggestion="双击该节点，在「知识库」下拉里选择一个库（kb_id 必须是正整数）。",
+                detail={"node_id": ctx.node.id, "kb_id": raw},
+            ) from exc
+        if kb_id <= 0:
+            raise ClassifiedError(
+                ErrorCode.KNOWLEDGE_CONFIG_INVALID,
+                f"知识库检索节点 {ctx.node.id} 的 kb_id 非法：{kb_id}",
+                suggestion="双击该节点，在「知识库」下拉里选择一个库（kb_id 必须是正整数）。",
+                detail={"node_id": ctx.node.id, "kb_id": kb_id},
+            )
         query = str(config.get("query") or "").strip()
         if not query:
-            raise ValueError(f"知识库检索节点 {ctx.node.id} 的检索语句为空")
+            raise ClassifiedError(
+                ErrorCode.RETRIEVAL_QUERY_EMPTY,
+                f"知识库检索节点 {ctx.node.id} 的检索语句为空",
+                suggestion=(
+                    "双击该节点填写检索语句（可直接引用上游变量，如 {{#start_1.query#}}）；"
+                    "若已引用变量，检查上游是否输出了空值或被条件分支跳过。"
+                ),
+                detail={"node_id": ctx.node.id},
+            )
 
         try:
             top_k = int(ctx.get("top_k", _DEFAULT_TOP_K))

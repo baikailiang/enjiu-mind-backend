@@ -2,7 +2,8 @@
 MCP 服务器管理接口。
 
 定位：MCP 是**工具来源**，本文件只管「服务器配置的增删改查 + 测试连接 + 同步工具」。
-工具本身落在注册表（tools 表），工作流与 Agent 从注册表消费 —— 本文件不碰工作流。
+工具本身落在注册表（tools 表）。**当前阶段注册表只做登记与展示，工作流 / Agent 运行时
+尚未消费它**（接入属后续阶段）；本文件同样不碰工作流。
 
 权限分两档：
 - **读**（列出服务器、工具清单）→ 所有**登录用户**都能看：他们需要知道"有哪些工具可用"；
@@ -13,7 +14,7 @@ MCP 服务器管理接口。
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import OrgAdminDep, PermissionDep, get_db
@@ -66,6 +67,15 @@ def _get_server(db: Session, server_id: int, tenant_id: Optional[int]) -> McpSer
     return server
 
 
+def _assert_enabled(server: McpServer, action: str) -> None:
+    """停用的服务器不参与任何一次真实连接：否则开关只是个装饰。"""
+    if not server.is_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"该 MCP 服务器已停用，请先启用后再{action}",
+        )
+
+
 def _assert_name_free(db: Session, name: str, tenant_id: Optional[int], *, exclude_id: Optional[int] = None) -> None:
     stmt = select(McpServer.id).where(McpServer.tenant_id == tenant_id, McpServer.name == name)
     if exclude_id is not None:
@@ -77,12 +87,33 @@ def _assert_name_free(db: Session, name: str, tenant_id: Optional[int], *, exclu
         )
 
 
-def _count_tools(db: Session, server_id: int) -> int:
+def _tool_tenant_scope(tenant_id: Optional[int]):
+    """工具行的租户可见性条件 —— 必须与执行器 `_execute_mcp` 完全同口径。
+
+    执行器对工具行的判定是「`tenant_id` 非空且不等于当前租户 → 拒绝」，也就是把
+    NULL 当作历史遗留放行。读取侧只要和它不一致，就会出现两种错位：
+
+    - **只按服务器过滤**（修复前的状态）：别的租户手工写进来的工具行会被本租户
+      看到、选中，运行时再被拒 —— 用户拿到的报错是「工具不存在、已失效或不属于
+      当前服务器」，排查方向被引到"没同步/服务器挂了"上；
+    - **只按严格相等过滤**：`tenant_id` 为 NULL 的历史行会变成"能跑但看不见"，
+      节点面板反而误报「原工具已失效，请重新选择」。
+
+    因此这里刻意保留 NULL 放行：读得到的，就是执行器认的。
+    """
+    if tenant_id is None:
+        return RegisteredTool.tenant_id.is_(None)
+    return or_(RegisteredTool.tenant_id == tenant_id, RegisteredTool.tenant_id.is_(None))
+
+
+def _count_tools(db: Session, server: McpServer) -> int:
+    """服务器卡片上的「已同步工具」数量 —— 与工具清单同一套过滤，数字才对得上。"""
     return int(
         db.scalar(
             select(func.count()).select_from(RegisteredTool).where(
-                RegisteredTool.mcp_server_id == server_id,
+                RegisteredTool.mcp_server_id == server.id,
                 RegisteredTool.is_active.is_(True),
+                _tool_tenant_scope(server.tenant_id),
             )
         )
         or 0
@@ -129,7 +160,7 @@ def _to_out(db: Session, server: McpServer) -> McpServerOut:
         status=server.status,
         last_error=server.last_error,
         last_sync_at=server.last_sync_at,
-        tool_count=_count_tools(db, server.id),
+        tool_count=_count_tools(db, server),
         created_at=server.created_at,
         updated_at=server.updated_at,
     )
@@ -265,6 +296,7 @@ def test_server(
     ctx: OrgAdminDep,
 ) -> McpTestResult:
     server = _get_server(db, server_id, ctx.tenant_id)
+    _assert_enabled(server, "测试连接")
     try:
         server_info, tools = mcp_client.test_server_sync(server)
     except mcp_client.McpClientError as exc:
@@ -291,6 +323,7 @@ def refresh_server(
     ctx: OrgAdminDep,
 ) -> McpRefreshResult:
     server = _get_server(db, server_id, ctx.tenant_id)
+    _assert_enabled(server, "同步工具")
     try:
         stats = mcp_client.refresh_tools_sync(db, server)
     except mcp_client.McpClientError as exc:
@@ -318,7 +351,13 @@ def list_server_tools(
     import json
 
     server = _get_server(db, server_id, ctx.tenant_id)
-    stmt = select(RegisteredTool).where(RegisteredTool.mcp_server_id == server.id)
+    # 服务器已按租户取到，但工具行还要再过一次租户：`mcp_server_id` 只说明"挂在哪台
+    # 服务器下"，不说明"属于谁"。漏掉这一条，跨租户的工具行就会出现在本租户的
+    # 下拉里（看得见、选得到、跑不通），见 _tool_tenant_scope 的说明。
+    stmt = select(RegisteredTool).where(
+        RegisteredTool.mcp_server_id == server.id,
+        _tool_tenant_scope(ctx.tenant_id),
+    )
     if not include_inactive:
         stmt = stmt.where(RegisteredTool.is_active.is_(True))
     rows = list(db.scalars(stmt.order_by(RegisteredTool.name)))

@@ -15,7 +15,7 @@
 注意只作用于诊断信息：节点的 `outputs` 是下游真正消费的数据，不做改动。
 """
 import re
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 MASK = "***"
@@ -63,6 +63,28 @@ _SENSITIVE_HINTS = (
 #: 严格模式（通用结构的键名）用的提示词：见 is_sensitive_name 的说明
 _STRICT_KEY_HINTS = tuple(h for h in _SENSITIVE_HINTS if h != "auth")
 
+#: 名字里含 token 但**不是凭据**的配置项。裸词 "token" 会把它们一起掩成 ***，
+#: 于是运行详情里看不到 max_tokens 配了多少 —— 排查「输出被截断」这类问题时，
+#: 最需要的那条线索恰好被脱敏掉了（缺陷 Q6）。
+_BENIGN_NAME_ALLOWLIST = frozenset({
+    "tokens",
+    "maxtokens",
+    "mintokens",
+    "maxoutputtokens",
+    "maxinputtokens",
+    "minoutputtokens",
+    "prompttokens",
+    "completiontokens",
+    "totaltokens",
+    "inputtokens",
+    "outputtokens",
+    "tokenlimit",
+    "tokenbudget",
+    "tokenusage",
+    "tokenizer",
+    "tokenizemodel",
+})
+
 #: 堆栈落库前的长度上限：完整堆栈对排错有用，但没必要把几 MB 的异常链写进行里
 MAX_STACK_TRACE_CHARS = 8000
 _TRUNCATED_SUFFIX = "\n...[堆栈过长已截断]"
@@ -95,6 +117,9 @@ def is_sensitive_name(name: str, *, strict: bool = False) -> bool:
         return False
     if norm in SENSITIVE_HEADER_NAMES:
         return True
+    if norm in _BENIGN_NAME_ALLOWLIST:
+        # max_tokens / total_tokens 这类是配置与用量，不是凭据
+        return False
     hints = _SENSITIVE_HINTS if not strict else _STRICT_KEY_HINTS
     return any(hint in norm for hint in hints)
 
@@ -163,12 +188,36 @@ def redact_stack(stack: str) -> str:
     return text
 
 
+def _redact_key_value_item(item: Any) -> Optional[dict[str, Any]]:
+    """`[{key|name, value}]` 形态的列表项：按 key/name 判敏感，命中则掩码 value。
+
+    画布上的请求头 / 查询参数存的就是这个数组形态（见 executors/http.py 的
+    `normalize_key_values` 与前端 `KeyValueItem[]`）。数组项的键名只有 `key` /
+    `value` 这类结构字段，按「字典键名」判定永远不命中敏感名单，于是真正的
+    凭据名（Authorization / X-Api-Key…）藏在 `key` 的**值**里被漏掉，导出文件
+    会把明文带出系统边界（DSL 缺陷 A5）。
+
+    不是该形态时返回 None，由调用方按普通结构递归。
+    """
+    if not isinstance(item, Mapping) or "value" not in item:
+        return None
+    for name_field in ("key", "name"):
+        raw_name = item.get(name_field)
+        if isinstance(raw_name, str) and is_sensitive_name(raw_name, strict=True):
+            # 保留 key/name 等结构字段（用户仍能看出是哪一条），只掩掉值
+            return {
+                str(k): (MASK if str(k) == "value" else redact_obj(v))
+                for k, v in item.items()
+            }
+    return None
+
+
 def redact_obj(obj: Any) -> Any:
     """递归脱敏一个可 JSON 序列化的结构（用于 `error_detail` 这类自由上下文）。
 
     规则：字典里「名字敏感」的项整值掩码；字符串按 `redact_secrets` 处理；
-    列表逐项递归；其它类型原样返回。执行器不需要自己关心脱敏 —— 落库边界
-    统一调用一次即可。
+    列表逐项递归（`[{key|name, value}]` 形态按名字判敏感后掩码 value）；
+    其它类型原样返回。执行器不需要自己关心脱敏 —— 落库边界统一调用一次即可。
     """
     if isinstance(obj, Mapping):
         out: dict[str, Any] = {}
@@ -181,5 +230,9 @@ def redact_obj(obj: Any) -> Any:
     if isinstance(obj, str):
         return redact_secrets(obj)
     if isinstance(obj, (list, tuple)):
-        return [redact_obj(item) for item in obj]
+        result = []
+        for item in obj:
+            masked = _redact_key_value_item(item)
+            result.append(masked if masked is not None else redact_obj(item))
+        return result
     return obj

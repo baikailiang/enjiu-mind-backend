@@ -14,8 +14,15 @@ import asyncio
 import time
 from typing import Any, Callable, Optional
 
-from app.core.workflow_engine.dsl import EdgeSpec, GraphSpec
-from app.core.workflow_engine.errors import ErrorInfo, NON_RETRYABLE_CODES, classify, format_node_failure
+from app.core.workflow_engine.dsl import EdgeSpec, GraphSpec, NodeSpec
+from app.core.workflow_engine.errors import (
+    LLM_BACKED_NODE_TYPES,
+    ErrorInfo,
+    NON_RETRYABLE_CODES,
+    absorb_usage,
+    classify,
+    format_node_failure,
+)
 from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
 from app.core.workflow_engine.executors import get_executor
 from app.core.workflow_engine.executors.base import NodeExecutionContext
@@ -32,6 +39,42 @@ TERMINAL_STATES = {COMPLETED, FAILED, SKIPPED}
 
 DEFAULT_NODE_TIMEOUT = 120.0
 MAX_NODE_TIMEOUT = 600.0
+#: 个别节点类型的默认超时与全局不同。参数提取节点典型用途是「完整复述原文」
+#: 这类长值输出，真机实测 6 个长字段要 130～180s（qwen3.8-max，同参数两次跑
+#: 差异很大），120s 完全不够；而它的其它约束（字段数、输出上限）都在节点配置里，
+#: 放宽超时不会拖累别的节点。
+#: 文档提取的整节点执行上限由 parse_timeout 控制（与下载超时分开），
+#: docling 冷启动解析实测可超过 100s，默认给 300s。
+NODE_TYPE_DEFAULT_TIMEOUT: dict[str, float] = {
+    "parameter_extractor": 300.0,
+    "document_extractor": 300.0,
+}
+
+#: 外层 wait_for 相对节点 timeout 留出的缓冲（秒），只对「内部自己发模型请求」的
+#: 节点类型生效。为什么必须有：LLM 节点用**同一个** data.timeout 建 httpx 超时，
+#: 两个截止时间相等时外层 asyncio.wait_for 必然先触发，于是线上看到的永远是
+#: NODE_TIMEOUT「节点执行超时（llm）」——执行器里那段带模型名、超时秒数、
+#: 「调大 max_tokens / 缩短字段」建议的 LLM_TIMEOUT 永远不会被抛出来。
+#: 留 3s 让内层先失败（真机测试 W7：timeout=1s 连跑 3 次稳定复现）。
+TIMEOUT_GRACE_SECONDS = 3.0
+
+#: 需要外层留缓冲的节点类型：除「内部自己发模型请求」的 LLM 类节点外，
+#: 还有能力调用（tool_call）——它的技能 llm / agent 分支内部同样用等长的
+#: 超时调模型，而且自带 TOOL_TIMEOUT_ERROR / LLM_TIMEOUT 这类带秒数、带建议的
+#: 诊断（缺陷 DEF-02：不给缓冲时外层恒先触发，用户只看得到 NODE_TIMEOUT）。
+GRACE_NODE_TYPES = LLM_BACKED_NODE_TYPES | {"tool_call"}
+
+
+def engine_wait_timeout(node: NodeSpec, timeout: float) -> float:
+    """外层硬截止时间。
+
+    对需要缓冲的节点放宽 `TIMEOUT_GRACE_SECONDS`，把「超时归因」交还给执行器
+    （TOOL_TIMEOUT_ERROR / LLM_TIMEOUT 比 NODE_TIMEOUT 更有诊断价值）；
+    其余节点维持原样，外层 wait_for 仍是它们唯一的超时执行者。
+    """
+    if node.type in GRACE_NODE_TYPES:
+        return timeout + TIMEOUT_GRACE_SECONDS
+    return timeout
 
 
 class NodeState:
@@ -100,6 +143,11 @@ class NodeState:
             "elapsed_time": round(self.elapsed, 4),
             "error": self.error,
             "total_tokens": self.usage_total,
+            # 输入/输出拆分：持久层据此写 prompt_tokens / completion_tokens 两列。
+            # 此前只抛 total，而这两列在库表里是存在的 —— 结果是 0，成本分析
+            # 永远拿不到输入输出占比（真机测试 W1B 实测确认）
+            "prompt_tokens": self.usage_prompt,
+            "completion_tokens": self.usage_completion,
             "attempt": self.attempt,
             "retry_count": self.retry_count,
             "error_code": self.error_code,
@@ -149,9 +197,11 @@ class GraphEngine:
         run_id: str = "debug",
         tenant_id: Optional[int] = None,
         user_id: Optional[int] = None,
+        workflow_id: Optional[int] = None,
         on_event: Optional[Callable[[WorkflowEvent], None]] = None,
         max_concurrency: int = 10,
         stream: bool = False,
+        conversation_history: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self.graph = graph
         self.inputs = dict(inputs or {})
@@ -159,8 +209,12 @@ class GraphEngine:
         self.tenant_id = tenant_id
         # 发起这次运行的人：节点做「按调用方」的数据权限过滤时要用（见 NodeExecutionContext）
         self.user_id = user_id
+        # 工作流 id：上传资产（文档 / 图片）按 tenant + workflow 复核时需要
+        self.workflow_id = workflow_id
         self.max_concurrency = max(1, min(max_concurrency, 50))
         self.stream = stream
+        #: 仅传递给节点上下文；引擎本身不查库、不改变非 LLM 节点行为。
+        self.conversation_history = list(conversation_history or [])
         self._on_event = on_event
 
         self.pool = VariablePool()
@@ -385,10 +439,12 @@ class GraphEngine:
             run_id=self.run_id,
             tenant_id=self.tenant_id,
             user_id=self.user_id,
+            workflow_id=self.workflow_id,
             node=node,
             graph=self.graph,
             pool=self.pool,
             inputs=self.inputs if node.type == "start" else {},
+            conversation_history=self.conversation_history,
             emit_delta=emit_delta,
             stream_enabled=self.stream,
             emit_log=emit_log,
@@ -407,7 +463,9 @@ class GraphEngine:
                     state.add_log(self, "warn", f"第 {attempt} 次尝试（重试 {attempt - 1}/{max_retries}）")
                     await asyncio.sleep(min(0.5 * (attempt - 1), 2.0))
                 try:
-                    result = await asyncio.wait_for(executor.execute(ctx), timeout=timeout)
+                    result = await asyncio.wait_for(
+                        executor.execute(ctx), timeout=engine_wait_timeout(node, timeout)
+                    )
                     if attempt > 1:
                         state.add_log(self, "info", f"第 {attempt} 次尝试成功，总耗时 {time.monotonic() - t0:.3f}s")
                     state.elapsed = time.monotonic() - t0
@@ -417,6 +475,8 @@ class GraphEngine:
                 except BaseException as exc:  # noqa: BLE001
                     state.elapsed = time.monotonic() - t0
                     last_exc = exc
+                    # 失败前已经发生的 token 用量照样计入（缺陷 D5）；重试时累加
+                    absorb_usage(state, exc)
                     info = classify(exc, node.type)
                     # 配置类错误（变量缺失/参数非法/语法错误）重试无意义，立即失败；
                     # 名单单一来源（errors.NON_RETRYABLE_CODES），native 与 langgraph 共用
@@ -437,10 +497,12 @@ class GraphEngine:
 
     @staticmethod
     def _node_timeout(node) -> float:
+        default = NODE_TYPE_DEFAULT_TIMEOUT.get(node.type, DEFAULT_NODE_TIMEOUT)
+        field = "parse_timeout" if node.type == "document_extractor" else "timeout"
         try:
-            t = float(node.data.get("timeout"))
+            t = float(node.data.get(field))
         except (TypeError, ValueError):
-            return DEFAULT_NODE_TIMEOUT
+            return default
         return max(1.0, min(t, MAX_NODE_TIMEOUT))
 
     # ---------- 收尾 ----------

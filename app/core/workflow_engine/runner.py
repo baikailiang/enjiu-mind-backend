@@ -98,16 +98,22 @@ def get_active_run(run_id: int) -> Optional[ActiveRun]:
 def _db_create_run(
     tenant_id: int, workflow_id: int, user_id: int, source: str, trigger: str,
     inputs: dict[str, Any], node_count: int, workflow_version_id: Optional[int],
+    payload_scope: Optional[dict[str, Any]] = None,
+    app_id: Optional[int] = None,
+    conversation_id: Optional[int] = None,
 ) -> int:
     with SessionLocal() as db:  # type: ignore[call-arg]
         run = WfWorkflowRun(
             tenant_id=tenant_id,
             workflow_id=workflow_id,
+            app_id=app_id,
+            conversation_id=conversation_id,
             workflow_version_id=workflow_version_id,
             source=source,
             trigger=trigger,
             status="running",
             inputs=inputs,
+            payload_scope_json=payload_scope,
             node_count=node_count,
             created_by=user_id,
         )
@@ -161,6 +167,11 @@ def _db_upsert_node_event(event: WorkflowEvent) -> None:
         tokens = p.get("total_tokens")
         if tokens:
             row.total_tokens = int(tokens)
+        # 输入/输出拆分单独判空：0 是合法值，用真值判断会把「明确为 0」吞掉
+        if p.get("prompt_tokens") is not None:
+            row.prompt_tokens = int(p["prompt_tokens"])
+        if p.get("completion_tokens") is not None:
+            row.completion_tokens = int(p["completion_tokens"])
         if isinstance(p.get("execution_metadata"), dict):
             # 这份 metadata 里**内嵌**了同一个 inputs 子字典（引擎把
             # result.metadata 整体放进 execution_metadata），所以它也要脱敏，
@@ -212,6 +223,11 @@ def _db_upsert_node_event(event: WorkflowEvent) -> None:
         tokens = p.get("total_tokens")
         if tokens:
             log_row.total_tokens = int(tokens)
+        # 同 wf_node_executions：诊断明细表也补上输入/输出拆分
+        if p.get("prompt_tokens") is not None:
+            log_row.prompt_tokens = int(p["prompt_tokens"])
+        if p.get("completion_tokens") is not None:
+            log_row.completion_tokens = int(p["completion_tokens"])
         if isinstance(p.get("execution_metadata"), dict):
             log_row.execution_metadata = p["execution_metadata"]
         if isinstance(p.get("step_logs"), list):
@@ -357,10 +373,18 @@ async def start_run(
     source: str,
     trigger: str,
     workflow_version_id: Optional[int] = None,
+    app_id: Optional[int] = None,
     stream: bool = False,
+    conversation_id: Optional[int] = None,
+    conversation_history: Optional[list[dict[str, Any]]] = None,
 ) -> ActiveRun:
     """创建运行记录并启动后台引擎。抛出 WorkflowDSLError 交给调用方转 400。"""
     graph = parse_graph(graph_dsl)
+    # 运行正文的权限范围必须和运行记录一起落库：后来改图/删库都不能改变
+    # “这次运行到底碰过哪些知识库和上传文件”。
+    from app.services.workflow_run_access import collect_payload_scope
+
+    payload_scope = collect_payload_scope(graph_dsl, inputs)
     # 并发上限（审计 #11）：先拦下来，别先建 run 行再失败 —— 否则运行历史里会
     # 留下一堆永远停在 running 的空记录。0 / 负数表示不限制。
     # 用 _START_LOCK 把「检查 → 建行 → 登记」串成临界区（审计 D2），并发请求
@@ -374,7 +398,8 @@ async def start_run(
         run_id = await asyncio.to_thread(
             _db_create_run,
             tenant_id, workflow_id, user_id, source, trigger,
-            inputs, len(graph.nodes), workflow_version_id,
+            inputs, len(graph.nodes), workflow_version_id, payload_scope, app_id,
+            conversation_id,
         )
         handle = ActiveRun(run_id)
         # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退
@@ -386,7 +411,10 @@ async def start_run(
             tenant_id=tenant_id,
             # 发起人：节点要按「调用方」做数据权限过滤时用它（知识检索节点必须）
             user_id=user_id,
+            # 上传资产按 tenant + workflow 复核，不能只信运行输入里的 id
+            workflow_id=workflow_id,
             stream=stream,
+            conversation_history=conversation_history,
         )
         handle.engine = engine
         _ACTIVE_RUNS[run_id] = handle
@@ -453,30 +481,55 @@ async def test_node(
         emit_delta=deltas.append,
         stream_enabled=stream,
     )
-    # 试跑与整图口径一致：用节点配置的 timeout（默认 120s、上限 600s），
-    # 而不是写死 180s（审计 A5）
-    from app.core.workflow_engine.engine import DEFAULT_NODE_TIMEOUT, MAX_NODE_TIMEOUT
+    # 试跑与整图口径一致：文档提取用 parse_timeout 作为整节点超时，其余节点用
+    # timeout（类型默认值见 NODE_TYPE_DEFAULT_TIMEOUT，上限 600s），而不是
+    # 写死固定值（审计 A5）
+    from app.core.workflow_engine.engine import (
+        DEFAULT_NODE_TIMEOUT,
+        MAX_NODE_TIMEOUT,
+        NODE_TYPE_DEFAULT_TIMEOUT,
+    )
 
+    timeout_field = "parse_timeout" if node_type == "document_extractor" else "timeout"
     try:
-        timeout = float(data.get("timeout"))
+        timeout = float(data.get(timeout_field))
     except (TypeError, ValueError):
-        timeout = DEFAULT_NODE_TIMEOUT
+        timeout = NODE_TYPE_DEFAULT_TIMEOUT.get(node_type, DEFAULT_NODE_TIMEOUT)
     timeout = max(1.0, min(timeout, MAX_NODE_TIMEOUT))
 
     t0 = time.monotonic()
+    # 与整图运行同一口径：需要内部归因的节点（LLM 类、能力调用）外层多留一点缓冲，
+    # 让执行器的 TOOL_TIMEOUT_ERROR / LLM_TIMEOUT 先抛出来（缺陷 DEF-02 / Q8）。
+    # 单节点试跑过去只有裸 wait_for，用户配 3s 就只能看到「节点试跑超时」。
+    from app.core.workflow_engine.engine import GRACE_NODE_TYPES, TIMEOUT_GRACE_SECONDS
+
+    wait_timeout = (
+        timeout + TIMEOUT_GRACE_SECONDS if node_type in GRACE_NODE_TYPES else timeout
+    )
     try:
-        result = await asyncio.wait_for(executor.execute(ctx), timeout=timeout)
+        result = await asyncio.wait_for(executor.execute(ctx), timeout=wait_timeout)
     except asyncio.TimeoutError:
-        raise TimeoutError(f"节点试跑超时（{timeout:g} 秒）")
+        suffix = (
+            f"（含 {TIMEOUT_GRACE_SECONDS:g} 秒收尾缓冲，实际等了 {wait_timeout:g} 秒）"
+            if wait_timeout != timeout
+            else ""
+        )
+        raise TimeoutError(
+            f"节点试跑超时（{node_type}，{timeout:g} 秒）{suffix}："
+            "在限定时间内没有返回完整结果"
+        )
     except ClassifiedError as exc:
         from app.core.workflow_engine.errors import capture_stack
 
+        # 失败也把已经发生的 token 用量带回去（缺陷 D5）：模型调用成功、
+        # 但后续解析/必填校验失败时，本次推理是真实花掉的成本
+        failed_usage = getattr(exc, "usage", None)
         return {
             "status": "failed",
             "outputs": {},
             "metadata": {"error_detail": exc.detail},
             "elapsed_time": round(time.monotonic() - t0, 4),
-            "total_tokens": 0,
+            "total_tokens": int(getattr(failed_usage, "total_tokens", 0) or 0),
             "error": exc.message,
             "error_code": exc.code,
             "error_suggestion": exc.suggestion,

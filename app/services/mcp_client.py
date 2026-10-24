@@ -17,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, AsyncIterator, Optional
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.mcp import (
@@ -150,6 +152,43 @@ class _Connected:
     server_info: dict[str, Any] = field(default_factory=dict)
 
 
+#: 上游 HTTP 状态 → 人话。连接失败时按状态码补一句，避免只抛裸的框架异常。
+_HTTP_STATUS_HINTS: dict[str, str] = {
+    "401": "鉴权失败：请检查令牌是否正确、是否过期",
+    "403": "无权访问：令牌权限不足，或该地址不允许访问",
+    "404": "地址不存在：请确认路径确实是 MCP 端点（常见为 /mcp 或 /sse）",
+    "405": "方法不被允许：该地址可能不是 MCP 端点",
+    "410": "上游已弃用该端点（例如 SSE 传输），请改用 streamable_http",
+    "429": "被上游限流：请稍后重试",
+}
+
+_STATUS_RE = re.compile(r"\b(401|403|404|405|410|429)\b")
+
+
+def _root_cause(exc: BaseException, depth: int = 0) -> BaseException:
+    """取出被 ExceptionGroup 包住的最内层异常。
+
+    anyio 的 TaskGroup 会把真实原因塞进 `exceptions`，直接 str() 只能看到
+    「unhandled errors in a TaskGroup (1 sub-exception)」，对排查毫无帮助。
+    """
+    children = getattr(exc, "exceptions", None)
+    if depth >= 8 or not children:
+        return exc
+    return _root_cause(children[0], depth + 1)
+
+
+def _describe_connect_error(exc: BaseException) -> str:
+    """把连接异常转成一句可操作的话（能识别上游 HTTP 状态就给针对性提示）。"""
+    root = _root_cause(exc)
+    text = str(root).strip() or root.__class__.__name__
+    match = _STATUS_RE.search(text)
+    if match:
+        hint = _HTTP_STATUS_HINTS.get(match.group(1))
+        if hint:
+            return f"{hint}（上游原文：{text[:160]}）"
+    return text[:300]
+
+
 @asynccontextmanager
 async def _connect(server: McpServer) -> AsyncIterator[_Connected]:
     """按 transport 打开一个已初始化的 MCP 会话。
@@ -198,7 +237,9 @@ async def _connect(server: McpServer) -> AsyncIterator[_Connected]:
         raise
     except Exception as exc:  # noqa: BLE001 - 第三方 SDK 异常种类多，统一收敛
         raise McpClientError(
-            f"连接 MCP 服务器失败：{exc}", code="MCP_CONNECT_ERROR", detail={"server": server.name}
+            f"连接 MCP 服务器失败：{_describe_connect_error(exc)}",
+            code="MCP_CONNECT_ERROR",
+            detail={"server": server.name},
         ) from exc
 
 
@@ -265,6 +306,62 @@ async def _list_tools(session: Any) -> list[RemoteTool]:
     return tools
 
 
+#: 单个非文本内容块（图片 base64 / 二进制 resource）保留的最大字符数。再大就只留
+#: 元信息 + 截断标记 —— 目的是"不静默丢内容"，不是把几百 MB 的 base64 塞进运行详情。
+MAX_INLINE_BLOCK_CHARS = 200_000
+
+
+def _content_block(item: Any) -> dict[str, Any]:
+    """把一个 MCP 内容块转成可序列化的字典，**保留类型与元信息**。
+
+    旧实现只认 `text`：图片块退化成 `{"type": "image"}`，resource 块连 URI 都没有，
+    于是节点"成功"却拿到空正文（缺陷 DEF-05）。这里按块类型保留
+    `text` / `data`（base64） / `mimeType` / `uri` / `name` / 内层 `resource`，
+    体积超限时截断并标记 `truncated`。
+    """
+    kind = str(getattr(item, "type", "unknown") or "unknown")
+    block: dict[str, Any] = {"type": kind}
+
+    text = getattr(item, "text", None)
+    if isinstance(text, str):
+        block["text"] = text
+
+    mime = getattr(item, "mimeType", None) or getattr(item, "mime_type", None)
+    if mime:
+        block["mimeType"] = str(mime)
+
+    data = getattr(item, "data", None)
+    if isinstance(data, str):
+        if len(data) > MAX_INLINE_BLOCK_CHARS:
+            block["data"] = data[:MAX_INLINE_BLOCK_CHARS]
+            block["truncated"] = True
+            block["data_chars"] = len(data)
+        else:
+            block["data"] = data
+
+    for attr, key in (("uri", "uri"), ("name", "name"), ("description", "description")):
+        value = getattr(item, attr, None)
+        if isinstance(value, str) and value:
+            block[key] = value
+
+    # EmbeddedResource：真正的 uri / mimeType / 正文都挂在 .resource 上
+    resource = getattr(item, "resource", None)
+    if resource is not None:
+        inner: dict[str, Any] = {}
+        for attr in ("uri", "mimeType", "mime_type", "text", "blob"):
+            value = getattr(resource, attr, None)
+            if isinstance(value, str) and value:
+                if attr == "blob" and len(value) > MAX_INLINE_BLOCK_CHARS:
+                    inner["blob"] = value[:MAX_INLINE_BLOCK_CHARS]
+                    inner["truncated"] = True
+                    inner["blob_chars"] = len(value)
+                else:
+                    inner[attr] = value
+        if inner:
+            block["resource"] = inner
+    return block
+
+
 async def call_tool(
     server: McpServer,
     tool_name: str,
@@ -285,13 +382,9 @@ async def call_tool(
                 detail={"tool": tool_name},
             ) from exc
 
-    content: list[dict[str, Any]] = []
-    for item in (getattr(result, "content", None) or []):
-        text = getattr(item, "text", None)
-        if text is not None:
-            content.append({"type": "text", "text": text})
-        else:
-            content.append({"type": str(getattr(item, "type", "unknown") or "unknown")})
+    content: list[dict[str, Any]] = [
+        _content_block(item) for item in (getattr(result, "content", None) or [])
+    ]
 
     if bool(getattr(result, "isError", False)):
         raise McpClientError(
@@ -322,13 +415,22 @@ def upsert_tools(db: Session, server: McpServer, remote_tools: list[RemoteTool])
     - 新增：注册表里没有 → 插入；
     - 更新：描述 / schema 变了 → 覆盖；被停用的重新拉回则复活（is_active=True）；
     - 失效：注册表里有、远端已没有 → 置 is_active=False（**不物理删除**，保护工作流引用）。
+
+    存量行按 `(tenant_id, name)` 取、而不是按 `mcp_server_id`：唯一键就是前者，而删除服务器
+    只把工具软失效、不删行。同名服务器重建后 `server.id` 变了，旧行就成了「孤儿行」——
+    按 id 查会漏掉它们，随后 INSERT 会撞唯一键（Duplicate entry）。这里按名字取回，
+    命中孤儿行就改绑到新服务器，等价于设计文档说的「重新添加同名服务器即可复活」。
     """
     namespace = tool_namespace(server)
     now = datetime.now()
+    # 命名空间 = 服务器名（同租户唯一），因此按 name 索引不会误伤其它服务器的工具
     existing = {
         row.name: row
         for row in db.scalars(
-            select(RegisteredTool).where(RegisteredTool.mcp_server_id == server.id)
+            select(RegisteredTool).where(
+                RegisteredTool.tenant_id == server.tenant_id,
+                RegisteredTool.source_type == TOOL_SOURCE_MCP,
+            )
         )
     }
     seen: set[str] = set()
@@ -355,8 +457,12 @@ def upsert_tools(db: Session, server: McpServer, remote_tools: list[RemoteTool])
             )
             stats.added += 1
         else:
+            # 孤儿行（原服务器已删除）：改绑到新服务器，等同「复活」
+            rebound = row.mcp_server_id != server.id
+            row.mcp_server_id = server.id
             changed = (
-                row.description != remote.description
+                rebound
+                or row.description != remote.description
                 or row.input_schema != schema_text
                 or row.original_name != remote.name
                 or not row.is_active
@@ -371,11 +477,21 @@ def upsert_tools(db: Session, server: McpServer, remote_tools: list[RemoteTool])
         stats.total += 1
 
     for name, row in existing.items():
-        if name not in seen and row.is_active:
+        # 只失效**本服务器**的工具；其它服务器的同名空间行不归这里管
+        if name not in seen and row.mcp_server_id == server.id and row.is_active:
             row.is_active = False
             stats.deactivated += 1
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        # 唯一键仍然冲突（例如并发同步）：给出可读文案，别让 SQL 明文冒到前端
+        db.rollback()
+        raise McpClientError(
+            f"工具同步失败：注册表存在同名工具冲突（服务器 {server.name}），请重试",
+            code="MCP_TOOL_SYNC_CONFLICT",
+            detail={"server": server.name},
+        ) from exc
     return stats
 
 

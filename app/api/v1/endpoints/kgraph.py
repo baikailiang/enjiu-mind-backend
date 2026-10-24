@@ -5,7 +5,7 @@
   返回纯规则结果，接口不失败；
 - `POST /kgraph/ontology/seed`：导入真实标准静态本体（超级管理员，幂等）；
 - `GET /kgraph/ontology`：浏览静态层（标准/岗位/技能/概念）；
-- `GET /kgraph/health`：图存储驱动与降级状态 + 概念向量自检（`vector_check`）。
+- `GET /kgraph/health`：图存储驱动与降级状态 + 概念向量自检（`vector_check`，超级管理员）。
 """
 from typing import Annotated, Any, Optional
 
@@ -133,13 +133,17 @@ def list_pending_alignments(
             "limit": limit, "offset": offset}
 
 
-@router.get("/health", summary="图存储驱动与健康状态（含概念向量自检）")
+@router.get("/health", summary="图存储驱动与健康状态（含概念向量自检，仅超级管理员）")
 def kgraph_health(
-    _: Annotated[Any, Depends(get_current_active_user)],
+    _: Annotated[Any, Depends(get_current_superuser)],
     refresh: bool = Query(default=False,
                           description="跳过缓存，强制重跑概念向量自检"),
 ) -> dict:
-    """图存储状态 + **概念向量自检**。
+    """图存储状态 + **概念向量自检**（平台级，仅超级管理员）。
+
+    权限与同页的 `POST /kgraph/ontology/seed` 保持同一口径：概念向量是**全平台
+    共享**的静态本体层，这张卡只出现在「设置 → 平台运营」，本接口因此也只对平台
+    超级管理员开放，避免前端隐藏入口、后端却能任意登录用户读取。
 
     `vector_check` 这一段是只读体检：抽几个概念，比对「图里存的向量」与「用当前
     向量服务现算的向量」的余弦。要防的是「换了本地向量模型 / 改了

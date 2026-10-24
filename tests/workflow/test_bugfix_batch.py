@@ -175,7 +175,11 @@ def test_non_retryable_codes_single_source():
         assert code in NON_RETRYABLE_CODES, f"{code} 应在不可重试名单里"
     # 模型输出抖动类 → 保持可重试（重试可能有效）
     assert ErrorCode.CLASSIFICATION_PARSE_FAILED not in NON_RETRYABLE_CODES
-    assert ErrorCode.EXTRACTION_SCHEMA_MISMATCH not in NON_RETRYABLE_CODES
+    # 参数提取的两个码是「输入文本 + Schema」决定的确定性结果（temperature=0），
+    # 2026-10 缺陷修复后归入不可重试：旧行为下重试还会把「必填缺失」改判成
+    # 「成功返回空串」，比多花 token 更糟（见 test_extractor_fixes.py）
+    assert ErrorCode.EXTRACTION_SCHEMA_MISMATCH in NON_RETRYABLE_CODES
+    assert ErrorCode.REQUIRED_PARAM_MISSING in NON_RETRYABLE_CODES
 
 
 # ── A5：单节点试跑用节点 timeout ──────────────────────────────────────

@@ -37,6 +37,7 @@ import logging
 from typing import Optional
 
 from app.core.config import settings
+from app.services import endpoint_router
 from app.services.embedding_client import (
     EmbeddingConfig,
     _active_config,
@@ -52,8 +53,12 @@ def is_volces_base(api_base: str) -> bool:
     给 embedding_router 分家用：火山的地址走本模块，阿里云百炼走
     dashscope_embedding_client，智谱走 zhipu_embedding_client，其余走
     embedding_client 的通用 OpenAI 兼容接口。
+
+    判据在 `endpoint_router.classify`：`ark.<region>.volces.com` 都算（原来
+    硬编码 `ark.cn-beijing`，北京以外的地域会判不中），且按 hostname 匹配，
+    不会把路径里带这串域的地址误认成火山。
     """
-    return "ark.cn-beijing.volces.com" in api_base
+    return endpoint_router.classify(api_base).kind == endpoint_router.KIND_VOLCES
 
 
 def is_configured(config: Optional[EmbeddingConfig] = None) -> bool:

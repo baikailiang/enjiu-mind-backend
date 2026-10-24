@@ -125,21 +125,21 @@ def _resolve_llm(db, config: Optional[dict] = None, *, tenant_id: Optional[int] 
 
 def _chat_text(messages: list[dict], *, api_base: str, api_key: str, model: str) -> str:
     """同步对话调用：按地址路由三家 SDK / OpenAI 兼容端点（与摘要服务同构）。"""
-    from app.services import dashscope_client, volces_client, zhipu_client
+    from app.services import dashscope_client, endpoint_router, volces_client, zhipu_client
 
-    for probe in (dashscope_client.is_dashscope_native_base, zhipu_client.is_zhipu_base,
-                  volces_client.is_volces_base):
-        if probe(api_base):
-            client_mod = {
-                id(dashscope_client.is_dashscope_native_base): dashscope_client,
-                id(zhipu_client.is_zhipu_base): zhipu_client,
-                id(volces_client.is_volces_base): volces_client,
-            }[id(probe)]
-            text, _ = client_mod.text_generation(
-                messages, model=model, api_key=api_key, api_base=api_base,
-                temperature=0.1,
-            )
-            return text
+    # 一次判定给出协议归属，再按归属取 SDK 模块。原来这里用 `id(probe)` 反查
+    # 模块，只为把 probe 串成一条链；判据统一到 endpoint_router 后就不需要了
+    client_mod = {
+        endpoint_router.KIND_DASHSCOPE_NATIVE: dashscope_client,
+        endpoint_router.KIND_ZHIPU: zhipu_client,
+        endpoint_router.KIND_VOLCES: volces_client,
+    }.get(endpoint_router.classify(api_base).kind)
+    if client_mod is not None:
+        text, _ = client_mod.text_generation(
+            messages, model=model, api_key=api_key, api_base=api_base,
+            temperature=0.1,
+        )
+        return text
     endpoint = api_base.rstrip("/") + "/chat/completions"
     body: dict = {"model": model, "messages": messages, "stream": False,
                   "temperature": 0.1}

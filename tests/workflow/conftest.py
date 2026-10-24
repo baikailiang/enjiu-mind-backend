@@ -7,6 +7,14 @@ from app.core.workflow_engine import GraphEngine, WorkflowEvent, parse_graph
 from app.core.workflow_engine.engine import RunResult
 
 
+@pytest.fixture(autouse=True)
+def _local_code_execution_for_unit_tests(monkeypatch):
+    """单元测试不要求 OpenSandbox 服务；code 节点默认 opensandbox，测试里显式用本地实现。"""
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "CODE_EXECUTION_BACKEND", "local")
+
+
 def make_node(
     node_id: str,
     node_type: str,
@@ -98,6 +106,14 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.api.deps import get_current_active_user, get_db
+from app.api.v1.endpoints import workflow_apps as workflow_apps_router
+from app.api.v1.endpoints import workflow_app_channels as workflow_app_channels_router
+from app.api.v1.endpoints import workflow_app_dingtalk as workflow_app_dingtalk_router
+from app.api.v1.endpoints import workflow_app_feishu as workflow_app_feishu_router
+from app.api.v1.endpoints import workflow_app_credentials as workflow_app_credentials_router
+from app.api.v1.endpoints import workflow_app_public as workflow_app_public_router
+from app.api.v1.endpoints import workflow_copilot as workflow_copilot_router
+from app.api.v1.endpoints import workflow_inputs as workflow_inputs_router
 from app.api.v1.endpoints import workflows as workflows_router
 from app.core.workflow_engine import runner as wf_runner
 from app.db.base_class import Base
@@ -152,6 +168,14 @@ def _make_api_env():
         return _AuthState.user
 
     app = FastAPI()
+    app.include_router(workflow_inputs_router.router)
+    app.include_router(workflow_copilot_router.router)
+    app.include_router(workflow_app_channels_router.router)
+    app.include_router(workflow_app_dingtalk_router.router)
+    app.include_router(workflow_app_feishu_router.router)
+    app.include_router(workflow_app_credentials_router.router)
+    app.include_router(workflow_apps_router.router)
+    app.include_router(workflow_app_public_router.router)
     app.include_router(workflows_router.router)
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_current_active_user] = override_user

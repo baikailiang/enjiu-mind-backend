@@ -2,8 +2,10 @@
 开始 / 结束节点执行器。
 
 - Start：校验运行输入是否符合节点声明的输入 Schema，输出即输入；
+  文档 / 图片类型在这里把 `asset://id` 复核成可信描述（tenant + workflow）；
 - End：把配置中声明的输出变量（引用或字面量）聚合为工作流输出。
 """
+import asyncio
 import re
 from typing import Any
 
@@ -14,6 +16,7 @@ from app.core.workflow_engine.executors.base import (
 )
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_ASSET_TYPES = {"document": 1, "image": 4}
 
 
 class StartExecutor(NodeExecutor):
@@ -29,10 +32,13 @@ class StartExecutor(NodeExecutor):
             name = str(var["name"])
             vtype = var.get("type", "string")
             required = bool(var.get("required", False))
-            if name in ctx.inputs and ctx.inputs[name] is not None:
-                outputs[name] = _coerce(ctx.inputs[name], vtype, name)
+            provided = ctx.inputs.get(name)
+            if isinstance(provided, str) and not provided.strip():
+                provided = None
+            if provided is not None:
+                outputs[name] = await _coerce_input(provided, vtype, name, ctx)
             elif var.get("default") is not None:
-                outputs[name] = _coerce(var["default"], vtype, name)
+                outputs[name] = await _coerce_input(var["default"], vtype, name, ctx)
             elif required:
                 missing.append(name)
 
@@ -64,6 +70,39 @@ class EndExecutor(NodeExecutor):
             outputs=outputs,
             metadata={"inputs": inputs_snapshot, "output_names": list(outputs.keys())},
         )
+
+
+async def _coerce_input(value: Any, vtype: str, name: str, ctx: NodeExecutionContext) -> Any:
+    if vtype in _ASSET_TYPES:
+        return await _resolve_asset_input(value, vtype, name, ctx)
+    return _coerce(value, vtype, name)
+
+
+async def _resolve_asset_input(
+    value: Any, vtype: str, name: str, ctx: NodeExecutionContext
+) -> Any:
+    """把上传资产引用解析成可信描述；不存在 / 过期 / 跨工作流都在这里失败。"""
+    from app.services import workflow_input_service as assets
+
+    max_items = _ASSET_TYPES[vtype]
+    try:
+        items = await asyncio.to_thread(
+            assets.resolve_input_assets,
+            value,
+            tenant_id=ctx.tenant_id,
+            workflow_id=ctx.workflow_id,
+            kind=vtype,
+            max_items=max_items,
+        )
+    except assets.InputAssetError as exc:
+        raise ValueError(f"输入参数 {name!r}：{exc}") from exc
+    if not items:
+        raise ValueError(f"输入参数 {name!r} 需要上传一个文件")
+    if vtype == "document":
+        return items[0]
+    if isinstance(value, (list, tuple)) or len(items) > 1:
+        return items
+    return items[0]
 
 
 def _coerce(value: Any, vtype: str, name: str) -> Any:

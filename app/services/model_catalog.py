@@ -15,6 +15,7 @@ from app.models.ai_model import (
     DEPLOY_TYPE_LOCAL,
     MODEL_TYPE_EMBEDDING,
     MODEL_TYPE_LLM,
+    MODEL_TYPE_RERANK,
     MODEL_TYPE_VLM,
 )
 from app.services import vlm_client
@@ -252,7 +253,7 @@ THINKING_VENDOR_ALIASES: dict[str, str] = {
 }
 
 
-# 各厂商在三类用途下的推荐模型。
+# 各厂商在各类用途下的推荐模型。
 #
 # 键的有无表示「这家支不支持这一类」：不写这个键就不会出现在该用途的厂商列表里
 # （DeepSeek 没有 embedding 接口，就别让它出现在向量模型里）。写了但给空数组，
@@ -293,6 +294,12 @@ VENDOR_MODELS: dict[str, dict[str, list[ModelChoice]]] = {
             ModelChoice("text-embedding-v2", "text-embedding-v2", 1536),
             ModelChoice("text-embedding-v1", "text-embedding-v1", 1536),
             ModelChoice("text-embedding-async-v2", "text-embedding-async-v2", 1536),
+        ],
+        # 重排序目前只开放阿里云百炼。qwen3.7-text-rerank 使用 DashScope 原生
+        # `input/parameters` 报文（与 qwen3-rerank 的扁平报文不同），地址取
+        # 业务空间端点，完整的 rerank 路径由调用方拼接。
+        MODEL_TYPE_RERANK: [
+            ModelChoice("qwen3.7-text-rerank", "qwen3.7-text-rerank（推荐）"),
         ],
     },
     "zhipu": {
@@ -443,7 +450,7 @@ VENDOR_MODEL_HINTS: dict[str, str] = {
 
 # 「厂商 × 用途」维度上覆盖接口地址。
 #
-# vlm_client.VENDORS 里那个 api_base 是厂商级的、三类用途共用；但有的厂商在某一类
+# vlm_client.VENDORS 里那个 api_base 是厂商级的、各类用途共用；但有的厂商在某一类
 # 上换了域名——千问的向量模型走百炼的工作空间专属地址，和对话/视觉的 dashscope
 # 公共地址不是一回事。这种情况只覆盖那一类，别动厂商级的值。
 #
@@ -457,15 +464,15 @@ VENDOR_MODEL_HINTS: dict[str, str] = {
 # 换算层兜住，用户已经填了那种也能落到 SDK）。
 VENDOR_TYPE_API_BASE: dict[str, dict[str, str]] = {
     "qwen": {
-        # 三类用途都走百炼的工作空间专属地址（WorkspaceId 由用户填），
-        # 但**文本生成必须给兼容端点**，另两类给 SDK 原生端点：
+        # 各类用途都走百炼的工作空间专属地址（WorkspaceId 由用户填），
+        # 但**文本生成必须给兼容端点**，其余几类给 SDK 原生端点：
         #
         # 目录里可选的三个 LLM（qwen3.8-max / qwen3.8-flash / qwen3.7-plus）
         # 都是**多模态模型**。官方文档：多模态模型用 SDK 的 Generation.call 调
         # 会直接报 `InvalidParameter: url error`，必须改用
         # MultiModalConversation.call；而这些模型走 `/compatible-mode/v1`
         # 正是官方文档给的用法。所以文本这条给兼容端点，让 llm.py 走
-        # OpenAI 兼容流程（见 dashscope_client.is_dashscope_native_base）。
+        # OpenAI 兼容流程（判定见 endpoint_router.classify）。
         #
         # 视觉（画面理解）用 MultiModalConversation.call、向量用 TextEmbedding.call，
         # 这两个方法在原生端点上是对的，保持 `/api/v1`。
@@ -476,6 +483,11 @@ VENDOR_TYPE_API_BASE: dict[str, dict[str, str]] = {
             "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
         ),
         MODEL_TYPE_EMBEDDING: (
+            "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
+        ),
+        # 重排序同样走 DashScope 原生端点，客户端在后面拼
+        # `/services/rerank/text-rerank/text-rerank`
+        MODEL_TYPE_RERANK: (
             "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1"
         ),
     },
@@ -501,6 +513,7 @@ VENDOR_API_BASE_VARS: dict[str, dict[str, list[ApiBaseVar]]] = {
         MODEL_TYPE_LLM: _bailian_workspace_var(),
         MODEL_TYPE_VLM: _bailian_workspace_var(),
         MODEL_TYPE_EMBEDDING: _bailian_workspace_var(),
+        MODEL_TYPE_RERANK: _bailian_workspace_var(),
     },
 }
 
@@ -587,7 +600,7 @@ def vendors_for(model_type: str) -> list[dict]:
 
 
 def catalog() -> dict:
-    """整份目录：三类用途各自可选的厂商、模型，以及本地部署的候选。"""
+    """整份目录：各类用途可选的厂商、模型，以及本地部署的候选。"""
     return {
         "model_types": [
             {
@@ -621,6 +634,15 @@ def catalog() -> dict:
                 "description": "看懂画面、文档配图与图表理解",
                 "allow_local": False,
                 "vendors": vendors_for(MODEL_TYPE_VLM),
+                "local_models": [],
+                "local_api_base_placeholder": "",
+            },
+            {
+                "value": MODEL_TYPE_RERANK,
+                "label": "重排序",
+                "description": "对检索召回结果做二次排序，提升相关性",
+                "allow_local": False,
+                "vendors": vendors_for(MODEL_TYPE_RERANK),
                 "local_models": [],
                 "local_api_base_placeholder": "",
             },

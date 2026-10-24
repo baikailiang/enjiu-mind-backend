@@ -8,6 +8,7 @@ AI 模型登记表的 ORM 模型。
   用云厂商的向量接口。
 - `llm` 大语言模型：理解与生成文字——问答作答、摘要、信息抽取，只接云厂商。
 - `vlm` 视觉模型：看懂画面——视频抽帧、文档配图与图表理解，只接云厂商。
+- `rerank` 重排序模型：对检索召回结果做二次排序，目前只接阿里云百炼。
 
 **为什么要有归属**：这些记录里带着 API Key 与接口地址。加归属之前任一组织的
 管理员新建一条模型，其余组织的列表里就会立刻出现它、并且能用它调模型 —— 相当于
@@ -37,7 +38,13 @@ from app.db.base_class import Base
 MODEL_TYPE_EMBEDDING = "embedding"
 MODEL_TYPE_LLM = "llm"
 MODEL_TYPE_VLM = "vlm"
-MODEL_TYPES = (MODEL_TYPE_EMBEDDING, MODEL_TYPE_LLM, MODEL_TYPE_VLM)
+MODEL_TYPE_RERANK = "rerank"
+MODEL_TYPES = (
+    MODEL_TYPE_EMBEDDING,
+    MODEL_TYPE_LLM,
+    MODEL_TYPE_VLM,
+    MODEL_TYPE_RERANK,
+)
 
 # 部署方式：本地部署 / 云厂商。大语言模型与视觉模型只允许 cloud
 DEPLOY_TYPE_LOCAL = "local"
@@ -114,7 +121,7 @@ class AiModel(Base):
         String(16),
         nullable=False,
         index=True,
-        comment="用途：embedding/llm/vlm",
+        comment="用途：embedding/llm/vlm/rerank",
     )
     deploy_type: Mapped[str] = mapped_column(
         String(16), nullable=False, comment="部署方式：local/cloud"

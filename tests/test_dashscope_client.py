@@ -179,6 +179,83 @@ def test_text_generation_raises_on_error_chunk(monkeypatch):
     assert "InvalidApiKey" in str(excinfo.value)
 
 
+def test_url_error_points_at_wrong_endpoint(monkeypatch):
+    """网关被登记成 `/api/v1` 时，报错要说清「域名不是阿里云、该改成兼容地址」。
+
+    SDK 原本只给一句 `InvalidParameter: url error, please check url`，既不提是
+    按哪套协议发的，也不提地址该怎么改 —— 这是排查成本最高的一类失败。
+    """
+    chunks = [
+        _Resp(
+            status_code=400,
+            code="InvalidParameter",
+            message="url error, please check url",
+        )
+    ]
+    _patch_stream(monkeypatch, chunks)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        dashscope_client.text_generation(
+            [{"role": "user", "content": "hi"}],
+            model="gpt-4o-mini",
+            api_key="sk-test",
+            api_base="http://host:8000/api/v1",
+        )
+
+    message = str(excinfo.value)
+    assert "url error" in message
+    # 带上「当前怎么判的」和「该改成什么」
+    assert "host/api/v1" in message
+    assert "域名不是阿里云" in message
+    assert "OpenAI 兼容" in message
+
+
+def test_url_error_on_native_endpoint_names_the_protocol(monkeypatch):
+    """阿里云地址自身报 url error（如业务空间 ID 写错）也要说明走的是哪套协议。"""
+    chunks = [
+        _Resp(
+            status_code=400,
+            code="InvalidParameter",
+            message="url error, please check url",
+        )
+    ]
+    _patch_stream(monkeypatch, chunks)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        dashscope_client.text_generation(
+            [{"role": "user", "content": "hi"}],
+            model="qwen3.8-max",
+            api_key="sk-test",
+            api_base="https://llm-typo.cn-beijing.maas.aliyuncs.com/api/v1",
+        )
+
+    message = str(excinfo.value)
+    assert "DashScope 原生协议" in message
+    assert "llm-typo.cn-beijing.maas.aliyuncs.com/api/v1" in message
+
+
+def test_non_url_error_is_not_annotated(monkeypatch):
+    """鉴权 / 额度这类与协议无关的错，不要掺入地址判定的说明。"""
+    chunks = [
+        _Resp(
+            status_code=400,
+            code="InvalidApiKey",
+            message="Invalid API-key provided.",
+        )
+    ]
+    _patch_stream(monkeypatch, chunks)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        dashscope_client.text_generation(
+            [{"role": "user", "content": "hi"}],
+            model="qwen-plus",
+            api_key="bad",
+            api_base="https://dashscope.aliyuncs.com/api/v1",
+        )
+
+    assert "本次按" not in str(excinfo.value)
+
+
 def test_multimodal_describe_converts_base_and_sends_data_url(monkeypatch, tmp_path):
     """视觉：兼容端点同样换算成 /api/v1，帧以 data URL 传给 SDK。"""
     frame = tmp_path / "frame.png"

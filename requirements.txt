@@ -31,6 +31,8 @@ requests==2.32.3
 python-dotenv==1.0.1
 loguru==0.7.2
 tenacity==8.3.0
+# 运行输入图片的安全校验与重新编码（剥离 EXIF、限制像素/体积）
+pillow==12.3.0
 
 # 测试
 pytest==8.2.2
@@ -75,6 +77,18 @@ jinja2==3.1.6
 # 锁版本：升级前先在本地跑 tests/workflow 全量 + 前端 SSE 联调。
 langgraph==1.2.11
 langchain-core==1.6.3
+
+# 隔离执行：code 节点与技能包脚本通过 OpenSandbox 在容器/微VM中运行。
+# Server 与 SDK 必须锁定同一版本；升级前先做真机 E2E。
+opensandbox==1.1.1
+
+# 钉钉 Stream 模式机器人：独立通道进程 app/channels/dingtalk_worker 使用。
+# 后端 API 不依赖它（未安装时 Web 服务照常启动，只有通道进程会给出安装提示）。
+dingtalk-stream==0.24.3
+
+# 飞书 Channel 机器人：独立通道进程 app/channels/feishu_worker 使用。
+# 后端 API 不依赖它（未安装时 Web 服务照常启动，只有通道进程会给出安装提示）。
+lark-channel-sdk==1.4.0
 
 # 阿里云百炼（DashScope）SDK：文本向量走 SDK 原生调用
 # （app/services/dashscope_embedding_client），把登记维度通过 dimension 参数传给
