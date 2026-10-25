@@ -1,6 +1,6 @@
 """应用统一接入渠道视图。
 
-当前平台已具备的渠道：公开分享页、嵌入页、公开 API、钉钉机器人。
+当前平台已具备的渠道：公开分享页、嵌入页、公开 API、钉钉、飞书、企业微信。
 数据都来自既有应用/渠道配置，不复制运行逻辑；后续接入新平台时在这里
 增加一个渠道描述即可，前端按同一套结构展示。
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services import app_channel_service
 from app.services import dingtalk_channel_service
 from app.services import feishu_channel_service
 from app.services import workflow_app_service as app_service
@@ -58,6 +59,9 @@ def list_channels(db, *, tenant_id: int, app_id: int) -> list[dict[str, Any]]:
     feishu = feishu_channel_service.channel_out(
         db, feishu_channel_service.get_channel(db, tenant_id, app.id)
     )
+    wecom = app_channel_service.summary_for_app(
+        db, tenant_id=tenant_id, app_id=app.id
+    )
     return [
         {
             "key": "share",
@@ -82,16 +86,23 @@ def list_channels(db, *, tenant_id: int, app_id: int) -> list[dict[str, Any]]:
         },
         {
             "key": "dingtalk",
-            "name": "钉钉机器人",
+            "name": "钉钉",
             "enabled": bool(ding.get("configured") and ding.get("is_enabled")),
             "status": str(ding.get("status") or "not_configured"),
             "detail": _dingtalk_detail(ding),
         },
         {
             "key": "feishu",
-            "name": "飞书机器人",
+            "name": "飞书",
             "enabled": bool(feishu.get("configured") and feishu.get("is_enabled")),
             "status": str(feishu.get("status") or "not_configured"),
             "detail": _feishu_detail(feishu),
+        },
+        {
+            "key": "wecom_bot",
+            "name": "企业微信",
+            "enabled": bool(wecom.get("is_enabled")),
+            "status": str(wecom.get("status") or "not_configured"),
+            "detail": str(wecom.get("detail") or "未配置"),
         },
     ]

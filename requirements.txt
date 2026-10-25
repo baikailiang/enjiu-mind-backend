@@ -90,6 +90,10 @@ dingtalk-stream==0.24.3
 # 后端 API 不依赖它（未安装时 Web 服务照常启动，只有通道进程会给出安装提示）。
 lark-channel-sdk==1.4.0
 
+# 企业微信智能机器人（AI Bot）长连接：独立通道进程 app/channels/generic/worker 使用。
+# 通用渠道基座只依赖它建立 wss 连接，不引入任何平台 SDK。
+websockets==16.1.1
+
 # 阿里云百炼（DashScope）SDK：文本向量走 SDK 原生调用
 # （app/services/dashscope_embedding_client），把登记维度通过 dimension 参数传给
 # 服务端；阿里云的多模态向量调用已整体移除

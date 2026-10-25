@@ -179,6 +179,19 @@ class Settings(BaseSettings):
     # 心跳超过这个秒数视为通道进程未运行（状态展示为 offline）。
     FEISHU_WORKER_STALE_SECONDS: int = 90
 
+    # ── 通用渠道（app/services/app_channel_service.py）────────────────────
+    # 企业微信 / 公众号 / 微信客服 / QQ 等平台共用，平台差异在适配器里。
+    # 平台（公众号等）只给 5 秒应答，实际运行在后台任务里，这里限制等待时长。
+    GENERIC_CHANNEL_REPLY_TIMEOUT_SECONDS: int = 300
+    # 回给平台的最大字符数，超出截断。
+    GENERIC_CHANNEL_MAX_REPLY_CHARS: int = 15000
+    # 单条入站文本的字符上限，超出直接拒绝。
+    GENERIC_CHANNEL_MAX_INPUT_CHARS: int = 8000
+    # 连接型渠道 worker 扫描配置变更的间隔（秒）。
+    GENERIC_CHANNEL_WORKER_POLL_SECONDS: float = 15.0
+    # 心跳超过这个秒数视为 worker 未运行（面板展示为 offline）。
+    GENERIC_CHANNEL_WORKER_STALE_SECONDS: int = 90
+
     # ── 扫码创建钉钉/飞书应用（锦上添花，可选）────────────────────────────
     # 临时会话放 Redis，状态接口现场轮询平台；只影响扫码入口，不影响手动填写。
     APP_CREDENTIAL_SESSION_TTL_SECONDS: int = 600

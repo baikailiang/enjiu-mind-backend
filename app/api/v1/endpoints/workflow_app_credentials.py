@@ -1,4 +1,4 @@
-"""工作流应用 · 扫码创建钉钉/飞书应用（仅组织管理员）。
+"""工作流应用 · 扫码创建钉钉/飞书/企业微信机器人（仅组织管理员）。
 
 这是「分享与接入」里的可选快捷入口；手动填写 App ID/Secret 的既有链路不变。
 会话状态存 Redis，状态接口现场轮询平台，因此多进程部署也能工作。
@@ -63,6 +63,10 @@ async def _start_session(
     try:
         if platform == credential_service.PLATFORM_DINGTALK:
             data = await credential_service.create_dingtalk_session(
+                tenant_id=ctx.tenant_id, app_id=app_id, user_id=user_id
+            )
+        elif platform == credential_service.PLATFORM_WECOM_BOT:
+            data = await credential_service.create_wecom_session(
                 tenant_id=ctx.tenant_id, app_id=app_id, user_id=user_id
             )
         else:
@@ -265,5 +269,74 @@ async def cancel_feishu_create_app(
         app_id=app_id,
         user_id=user.id,
         platform=credential_service.PLATFORM_FEISHU,
+        session_id=session_id,
+    )
+
+
+@router.post(
+    "/{app_id}/wecom_bot/create-app",
+    response_model=WorkflowAppCredentialSessionOut,
+    summary="扫码创建企业微信机器人（返回二维码）",
+)
+async def start_wecom_create_bot(
+    app_id: int,
+    db: DbDep,
+    ctx: TenantDep,
+    perm: PermissionDep,
+    user: UserDep,
+) -> WorkflowAppCredentialSessionOut:
+    return await _start_session(
+        db=db,
+        ctx=ctx,
+        perm=perm,
+        app_id=app_id,
+        user_id=user.id,
+        platform=credential_service.PLATFORM_WECOM_BOT,
+    )
+
+
+@router.get(
+    "/{app_id}/wecom_bot/create-app/{session_id}",
+    response_model=WorkflowAppCredentialStatusOut,
+    summary="查询企业微信扫码创建状态",
+)
+async def get_wecom_create_bot_status(
+    app_id: int,
+    session_id: str,
+    db: DbDep,
+    ctx: TenantDep,
+    perm: PermissionDep,
+    user: UserDep,
+) -> WorkflowAppCredentialStatusOut:
+    return await _session_status(
+        db=db,
+        ctx=ctx,
+        perm=perm,
+        app_id=app_id,
+        user_id=user.id,
+        platform=credential_service.PLATFORM_WECOM_BOT,
+        session_id=session_id,
+    )
+
+
+@router.delete(
+    "/{app_id}/wecom_bot/create-app/{session_id}",
+    summary="取消企业微信扫码创建",
+)
+async def cancel_wecom_create_bot(
+    app_id: int,
+    session_id: str,
+    db: DbDep,
+    ctx: TenantDep,
+    perm: PermissionDep,
+    user: UserDep,
+) -> dict:
+    return await _cancel_session(
+        db=db,
+        ctx=ctx,
+        perm=perm,
+        app_id=app_id,
+        user_id=user.id,
+        platform=credential_service.PLATFORM_WECOM_BOT,
         session_id=session_id,
     )

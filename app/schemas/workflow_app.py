@@ -205,6 +205,8 @@ class WorkflowAppCredentialStatusOut(BaseModel):
     client_id: Optional[str] = None
     client_secret: Optional[str] = None
     error: Optional[str] = None
+    #: 平台建议的轮询间隔（秒）。前端按它调整轮询节奏，避免过于频繁被限流。
+    interval: Optional[int] = None
 
 
 class WorkflowAppChannelOut(BaseModel):

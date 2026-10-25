@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
 from fastapi import HTTPException
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 
 from app.core.config import settings
 from app.core.workflow_engine import WorkflowDSLError, parse_graph
@@ -49,6 +49,8 @@ class InvokePlan:
     conversation_id: Optional[int] = None
     conversation_history: list[dict[str, Any]] = field(default_factory=list)
     conversation_user_text: str = ""
+    #: 应用当日运行上限；权威判定由 runner 在启动临界区内完成，0 表示不限制。
+    daily_run_limit: int = 0
 
 
 class ChannelBinding(Protocol):
@@ -245,26 +247,22 @@ def _app_version_graph(db, app: WfWorkflowApp) -> dict[str, Any]:
     return copy.deepcopy(version.graph_dsl)
 
 
-def _enforce_daily_quota(db, app: WfWorkflowApp) -> None:
+def _daily_quota_message(limit: int) -> str:
+    return f"应用今日运行次数已达上限（{limit}），请明日再试或联系管理员调整"
+
+
+def _preflight_daily_quota(db, app: WfWorkflowApp) -> None:
+    """日限额的快速预检：能在存文件、装历史之前挡掉就先挡掉，省掉无用功。
+
+    这里**不是**权威判定 —— 它只查不写，并发请求仍可能同时穿过检查。真正的
+    收口在 `runner._db_create_run` 里：计数与建 run 行同会话、同在 `_START_LOCK`
+    临界区内。保留预检只是为了让明显超额的请求不必先付出上传成本。
+    """
     limit = int(app.daily_run_limit or 0)
     if limit <= 0:
         return
-    # 用数据库的 CURRENT_DATE 对齐 created_at 的时区，避免 Python 本地时间
-    # 与 MySQL/SQLite 的 NOW() 时区不一致导致跨日统计错位。
-    used = db.scalar(
-        select(func.count())
-        .select_from(WfWorkflowRun)
-        .where(
-            WfWorkflowRun.tenant_id == int(app.tenant_id),
-            WfWorkflowRun.app_id == int(app.id),
-            func.date(WfWorkflowRun.created_at) == func.current_date(),
-        )
-    )
-    if int(used or 0) >= limit:
-        raise HTTPException(
-            status_code=429,
-            detail=f"应用今日运行次数已达上限（{limit}），请明日再试或联系管理员调整",
-        )
+    if wf_runner.count_today_app_runs(db, int(app.tenant_id), int(app.id)) >= limit:
+        raise HTTPException(status_code=429, detail=_daily_quota_message(limit))
 
 
 def input_fields(db, app: WfWorkflowApp) -> list[dict[str, Any]]:
@@ -529,7 +527,7 @@ async def prepare_public_invoke(
     app = get_app_by_token(db, token)
     if not app.is_enabled:
         raise HTTPException(status_code=409, detail="应用已停用")
-    _enforce_daily_quota(db, app)
+    _preflight_daily_quota(db, app)
     graph_dsl = _app_version_graph(db, app)
     fields = input_fields(db, app)
     execution_user_id = _execution_user_id(db, app)
@@ -593,6 +591,7 @@ async def prepare_public_invoke(
         conversation_id=conversation_id,
         conversation_history=history,
         conversation_user_text=user_text,
+        daily_run_limit=int(app.daily_run_limit or 0),
     )
 
 
@@ -615,7 +614,7 @@ def prepare_channel_invoke(
     app = get_app(db, channel.tenant_id, channel.app_id)
     if not app.is_enabled:
         raise HTTPException(status_code=409, detail="应用已停用")
-    _enforce_daily_quota(db, app)
+    _preflight_daily_quota(db, app)
     graph_dsl = _app_version_graph(db, app)
     fields = input_fields(db, app)
     inputs = dict(extra_inputs or {})
@@ -703,6 +702,7 @@ def prepare_channel_invoke(
         conversation_id=conversation_id,
         conversation_history=history,
         conversation_user_text=user_text,
+        daily_run_limit=int(app.daily_run_limit or 0),
     )
 
 
@@ -755,11 +755,14 @@ async def start_invoke_run(plan: InvokePlan) -> wf_runner.ActiveRun:
             stream=plan.mode == "stream",
             conversation_id=plan.conversation_id,
             conversation_history=plan.conversation_history,
+            daily_run_limit=plan.daily_run_limit,
         )
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
     except wf_runner.WorkflowRunLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except wf_runner.AppDailyRunLimitError as exc:
+        raise HTTPException(status_code=429, detail=_daily_quota_message(exc.limit)) from exc
 
 
 def load_run_payload(
@@ -793,13 +796,14 @@ async def run_app(
         app = get_app_by_slug(db, tenant_id, slug)
         if not app.is_enabled:
             raise HTTPException(status_code=409, detail="应用已停用")
-        _enforce_daily_quota(db, app)
+        _preflight_daily_quota(db, app)
         graph_dsl = _app_version_graph(db, app)
         fields = input_fields(db, app)
         validate_inputs(fields, inputs)
         workflow_id = int(app.workflow_id)
         version_id = int(app.version_id)
         app_id = int(app.id)
+        daily_run_limit = int(app.daily_run_limit or 0)
         user_text = conversation_service.conversation_user_text(inputs, fields)
         conversation_row_id = None
         history: list[dict[str, Any]] = []
@@ -839,12 +843,15 @@ async def run_app(
             stream=False,
             conversation_id=conversation_row_id,
             conversation_history=history,
+            daily_run_limit=daily_run_limit,
         )
         await handle.finished.wait()
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
     except wf_runner.WorkflowRunLimitError as exc:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except wf_runner.AppDailyRunLimitError as exc:
+        raise HTTPException(status_code=429, detail=_daily_quota_message(exc.limit)) from exc
 
     with SessionLocal() as db:  # type: ignore[call-arg]
         run = svc.get_run(db, tenant_id, workflow_id, handle.run_id)

@@ -23,6 +23,10 @@ from app.models.skill_pack import SkillPack, SkillPackFile, SkillPackImport  # n
 from app.models.rag_chat import RagConversation, RagMessage  # noqa: F401
 from app.models.workflow_input_asset import WfInputAsset  # noqa: F401
 from app.models.workflow_app import WfWorkflowApp  # noqa: F401
+from app.models.app_channel import (  # noqa: F401
+    WfAppChannel,
+    WfAppChannelMessage,
+)
 from app.models.dingtalk_channel import (  # noqa: F401
     WfAppDingTalkChannel,
     WfDingTalkMessage,

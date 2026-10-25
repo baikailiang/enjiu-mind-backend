@@ -15,6 +15,7 @@ import time
 from datetime import datetime
 from typing import Any, Optional
 
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.workflow_engine import (
@@ -47,6 +48,18 @@ _HEARTBEAT_SECONDS = 15.0
 
 class WorkflowRunLimitError(RuntimeError):
     """并发运行数已达上限（由 API 层转成 429，审计 #11）。"""
+
+
+class AppDailyRunLimitError(RuntimeError):
+    """应用当日运行次数已达上限（由应用层转成 429）。
+
+    这里的消息只给日志看；面向用户的 429 文案由应用层统一拼装，不在引擎层重复。
+    `limit` 供应用层拼文案用。
+    """
+
+    def __init__(self, limit: int) -> None:
+        super().__init__(f"应用今日运行次数已达上限（{limit}）")
+        self.limit = int(limit)
 
 
 class ActiveRun:
@@ -92,6 +105,27 @@ def get_active_run(run_id: int) -> Optional[ActiveRun]:
     return _ACTIVE_RUNS.get(int(run_id))
 
 
+def count_today_app_runs(db: Session, tenant_id: int, app_id: int) -> int:
+    """当日该应用已产生的运行条数。
+
+    用数据库的 CURRENT_DATE 对齐 created_at 的时区，避免 Python 本地时间与
+    MySQL/SQLite 的 NOW() 时区不一致导致跨日统计错位。口径只有这一处：
+    预检与临界区内的权威判定都走它。
+    """
+    return int(
+        db.scalar(
+            select(func.count())
+            .select_from(WfWorkflowRun)
+            .where(
+                WfWorkflowRun.tenant_id == int(tenant_id),
+                WfWorkflowRun.app_id == int(app_id),
+                func.date(WfWorkflowRun.created_at) == func.current_date(),
+            )
+        )
+        or 0
+    )
+
+
 # ============================================================
 # DB 持久化（同步函数，经 to_thread 调用；每个函数自持会话）
 # ============================================================
@@ -101,8 +135,17 @@ def _db_create_run(
     payload_scope: Optional[dict[str, Any]] = None,
     app_id: Optional[int] = None,
     conversation_id: Optional[int] = None,
+    daily_run_limit: Optional[int] = None,
 ) -> int:
     with SessionLocal() as db:  # type: ignore[call-arg]
+        # 应用日限额的权威判定：计数与建 run 行落在同一个会话里，且整个函数
+        # 由 start_run 在 _START_LOCK 内调用 —— 「检查 → 建行」之间不再有并发
+        # 缝隙（应用层的 _preflight_daily_quota 只查不写，并发请求会同时穿过
+        # 它的检查）。生效范围与 _START_LOCK 一致：单进程内。多副本部署需要
+        # DB 行锁或 Redis 计数器才能跨副本收口。
+        if daily_run_limit and daily_run_limit > 0 and app_id:
+            if count_today_app_runs(db, tenant_id, int(app_id)) >= int(daily_run_limit):
+                raise AppDailyRunLimitError(int(daily_run_limit))
         run = WfWorkflowRun(
             tenant_id=tenant_id,
             workflow_id=workflow_id,
@@ -377,8 +420,13 @@ async def start_run(
     stream: bool = False,
     conversation_id: Optional[int] = None,
     conversation_history: Optional[list[dict[str, Any]]] = None,
+    daily_run_limit: Optional[int] = None,
 ) -> ActiveRun:
-    """创建运行记录并启动后台引擎。抛出 WorkflowDSLError 交给调用方转 400。"""
+    """创建运行记录并启动后台引擎。抛出 WorkflowDSLError 交给调用方转 400。
+
+    `daily_run_limit` 是应用维度的当日运行上限（0 / None 表示不限制）；它必须在
+    `_START_LOCK` 临界区内判定，所以只能在这里传给 `_db_create_run`。
+    """
     graph = parse_graph(graph_dsl)
     # 运行正文的权限范围必须和运行记录一起落库：后来改图/删库都不能改变
     # “这次运行到底碰过哪些知识库和上传文件”。
@@ -389,6 +437,8 @@ async def start_run(
     # 留下一堆永远停在 running 的空记录。0 / 负数表示不限制。
     # 用 _START_LOCK 把「检查 → 建行 → 登记」串成临界区（审计 D2），并发请求
     # 不会再同时穿过检查造成短暂超限。
+    # 应用日限额同样收口在这把锁里：判定放进 _db_create_run，与建 run 行同一个
+    # 会话，避免「先 count 再 insert」在并发下被多个请求同时穿过。
     async with _START_LOCK:
         limit = int(getattr(settings, "WORKFLOW_MAX_CONCURRENT_RUNS", 0) or 0)
         if limit > 0 and len(_ACTIVE_RUNS) >= limit:
@@ -399,7 +449,7 @@ async def start_run(
             _db_create_run,
             tenant_id, workflow_id, user_id, source, trigger,
             inputs, len(graph.nodes), workflow_version_id, payload_scope, app_id,
-            conversation_id,
+            conversation_id, daily_run_limit,
         )
         handle = ActiveRun(run_id)
         # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退

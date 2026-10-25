@@ -111,7 +111,9 @@ from app.api.v1.endpoints import workflow_app_channels as workflow_app_channels_
 from app.api.v1.endpoints import workflow_app_dingtalk as workflow_app_dingtalk_router
 from app.api.v1.endpoints import workflow_app_feishu as workflow_app_feishu_router
 from app.api.v1.endpoints import workflow_app_credentials as workflow_app_credentials_router
+from app.api.v1.endpoints import workflow_app_generic_channels as workflow_app_generic_channels_router
 from app.api.v1.endpoints import workflow_app_public as workflow_app_public_router
+from app.api.v1.endpoints import channel_webhooks as channel_webhooks_router
 from app.api.v1.endpoints import workflow_copilot as workflow_copilot_router
 from app.api.v1.endpoints import workflow_inputs as workflow_inputs_router
 from app.api.v1.endpoints import workflows as workflows_router
@@ -174,6 +176,8 @@ def _make_api_env():
     app.include_router(workflow_app_dingtalk_router.router)
     app.include_router(workflow_app_feishu_router.router)
     app.include_router(workflow_app_credentials_router.router)
+    app.include_router(workflow_app_generic_channels_router.router)
+    app.include_router(channel_webhooks_router.router)
     app.include_router(workflow_apps_router.router)
     app.include_router(workflow_app_public_router.router)
     app.include_router(workflows_router.router)

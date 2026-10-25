@@ -124,7 +124,7 @@ def fake_feishu(monkeypatch):
         ]
     )
 
-    async def fake_post_form(url, body):
+    async def fake_post_form(url, body, **kwargs):
         action = body.get("action")
         if action == "init":
             return {"supported_auth_methods": ["client_secret"]}
@@ -188,7 +188,10 @@ def test_feishu_scan_creates_and_returns_credentials(
         f"/apps/{app['id']}/feishu/create-app/{data['session_id']}"
     )
     assert pending.status_code == 200, pending.text
-    assert pending.json()["status"] == "waiting"
+    pending_payload = pending.json()
+    assert pending_payload["status"] == "waiting"
+    # 平台建议 1 秒，服务端下限是 2 秒；这个值要透给前端调整轮询节奏
+    assert pending_payload["interval"] == 2
 
     success = client.get(
         f"/apps/{app['id']}/feishu/create-app/{data['session_id']}"
@@ -241,3 +244,200 @@ def test_scan_degrades_when_redis_unavailable(alice_env, monkeypatch):
     res = client.post(f"/apps/{app['id']}/dingtalk/create-app")
     assert res.status_code == 503
     assert "手动填写" in res.json()["detail"]
+
+
+# ── 飞书 poll 用 HTTP 400 表达「还没扫码」──────────────────────────────────
+
+class _FakeResponse:
+    def __init__(self, status_code: int, payload=None, text: str = ""):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = text
+        self.content = b"x" if payload is not None or text else b""
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("not json")
+        return self._payload
+
+
+class _FakeAsyncClient:
+    def __init__(self, response: _FakeResponse):
+        self._response = response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def post(self, url, data=None, json=None):
+        return self._response
+
+
+def _patch_http(monkeypatch, response: _FakeResponse):
+    monkeypatch.setattr(
+        service.httpx, "AsyncClient", lambda *args, **kwargs: _FakeAsyncClient(response)
+    )
+
+
+def test_post_form_surfaces_platform_error_detail(monkeypatch):
+    _patch_http(
+        monkeypatch,
+        _FakeResponse(
+            400,
+            {"error": "invalid_grant", "error_description": "device_code is invalid"},
+        ),
+    )
+    with pytest.raises(service.CredentialRegistrationError) as exc:
+        asyncio.run(service._post_form("https://example.invalid", {"action": "poll"}))
+    message = str(exc.value)
+    assert "HTTP 400" in message
+    assert "device_code is invalid" in message
+
+
+def test_post_form_reports_status_for_non_json_error(monkeypatch):
+    _patch_http(monkeypatch, _FakeResponse(502, None, text="Bad Gateway"))
+    with pytest.raises(service.CredentialRegistrationError) as exc:
+        asyncio.run(service._post_form("https://example.invalid", {"action": "init"}))
+    message = str(exc.value)
+    # 以前这里会变成「返回了无法识别的内容」，状态码丢了
+    assert "HTTP 502" in message
+    assert "Bad Gateway" in message
+
+
+def test_post_form_can_hand_4xx_body_to_caller(monkeypatch):
+    _patch_http(
+        monkeypatch, _FakeResponse(400, {"error": "authorization_pending", "code": 20094})
+    )
+    payload = asyncio.run(
+        service._post_form(
+            "https://example.invalid", {"action": "poll"}, allow_http_error=True
+        )
+    )
+    assert payload["error"] == "authorization_pending"
+
+
+def test_poll_feishu_treats_pending_400_as_waiting(monkeypatch):
+    """飞书把 authorization_pending 放在 HTTP 400 里，必须当作「继续等待」。"""
+    _patch_http(
+        monkeypatch, _FakeResponse(400, {"error": "authorization_pending", "code": 20094})
+    )
+    result = asyncio.run(
+        service._poll_feishu(
+            {"device_code": "device-x", "domain": "https://example.invalid", "interval": 5}
+        )
+    )
+    assert result == {"status": "waiting", "interval": 5}
+
+
+def test_poll_feishu_reports_invalid_grant(monkeypatch):
+    _patch_http(
+        monkeypatch,
+        _FakeResponse(
+            400,
+            {
+                "error": "invalid_grant",
+                "error_description": "The device_code is invalid. Please restart the device authorization flow.",
+            },
+        ),
+    )
+    result = asyncio.run(
+        service._poll_feishu(
+            {"device_code": "device-x", "domain": "https://example.invalid", "interval": 5}
+        )
+    )
+    assert result["status"] == "error"
+    assert "device_code is invalid" in result["error"]
+
+
+def test_poll_feishu_slow_down_extends_interval(monkeypatch):
+    _patch_http(monkeypatch, _FakeResponse(400, {"error": "slow_down"}))
+    result = asyncio.run(
+        service._poll_feishu(
+            {"device_code": "device-x", "domain": "https://example.invalid", "interval": 5}
+        )
+    )
+    assert result == {"status": "waiting", "interval": 10}
+
+
+# ── 企业微信智能机器人：扫码创建 ─────────────────────────────────────────
+
+@pytest.fixture
+def fake_wecom(monkeypatch):
+    queries = iter(
+        [
+            {"data": {"status": "waiting"}},
+            {
+                "data": {
+                    "status": "success",
+                    "bot_info": {"botid": "bot-wecom", "secret": "sec-wecom"},
+                }
+            },
+        ]
+    )
+
+    async def fake_get_json(url, params=None):
+        if "generate" in url:
+            return {
+                "data": {
+                    "scode": "scode-1",
+                    "auth_url": "https://work.weixin.qq.com/ai/qc/c?s=scode-1",
+                }
+            }
+        if "query_result" in url:
+            return next(queries)
+        raise AssertionError(url)
+
+    monkeypatch.setattr(service, "_get_json", fake_get_json)
+
+
+def test_wecom_scan_creates_and_returns_credentials(
+    alice_env, fake_redis, fake_wecom
+):
+    client = alice_env.client
+    app = _make_app(client, name="企微扫码创建")
+
+    created = client.post(f"/apps/{app['id']}/wecom_bot/create-app")
+    assert created.status_code == 200, created.text
+    data = created.json()
+    assert data["qr_url"].startswith("https://work.weixin.qq.com/ai/qc/c")
+    assert data["session_id"]
+
+    pending = client.get(
+        f"/apps/{app['id']}/wecom_bot/create-app/{data['session_id']}"
+    )
+    assert pending.status_code == 200, pending.text
+    assert pending.json()["status"] == "waiting"
+
+    success = client.get(
+        f"/apps/{app['id']}/wecom_bot/create-app/{data['session_id']}"
+    )
+    assert success.status_code == 200, success.text
+    payload = success.json()
+    assert payload["status"] == "success"
+    # 契约与钉钉/飞书一致：前端拿到 client_id/client_secret 回填成 Bot ID / Secret
+    assert payload["client_id"] == "bot-wecom"
+    assert payload["client_secret"] == "sec-wecom"
+
+
+def test_wecom_scan_reports_incomplete_bot_info(alice_env, fake_redis, monkeypatch):
+    async def fake_get_json(url, params=None):
+        if "generate" in url:
+            return {
+                "data": {
+                    "scode": "scode-2",
+                    "auth_url": "https://work.weixin.qq.com/ai/qc/c?s=scode-2",
+                }
+            }
+        return {"data": {"status": "success", "bot_info": {}}}
+
+    monkeypatch.setattr(service, "_get_json", fake_get_json)
+    client = alice_env.client
+    app = _make_app(client, name="企微扫码不完整")
+    created = client.post(f"/apps/{app['id']}/wecom_bot/create-app").json()
+    result = client.get(
+        f"/apps/{app['id']}/wecom_bot/create-app/{created['session_id']}"
+    ).json()
+    assert result["status"] == "error"
+    assert "凭据" in result["error"]

@@ -1,6 +1,9 @@
 """工作流发布应用：管理员创建、成员使用、固定版本。"""
 from __future__ import annotations
 
+import pytest
+
+from app.core.workflow_engine import runner as wf_runner
 from app.services import workflow_app_service as app_service
 from tests.workflow.conftest import login_as
 
@@ -154,6 +157,35 @@ def test_daily_quota_limits_app_runs(alice_env, monkeypatch):
     assert first.status_code == 200, first.text
     second = client.post(f"/apps/{app['slug']}/run", json={"inputs": {"q": "第二次"}})
     assert second.status_code == 429, second.text
+
+
+def test_daily_quota_is_authoritative_at_run_row_creation(alice_env):
+    """建 run 行之前必须自己判额度，这是唯一没有并发缝隙的位置。
+
+    应用层的 `_preflight_daily_quota` 只查不写：两个并发请求能同时读到同一个
+    旧计数、双双放行。所以权威判定和 INSERT 必须在同一个会话里、由 `start_run`
+    在 `_START_LOCK` 临界区内一起做完。上面那个 API 用例即使漏掉这条也照样过
+    （预检会先返回 429），因此这里直接打 `_db_create_run` 把新逻辑钉住。
+    """
+    def create() -> int:
+        return wf_runner._db_create_run(
+            1,  # tenant_id
+            1,  # workflow_id
+            1,  # user_id
+            "published",
+            "api",
+            {},
+            2,
+            None,  # workflow_version_id
+            None,  # payload_scope
+            app_id=7,
+            daily_run_limit=1,
+        )
+
+    assert create() > 0
+    with pytest.raises(wf_runner.AppDailyRunLimitError) as exc_info:
+        create()
+    assert exc_info.value.limit == 1
 
 
 def _file_graph() -> dict:

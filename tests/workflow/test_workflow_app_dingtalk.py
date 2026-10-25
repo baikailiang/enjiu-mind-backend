@@ -643,9 +643,10 @@ def test_dingtalk_channel_overview(alice_env, monkeypatch):
     overview = client.get(f"/apps/{app['id']}/channels")
     assert overview.status_code == 200, overview.text
     channels = {row["key"]: row for row in overview.json()}
-    assert set(channels) == {"share", "embed", "api", "dingtalk", "feishu"}
+    assert set(channels) == {"share", "embed", "api", "dingtalk", "feishu", "wecom_bot"}
     assert channels["dingtalk"]["enabled"] is True
     assert channels["feishu"]["enabled"] is False
+    assert channels["wecom_bot"]["enabled"] is False
     assert channels["share"]["enabled"] is False
 
     assert client.post(f"/apps/{app['id']}/token").status_code == 200
