@@ -411,14 +411,25 @@ def delete_by_task(
         )
 
 
-def insert_rows(rows: list[dict]) -> int:
-    """批量写入，返回写入条数。
+def delete_by_ids(collection: Optional[str], ids: Sequence[int]) -> None:
+    """按主键删除向量；分块编辑/禁用/删除用它。"""
+    clean = [int(item) for item in ids if item is not None]
+    if not clean:
+        return
+    client = _get_client()
+    names = [collection] if collection else [
+        c for c in client.list_collections() if _candidate_collection_re().match(c)
+    ]
+    for name in names:
+        if not name:
+            continue
+        client.delete(collection_name=name, ids=clean)
 
-    集合按 rows 里向量的实际维度选（见 collection_name_for）：维度已经在
-    向量化那一步按登记值校验过，写入侧以向量长度为准，调用方不用传维度。
-    """
+
+def insert_rows_with_ids(rows: list[dict]) -> list[int]:
+    """批量写入并返回 Milvus 主键；分块管理需要把主键回写到 MySQL。"""
     if not rows:
-        return 0
+        return []
     first_vector = rows[0].get("vector")
     dim = len(first_vector) if isinstance(first_vector, (list, tuple)) and first_vector else None
     client = _get_client()
@@ -436,13 +447,22 @@ def insert_rows(rows: list[dict]) -> int:
             {k: v for k, v in row.items() if k not in _PERMISSION_FIELDS}
             for row in rows
         ]
-    inserted = 0
+    ids: list[int] = []
     for start in range(0, len(rows), batch_size):
         batch = rows[start : start + batch_size]
-        client.insert(collection_name=name, data=batch)
-        inserted += len(batch)
-    log.info("已写入 Milvus：集合=%s 条数=%d", name, inserted)
-    return inserted
+        result = client.insert(collection_name=name, data=batch)
+        if isinstance(result, dict):
+            primary_keys = result.get("ids") or []
+        else:
+            primary_keys = getattr(result, "primary_keys", None) or []
+        ids.extend(int(key) for key in primary_keys)
+    log.info("已写入 Milvus：集合=%s 条数=%d", name, len(ids) or len(rows))
+    return ids
+
+
+def insert_rows(rows: list[dict]) -> int:
+    """批量写入，返回写入条数（保留给不需要主键的调用方）。"""
+    return len(insert_rows_with_ids(rows))
 
 
 # 检索时要取回的字段。vector 不取——几 KB 的浮点数组对调用方没用

@@ -64,6 +64,12 @@ from app.schemas.knowledge import (
     KnowledgeBaseUpdate,
     ReindexResponse,
 )
+from app.schemas.knowledge_chunk import (
+    ChunkCreateIn,
+    ChunkListOut,
+    ChunkOut,
+    ChunkUpdateIn,
+)
 from app.schemas.graph import (
     GraphEdgeOut,
     GraphNodeOut,
@@ -78,6 +84,7 @@ from app.services import (
     embedding_client,
     import_capabilities,
     import_task_service,
+    knowledge_chunk_service,
     knowledge_service,
     milvus_client,
     parsed_store,
@@ -1286,6 +1293,138 @@ def list_knowledge_import_tasks(
         page=page,
         page_size=page_size,
     )
+
+
+@router.get(
+    "/{kb_id}/import-tasks/{task_id}/chunks",
+    response_model=ChunkListOut,
+    summary="列出导入任务的分块",
+)
+def list_knowledge_chunks(
+    kb_id: int,
+    task_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    page: int = Query(default=1, ge=1, description="页码"),
+    page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
+    keyword: str = Query(default="", max_length=200, description="搜索分块正文"),
+    enabled: Optional[bool] = Query(default=None, description="只看启用/禁用"),
+    source: Optional[str] = Query(default=None, description="auto/manual"),
+) -> ChunkListOut:
+    """分块列表；文档/图片可编辑，音视频只读。"""
+    task = _task_or_404(db, kb_id, task_id, ctx)
+    kb = knowledge_service.get_by_id(db, kb_id)
+    can_write = bool(kb is not None and permission_service.can_write_kb(db, kb, ctx))
+    editable = knowledge_chunk_service.is_editable(task) and can_write
+    items, total = knowledge_chunk_service.list_chunks(
+        db,
+        task=task,
+        page=page,
+        page_size=page_size,
+        keyword=keyword,
+        enabled=enabled,
+        source=source,
+    )
+    return ChunkListOut(
+        items=[ChunkOut.model_validate(item) for item in items],
+        total=total,
+        page=page,
+        page_size=page_size,
+        editable=editable,
+        read_only_reason=(
+            None
+            if editable
+            else (
+                knowledge_chunk_service.read_only_reason(task)
+                or "没有编辑该知识库内容的权限"
+            )
+        ),
+    )
+
+
+@router.post(
+    "/{kb_id}/import-tasks/{task_id}/chunks",
+    response_model=ChunkOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="新增自定义分块",
+)
+def create_knowledge_chunk(
+    kb_id: int,
+    task_id: str,
+    body: ChunkCreateIn,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> ChunkOut:
+    task = _task_or_404(db, kb_id, task_id, ctx)
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_write_kb(db, kb, ctx):
+        raise HTTPException(status_code=403, detail="没有编辑该知识库内容的权限")
+    try:
+        chunk = knowledge_chunk_service.create_chunk(
+            db, task=task, content=body.content, section=body.section
+        )
+    except knowledge_chunk_service.ChunkError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+    return ChunkOut.model_validate(chunk)
+
+
+@router.patch(
+    "/{kb_id}/import-tasks/{task_id}/chunks/{chunk_id}",
+    response_model=ChunkOut,
+    summary="编辑分块或启用/禁用",
+)
+def update_knowledge_chunk(
+    kb_id: int,
+    task_id: str,
+    chunk_id: int,
+    body: ChunkUpdateIn,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> ChunkOut:
+    task = _task_or_404(db, kb_id, task_id, ctx)
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_write_kb(db, kb, ctx):
+        raise HTTPException(status_code=403, detail="没有编辑该知识库内容的权限")
+    try:
+        chunk = knowledge_chunk_service.get_chunk(db, task, chunk_id)
+        chunk = knowledge_chunk_service.update_chunk(
+            db,
+            task=task,
+            chunk=chunk,
+            content=body.content,
+            enabled=body.enabled,
+            expected_version=body.version,
+        )
+    except knowledge_chunk_service.ChunkError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+    return ChunkOut.model_validate(chunk)
+
+
+@router.delete(
+    "/{kb_id}/import-tasks/{task_id}/chunks/{chunk_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除分块",
+)
+def delete_knowledge_chunk(
+    kb_id: int,
+    task_id: str,
+    chunk_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> None:
+    task = _task_or_404(db, kb_id, task_id, ctx)
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not permission_service.can_write_kb(db, kb, ctx):
+        raise HTTPException(status_code=403, detail="没有编辑该知识库内容的权限")
+    try:
+        chunk = knowledge_chunk_service.get_chunk(db, task, chunk_id)
+        knowledge_chunk_service.delete_chunk(db, task=task, chunk=chunk)
+    except knowledge_chunk_service.ChunkError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
 
 
 @router.get(

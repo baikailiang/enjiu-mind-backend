@@ -231,6 +231,10 @@ class _FakeMilvus:
         self.rows.extend(rows)
         return len(rows)
 
+    def insert_rows_with_ids(self, rows: list[dict]) -> list[int]:
+        self.rows.extend(rows)
+        return list(range(1, len(rows) + 1))
+
 
 @pytest.fixture()
 def fake_pipeline(monkeypatch):
@@ -249,7 +253,7 @@ def fake_pipeline(monkeypatch):
     monkeypatch.setattr(document_indexer.embedding_client, "embed_texts", fake_embed)
     monkeypatch.setattr(document_indexer.milvus_client, "ensure_collection", fake.ensure_collection)
     monkeypatch.setattr(document_indexer.milvus_client, "delete_by_task", fake.delete_by_task)
-    monkeypatch.setattr(document_indexer.milvus_client, "insert_rows", fake.insert_rows)
+    monkeypatch.setattr(document_indexer.milvus_client, "insert_rows_with_ids", fake.insert_rows_with_ids)
     return fake, embedded
 
 

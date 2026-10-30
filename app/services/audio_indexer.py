@@ -12,7 +12,7 @@
 检索本身不在本次范围内。
 """
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from app.core.config import settings
@@ -33,6 +33,8 @@ class IndexResult:
 
     chunk_count: int
     collection: str
+    rows: list[dict] = field(default_factory=list)
+    vector_ids: list[int] = field(default_factory=list)
 
 
 def is_configured(embedding_config: Optional[EmbeddingConfig] = None) -> bool:
@@ -134,7 +136,8 @@ def index_segments(
 
     if progress:
         progress("indexing", 85, "正在写入索引")
-    inserted = milvus_client.insert_rows(rows)
+    vector_ids = milvus_client.insert_rows_with_ids(rows)
+    inserted = len(vector_ids)
     log.info(
         "音频向量化完成：%s task_id=%s 块=%d 间隔=%ss 重叠=%ss 集合=%s",
         filename,
@@ -144,4 +147,13 @@ def index_segments(
         overlap_sec,
         collection,
     )
-    return IndexResult(chunk_count=inserted, collection=collection)
+    chunk_rows = [
+        {key: value for key, value in row.items() if key != "vector"}
+        for row in rows
+    ]
+    return IndexResult(
+        chunk_count=inserted,
+        collection=collection,
+        rows=chunk_rows,
+        vector_ids=vector_ids,
+    )

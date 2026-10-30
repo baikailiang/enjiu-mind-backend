@@ -18,7 +18,7 @@
 检索本身不在本次范围内。
 """
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from app.core.config import settings
@@ -38,6 +38,8 @@ class VideoIndexResult:
     transcript_chunks: int
     visual_chunks: int
     collection: str
+    rows: list[dict] = field(default_factory=list)
+    vector_ids: list[int] = field(default_factory=list)
 
     @property
     def total(self) -> int:
@@ -176,12 +178,17 @@ def index_video(
     )
     if progress:
         progress("indexing", 85, "正在写入索引")
-    milvus_client.insert_rows(rows)
+    vector_ids = milvus_client.insert_rows_with_ids(rows)
 
     result = VideoIndexResult(
         transcript_chunks=len(chunks),
         visual_chunks=len(valid_shots),
         collection=collection,
+        rows=[
+            {key: value for key, value in row.items() if key != "vector"}
+            for row in rows
+        ],
+        vector_ids=vector_ids,
     )
     log.info(
         "视频向量化完成：%s task_id=%s 文案块=%d 画面块=%d 间隔=%ss 重叠=%ss 集合=%s",

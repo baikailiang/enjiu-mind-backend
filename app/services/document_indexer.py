@@ -22,7 +22,7 @@
 （标题路径）和 `chunk_index` 定位在文档的哪一节。检索本身不在本次范围内。
 """
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from app.core.config import settings
@@ -39,6 +39,9 @@ class DocumentIndexResult:
     chunk_count: int
     collection: str
     strategy: str
+    # 分块管理落库用：去掉 vector 后的 Milvus 行 + 对应的主键
+    rows: list[dict] = field(default_factory=list)
+    vector_ids: list[int] = field(default_factory=list)
 
 
 def is_configured(embedding_config: Optional[EmbeddingConfig] = None) -> bool:
@@ -195,7 +198,8 @@ def index_markdown(
     )
     if progress:
         progress("indexing", 85, "正在写入索引")
-    inserted = milvus_client.insert_rows(rows)
+    vector_ids = milvus_client.insert_rows_with_ids(rows)
+    inserted = len(vector_ids)
 
     log.info(
         "文档向量化完成：%s task_id=%s 类型=%s/%s 策略=%s 块=%d 集合=%s",
@@ -207,4 +211,8 @@ def index_markdown(
         inserted,
         collection,
     )
-    return DocumentIndexResult(inserted, collection, strategy)
+    chunk_rows = [
+        {key: value for key, value in row.items() if key != "vector"}
+        for row in rows
+    ]
+    return DocumentIndexResult(inserted, collection, strategy, chunk_rows, vector_ids)

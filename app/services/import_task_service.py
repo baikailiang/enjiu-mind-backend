@@ -526,6 +526,9 @@ def delete_task_record(
     因为那时 worker 正在读这些文件。
     """
     payload = collect_cleanup_payload(task)
+    from app.services import knowledge_chunk_service
+
+    knowledge_chunk_service.delete_chunks_for_task(db, task.task_id)
     db.delete(task)
     db.commit()
     return payload
@@ -790,6 +793,12 @@ def process_task(task_id: str, *, worker_id: str) -> str:
                 outcome is not None
                 for outcome in (doc_outcome, audio_outcome, video_outcome)
             )
+            _record_indexed_chunks(
+                db,
+                task,
+                (doc_outcome, audio_outcome, video_outcome),
+                embedding_model,
+            )
             # 内容总结与知识图谱都是向量化之后的可选后置任务：内部全兜底，
             # 任何失败只进结果不进异常，绝不影响上面的解析与向量化结果
             summary_payload = _summarize_document(db, task, result)
@@ -972,6 +981,7 @@ def _reindex_one_document(
     task: KnowledgeImportTask,
     source_task: KnowledgeImportTask,
     embedding_config: Optional[EmbeddingConfig],
+    embedding_model: Optional[AiModel] = None,
 ) -> int:
     """路径 A：用已落盘的正文重新分块 + 重新向量化（不重新解析）。返回分块数。
 
@@ -1012,6 +1022,17 @@ def _reindex_one_document(
         embedding_config=embedding_config,
         permission=_task_chunk_permission(db, task),
     )
+    from app.services import knowledge_chunk_service
+
+    knowledge_chunk_service.replace_auto_chunks(
+        db,
+        task_id=source_task.task_id,
+        rows=result.rows,
+        vector_ids=result.vector_ids,
+        collection=result.collection,
+        embedding_model_id=embedding_model.id if embedding_model is not None else None,
+    )
+    knowledge_chunk_service.refresh_task_counts(db, source_task)
     return int(getattr(result, "chunk_count", 0) or 0)
 
 
@@ -1057,7 +1078,9 @@ def process_reindex_task(task_id: str, *, worker_id: str) -> str:
 
             # 从这里开始进入向量化：失败要带上库名 / 模型名 / 地址（见 except）
             failing_stage = "向量化"
-            chunks = _reindex_one_document(db, task, source_task, embedding_config)
+            chunks = _reindex_one_document(
+                db, task, source_task, embedding_config, embedding_model
+            )
             task.result_json = json.dumps(
                 {
                     "chunk_count": chunks,
@@ -1159,6 +1182,48 @@ _NOT_INDEXED_WARNING = (
     "检索时不会命中。请在「模型中心 → 向量模型」登记一个模型并设为默认，"
     "并确认向量库（MILVUS_URI）已配置，然后重新导入。"
 )
+
+
+def _record_indexed_chunks(
+    db: Session,
+    task: KnowledgeImportTask,
+    outcomes: tuple[Optional[object], ...],
+    embedding_model: Optional[AiModel],
+) -> None:
+    """把本次索引写入的分块登记到 knowledge_chunks（不 commit）。
+
+    分块管理需要 MySQL 作为主数据；Milvus 只保留当前启用的向量。遇到重投/重建
+    时整体替换该任务的分块，避免留下上一轮的旧行。
+    """
+    from app.services import knowledge_chunk_service
+
+    if not any(outcome is not None for outcome in outcomes):
+        return
+    rows: list[dict] = []
+    vector_ids: list[int] = []
+    collection: Optional[str] = None
+    for outcome in outcomes:
+        if outcome is None:
+            continue
+        rows.extend(getattr(outcome, "rows", None) or [])
+        vector_ids.extend(getattr(outcome, "vector_ids", None) or [])
+        collection = getattr(outcome, "collection", None) or collection
+    if len(rows) != len(vector_ids):
+        log.warning(
+            "分块登记跳过：行数 %d 与 Milvus 主键数 %d 不一致 task_id=%s",
+            len(rows),
+            len(vector_ids),
+            task.task_id,
+        )
+        return
+    knowledge_chunk_service.replace_auto_chunks(
+        db,
+        task_id=task.task_id,
+        rows=rows,
+        vector_ids=vector_ids,
+        collection=collection,
+        embedding_model_id=embedding_model.id if embedding_model is not None else None,
+    )
 
 
 def _build_result_json(
