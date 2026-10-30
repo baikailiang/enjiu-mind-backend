@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import uuid
 from datetime import datetime
 from typing import Any, Optional
 
@@ -42,32 +43,27 @@ def make_external_key(*parts: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def conversation_turn_limit(graph_dsl: dict[str, Any]) -> Optional[int]:
-    """返回发布版本里会话节点允许的最大轮数；None 表示没有任何节点开启记忆。"""
+def workflow_uses_history(graph_dsl: dict[str, Any]) -> bool:
+    """工作流是否需要短期会话：总开关打开且至少有一个 LLM 节点。
+
+    不再看节点级开关：LLM 节点默认都会读取最近几轮历史。
+    """
     if not settings.WORKFLOW_LLM_HISTORY_ENABLED:
-        return None
+        return False
     try:
         graph = parse_graph(graph_dsl, require_node_config=False)
     except Exception:  # noqa: BLE001 - 图不可用时按“不启用”处理
-        return None
-    limits: list[int] = []
-    for node in graph.nodes.values():
-        if node.type != "llm":
-            continue
-        data = node.data or {}
-        if data.get("use_conversation_history") is not True:
-            continue
-        try:
-            turns = int(data.get("history_turns"))
-        except (TypeError, ValueError):
-            turns = int(settings.WORKFLOW_LLM_HISTORY_TURNS or 6)
-        limits.append(max(1, min(turns, 20)))
-    return max(limits) if limits else None
+        return False
+    return any(node.type == "llm" for node in graph.nodes.values())
 
 
-def app_uses_conversation_history(graph_dsl: dict[str, Any]) -> bool:
-    """发布版本里是否至少有一个显式开启会话上下文的 LLM 节点。"""
-    return conversation_turn_limit(graph_dsl) is not None
+def history_turn_limit() -> int:
+    """全局短期历史轮数（一轮 = 用户 + 助手）；节点不再单独配置。"""
+    try:
+        turns = int(settings.WORKFLOW_LLM_HISTORY_TURNS or 6)
+    except (TypeError, ValueError):
+        turns = 6
+    return max(1, min(turns, 20))
 
 
 def get_or_create_conversation(
@@ -121,24 +117,29 @@ def load_history(
     *,
     max_turns: Optional[int] = None,
     max_chars: Optional[int] = None,
+    exclude_turn_id: Optional[int] = None,
 ) -> list[dict[str, str]]:
-    """加载最近 N 轮成功问答，按时间正序返回 messages。"""
+    """加载最近 N 轮成功问答，按时间正序返回 messages。
+
+    exclude_turn_id 用于 re_chat：被重跑的旧轮次不进入历史。
+    """
     if not settings.WORKFLOW_LLM_HISTORY_ENABLED or not conversation_id:
         return []
 
     turn_limit = max(1, int(max_turns or settings.WORKFLOW_LLM_HISTORY_TURNS or 6))
     char_limit = max(200, int(max_chars or settings.WORKFLOW_LLM_HISTORY_MAX_CHARS or 8000))
-    rows = list(
-        db.scalars(
-            select(WfAppConversationTurn)
-            .where(
-                WfAppConversationTurn.conversation_id == int(conversation_id),
-                WfAppConversationTurn.status == TURN_STATUS_SUCCEEDED,
-            )
-            .order_by(WfAppConversationTurn.id.desc())
-            .limit(turn_limit)
-        ).all()
+    stmt = (
+        select(WfAppConversationTurn)
+        .where(
+            WfAppConversationTurn.conversation_id == int(conversation_id),
+            WfAppConversationTurn.status == TURN_STATUS_SUCCEEDED,
+        )
+        .order_by(WfAppConversationTurn.id.desc())
+        .limit(turn_limit)
     )
+    if exclude_turn_id is not None:
+        stmt = stmt.where(WfAppConversationTurn.id != int(exclude_turn_id))
+    rows = list(db.scalars(stmt).all())
     if not rows:
         return []
 
@@ -229,41 +230,122 @@ def answer_text_from_outputs(outputs: Any) -> str:
     return _clip(text, _MAX_ASSISTANT_CHARS)
 
 
+def get_turn_by_record_id(
+    db, *, tenant_id: int, app_id: int, record_id: str
+) -> Optional[WfAppConversationTurn]:
+    """按对外 record_uid 定位轮次；也接受历史数据的自增 id（兼容旧记录）。"""
+    raw = str(record_id or "").strip()
+    if not raw:
+        return None
+    stmt = select(WfAppConversationTurn).where(
+        WfAppConversationTurn.tenant_id == int(tenant_id),
+        WfAppConversationTurn.app_id == int(app_id),
+    )
+    if raw.isdigit():
+        by_id = db.scalar(stmt.where(WfAppConversationTurn.id == int(raw)))
+        if by_id is not None:
+            return by_id
+    return db.scalar(stmt.where(WfAppConversationTurn.record_uid == raw))
+
+
 def record_turn_for_run(
     db,
     *,
-    conversation_id: int,
+    conversation_id: Optional[int],
     run_id: int,
     user_content: str,
     assistant_content: str,
     status: str = TURN_STATUS_SUCCEEDED,
-) -> None:
-    """写入一轮问答；同一 run_id 重复调用只落一行。"""
-    if not conversation_id or not run_id:
-        return
-    conversation = db.get(WfAppConversation, int(conversation_id))
-    if conversation is None:
-        return
+    memory_user_id: Optional[int] = None,
+    tenant_id: Optional[int] = None,
+    app_id: Optional[int] = None,
+    workflow_id: Optional[int] = None,
+    channel: str = "",
+    record_uid: Optional[str] = None,
+    replace_turn_id: Optional[int] = None,
+) -> Optional[WfAppConversationTurn]:
+    """写一轮问答：有会话则写短期轮次；长期记忆始终按 run_id 幂等沉淀。
+
+    replace_turn_id（re_chat）：覆盖旧轮次而不是新增，对外 record_uid 不变。
+    长期记忆不因替换而跳过 —— re_chat 重跑仍按 run_id 再次沉淀。
+    """
+    if not run_id:
+        return None
     user_text = _clip(user_content, _MAX_USER_CHARS).strip()
     assistant_text = _clip(assistant_content, _MAX_ASSISTANT_CHARS).strip()
     if not user_text and not assistant_text:
-        return
-    turn = WfAppConversationTurn(
-        tenant_id=int(conversation.tenant_id),
-        app_id=int(conversation.app_id),
-        conversation_id=int(conversation.id),
-        run_id=int(run_id),
-        user_content=user_text,
-        assistant_content=assistant_text,
-        status=str(status or TURN_STATUS_SUCCEEDED),
+        return None
+
+    turn: Optional[WfAppConversationTurn] = None
+    conversation = (
+        db.get(WfAppConversation, int(conversation_id)) if conversation_id else None
     )
-    db.add(turn)
-    conversation.last_message_at = datetime.now()
-    try:
-        db.commit()
-    except IntegrityError:
-        # 同一次运行已经写过（重投/重试），忽略即可。
-        db.rollback()
+    if conversation is not None:
+        if replace_turn_id:
+            turn = db.get(WfAppConversationTurn, int(replace_turn_id))
+            if turn is None or int(turn.conversation_id) != int(conversation.id):
+                turn = None
+        if turn is not None:
+            if str(status or TURN_STATUS_SUCCEEDED) != TURN_STATUS_SUCCEEDED:
+                # re_chat 重跑失败：保留旧轮次与旧答案，不做覆盖。
+                return turn
+            turn.run_id = int(run_id)
+            if not turn.record_uid:
+                turn.record_uid = str(record_uid or uuid.uuid4())
+            turn.user_content = user_text
+            turn.assistant_content = assistant_text
+            turn.status = str(status or TURN_STATUS_SUCCEEDED)
+        else:
+            turn = WfAppConversationTurn(
+                tenant_id=int(conversation.tenant_id),
+                app_id=int(conversation.app_id),
+                conversation_id=int(conversation.id),
+                run_id=int(run_id),
+                record_uid=str(record_uid or uuid.uuid4()),
+                user_content=user_text,
+                assistant_content=assistant_text,
+                status=str(status or TURN_STATUS_SUCCEEDED),
+            )
+            db.add(turn)
+        conversation.last_message_at = datetime.now()
+        try:
+            db.commit()
+        except IntegrityError:
+            # 同一次运行已经写过（重投/重试），短记忆与长记忆都视为已处理。
+            db.rollback()
+            return None
+        db.refresh(turn)
+        ctx_tenant = int(conversation.tenant_id)
+        ctx_app = int(conversation.app_id)
+        ctx_workflow = int(conversation.workflow_id)
+        ctx_channel = conversation.channel
+        owner = int(memory_user_id) if memory_user_id is not None else conversation.user_id
+    else:
+        ctx_tenant = tenant_id
+        ctx_app = app_id
+        ctx_workflow = workflow_id
+        ctx_channel = channel
+        owner = int(memory_user_id) if memory_user_id is not None else None
+
+    # 长期记忆只在成功轮次沉淀；失败轮次只保留短期记录（历史加载也只看 succeeded）。
+    if str(status or TURN_STATUS_SUCCEEDED) != TURN_STATUS_SUCCEEDED:
+        return turn
+    if ctx_tenant is None or ctx_workflow is None or not user_text:
+        return turn
+    from app.services import workflow_memory_service as memory_service
+
+    memory_service.schedule_turn_capture(
+        ctx_tenant,
+        owner,
+        user_text=user_text,
+        assistant_text=assistant_text,
+        task_id=f"workflow:{int(ctx_workflow)}",
+        app_id=ctx_app,
+        workflow_id=int(ctx_workflow),
+        run_id=run_id,
+        channel=ctx_channel,
+    )
+    return turn
 
 
 def cleanup_app_conversations(db, *, tenant_id: int, app_id: int) -> None:

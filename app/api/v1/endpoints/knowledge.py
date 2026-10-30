@@ -1482,7 +1482,7 @@ async def stream_import_task_artifact(
 
         return StreamingResponse(
             cached_stream(), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
     # ── 进入流之前把所有 DB 读取做完 ──
@@ -1507,7 +1507,7 @@ async def stream_import_task_artifact(
 
         return StreamingResponse(
             empty_stream(), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
     try:
@@ -1522,7 +1522,7 @@ async def stream_import_task_artifact(
 
         return StreamingResponse(
             no_llm_stream(), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
 
     # 思考参数各家不一样，翻译必须带上厂商与模型名。
@@ -1726,7 +1726,7 @@ async def stream_import_task_artifact(
 
     return StreamingResponse(
         event_stream(), media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
     )
 
 

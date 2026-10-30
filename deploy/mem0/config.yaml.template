@@ -1,0 +1,26 @@
+# mem0-server 配置（挂载到 /app/config.yaml）
+# 说明：LLM 用 DeepSeek 做记忆抽取；向量化直接复用本地 TEI 的 bge-m3
+#       （OpenAI 兼容 /v1/embeddings），不再额外跑 Ollama。
+# 本文件是模板，由 install.sh 渲染为 config.yaml（避免依赖 mem0 是否支持环境变量展开）
+version: 1.1
+
+llm:
+  provider: deepseek
+  config:
+    model: __MEM0_LLM_MODEL__
+    api_key: __DEEPSEEK_API_KEY__
+    temperature: 0.2
+    max_tokens: 2000
+
+embedder:
+  provider: openai
+  config:
+    model: __MEM0_EMBED_MODEL__
+    api_key: __MEM0_EMBED_API_KEY__
+    openai_base_url: __MEM0_EMBED_BASE__
+
+vector_store:
+  provider: postgres
+  config:
+    collection_name: __MEM0_COLLECTION__
+    embedding_model_dims: 1024

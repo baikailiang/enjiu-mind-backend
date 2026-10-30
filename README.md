@@ -95,18 +95,42 @@ enjiu-mind-backend/
 │   └── services/
 │
 ├── scripts/                      # 运维 / 初始化脚本
-│   ├── init_db.sh
-│   └── start.sh
+│   ├── check_formats.py
+│   ├── eval_chunking.py
+│   └── migrate_milvus_permissions.py
 │
-├── .env.example                  # 环境变量样例
+├── deploy/                       # 全功能 Docker 一键部署
+│   ├── Dockerfile                # 后端镜像
+│   ├── docker-compose.yml        # 全功能编排
+│   ├── .env.full.example         # 部署配置模板
+│   ├── install.sh                # 一键安装脚本
+│   ├── preflight.sh              # 部署前检查
+│   ├── entrypoint.sh             # 容器统一入口
+│   ├── models-init.sh            # 模型预下载
+│   ├── sandbox/                  # 沙箱运行时与配置
+│   ├── nginx/                    # 反向代理模板
+│   ├── mem0/ · agent-engine/     # 长期记忆配置
+│   └── README.md                 # 部署文档
+│
+├── .env.example                  # 环境变量样例（非 Docker）
+├── .dockerignore
 ├── .gitignore
 ├── requirements.txt              # Python 依赖
-├── pyproject.toml                # 项目元数据（可选）
 ├── alembic.ini                   # Alembic 配置
-├── Dockerfile
-├── docker-compose.yml
 └── README.md
 ```
+
+## Docker 一键部署（推荐）
+
+全功能（MySQL/Redis/MinIO/Milvus/TEI/Neo4j/长期记忆/沙箱/渠道/前端/nginx）：
+
+```bash
+cp deploy/.env.full.example deploy/.env
+vi deploy/.env                 # 填 DOMAIN 与 DEEPSEEK_API_KEY
+bash deploy/install.sh --domain=ai.example.com
+```
+
+详细说明见 [deploy/README.md](deploy/README.md)。本地开发/手动安装继续看下面的步骤。
 
 ## 快速开始
 
@@ -160,8 +184,7 @@ python -m app.db.init_db
 # 开发模式（热重载）
 uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
-# 或使用脚本
-bash scripts/start.sh
+# 后台运行可用 nohup / systemd，生产建议直接用 Docker 部署
 ```
 
 ### 6. 启动 Celery worker

@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
 from app.api.v1.router import api_router
+from app.api.v1.endpoints import maxkb_compat
 from app.core.config import settings
 from app.core.errors import install_error_handling
 from app.core.request_limits import BodySizeLimitMiddleware
@@ -84,3 +85,6 @@ def health() -> dict:
 
 # 注册 v1 路由
 app.include_router(api_router, prefix=settings.APP_API_PREFIX)
+
+# MaxKB 兼容适配层（独立根路径 /chat/api，方便原 MaxKB 调用方只换域名/Key）
+app.include_router(maxkb_compat.router)

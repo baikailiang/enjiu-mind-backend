@@ -19,7 +19,7 @@ from app.services import workflow_app_service as app_service
 from app.services import workflow_conversation_service as conversation_service
 
 
-def _llm_graph(*, use_history: bool = True, turns: int = 6) -> dict:
+def _llm_graph() -> dict:
     return {
         "version": "1.0",
         "nodes": [
@@ -51,9 +51,6 @@ def _llm_graph(*, use_history: bool = True, turns: int = 6) -> dict:
                     "max_tokens": 256,
                     "timeout": 120,
                     "stream": False,
-                    "reply_to_user": False,
-                    "use_conversation_history": use_history,
-                    "history_turns": turns,
                 },
             },
             {
@@ -218,10 +215,11 @@ def test_app_run_carries_history(alice_env, monkeypatch, fake_llm):
         assert run.conversation_id == conversation.id
 
 
-def test_app_run_without_flag_has_no_history(alice_env, monkeypatch, fake_llm):
+def test_app_run_carries_history_without_node_flag(alice_env, monkeypatch, fake_llm):
+    """节点上不再有开关：只要有 LLM 节点，就自动带短期历史。"""
     monkeypatch.setattr(app_service, "SessionLocal", alice_env.session_factory)
     client = alice_env.client
-    app = _make_app(client, name="无记忆应用", graph=_llm_graph(use_history=False))
+    app = _make_app(client, name="默认记忆应用", graph=_llm_graph())
 
     for question in ("第一问", "第二问"):
         res = client.post(
@@ -235,15 +233,17 @@ def test_app_run_without_flag_has_no_history(alice_env, monkeypatch, fake_llm):
     ]
     assert fake_llm[1] == [
         {"role": "system", "content": "你是助手。"},
+        {"role": "user", "content": "第一问"},
+        {"role": "assistant", "content": "回答"},
         {"role": "user", "content": "第二问"},
     ]
     with alice_env.session_factory() as db:
-        assert db.scalar(select(func.count()).select_from(WfAppConversation)) == 0
+        assert db.scalar(select(func.count()).select_from(WfAppConversation)) == 1
         run = db.scalar(
             select(WfWorkflowRun).order_by(WfWorkflowRun.id.desc())
         )
         assert run is not None
-        assert run.conversation_id is None
+        assert run.conversation_id is not None
 
 
 def test_public_invoke_carries_history(alice_env, monkeypatch, fake_llm):
@@ -287,6 +287,41 @@ def test_public_invoke_carries_history(alice_env, monkeypatch, fake_llm):
             )
             == 2
         )
+
+
+def test_public_invoke_without_conversation_still_captures_long_memory(
+    alice_env, monkeypatch, fake_llm
+):
+    """公开 API 不传 conversation_id：没有短期会话，但长期记忆仍然沉淀。"""
+    from app.services import workflow_memory_service as memory_service
+
+    monkeypatch.setattr(app_service, "SessionLocal", alice_env.session_factory)
+    captured: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(
+        memory_service,
+        "schedule_turn_capture",
+        lambda *args, **kwargs: captured.append((args, kwargs)),
+    )
+    client = alice_env.client
+    app = _make_app(client, name="公开无会话应用")
+    token = client.post(f"/apps/{app['id']}/token").json()["token"]
+
+    res = client.post(
+        f"/public/apps/{token}/invoke",
+        json={"inputs": {"query": "只有一轮"}},
+    )
+    assert res.status_code == 200, res.text
+
+    with alice_env.session_factory() as db:
+        db.rollback()
+        assert db.scalar(select(func.count()).select_from(WfAppConversation)) == 0
+    assert len(captured) == 1
+    args, kwargs = captured[0]
+    assert args[0] == 1
+    assert kwargs["task_id"] == f"workflow:{app['workflow_id']}"
+    assert kwargs["channel"] == conversation_service.CHANNEL_PUBLIC
+    assert kwargs["user_text"] == "只有一轮"
+    assert kwargs["assistant_text"] == "回答"
 
 
 def _dingtalk_message(message_id: str, content: str):

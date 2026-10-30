@@ -251,6 +251,35 @@ def test_consume_stream_sends_cumulative_snapshots() -> None:
     assert adapter.updates == [("你", False), ("你好", False)]
 
 
+def test_consume_stream_auto_selects_executed_candidate() -> None:
+    adapter = _RecordingAdapter()
+    handle = _FakeHandle()
+    plan = SimpleNamespace(
+        stream_node_id=None,
+        stream_candidates=[
+            {"id": "llm_1", "title": "分支一"},
+            {"id": "llm_2", "title": "分支二"},
+        ],
+    )
+
+    async def scenario():
+        await handle.queue.put(WorkflowEvent("answer", {"node_id": "other", "chunk": "忽略"}))
+        await handle.queue.put(WorkflowEvent("answer", {"node_id": "llm_2", "chunk": "你"}))
+        await handle.queue.put(WorkflowEvent("answer", {"node_id": "llm_1", "chunk": "忽略"}))
+        await handle.queue.put(WorkflowEvent("answer", {"node_id": "llm_2", "chunk": "好"}))
+        handle.finished.set()
+        await handle.queue.put(WorkflowEvent("workflow.completed", {}))
+        return await channel_service._consume_stream(
+            adapter, _channel(), _inbound(), handle, plan, timeout=5
+        )
+
+    buffer, timed_out = asyncio.run(scenario())
+
+    assert buffer == "你好"
+    assert timed_out is False
+    assert adapter.updates == [("你", False), ("你好", False)]
+
+
 def test_consume_stream_timeout_stops_run() -> None:
     adapter = _RecordingAdapter()
     handle = _FakeHandle()

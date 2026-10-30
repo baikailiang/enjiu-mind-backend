@@ -112,6 +112,9 @@ invokeEndpoint = window.location.origin + /api/v1/public/apps/<token>/invoke
 
 ## 3. 公开 API 怎么用
 
+> 如果调用方原本对接 MaxKB 的 `/chat/api/...`，可改用 MaxKB 兼容适配层，见
+> [`maxkb-compat-api.md`](maxkb-compat-api.md)；原生 API 继续保留，两者并存。
+
 ### 3.1 地址
 
 ```
@@ -125,9 +128,11 @@ POST <面板地址>/api/v1/public/apps/<token>/invoke
 
 | 参数 | 取值 | 说明 |
 |---|---|---|
-| `mode` | `auto`（默认）/ `json` / `stream` | `auto` 仅当工作流**恰好有一个**可流式节点时才返回 SSE，否则返回 JSON；`stream` 在没有可流式节点时返回 400 |
-| `stream_node_id` | 节点 id | 有多个可流式节点时，要流式输出必须指定一个 |
+| `mode` | `auto`（默认）/ `json` / `stream` | 有最终结果节点且开启流式时返回 SSE；条件分支会在运行时**自动跟随实际执行的分支**。`stream` 在没有开启流式输出的最终节点时返回 400 |
+| `stream_node_id` | 节点 id | 可选，仅用于调试或强制指定；LLM 节点标记「最终结果」后无需填写 |
 | `conversation_id` | 调用方自定的稳定串 | 同一会话的多轮上下文；不传则本次无记忆 |
+| `re_chat` | `true` / `false` | 重新生成：需同时带 `conversation_id` 与上一条回答的 `chat_record_id`，服务端会覆盖该轮 |
+| `chat_record_id` | 上一条回答的 `record_id` | 仅 `re_chat=true` 时使用 |
 
 ### 3.3 请求体
 
@@ -138,7 +143,7 @@ POST <面板地址>/api/v1/public/apps/<token>/invoke
 
 ```bash
 # 无文件（-N 关闭 curl 自身缓冲，否则看不到流式效果）
-curl -N -X POST "https://mind.example.com/api/v1/public/apps/<token>/invoke?mode=stream&stream_node_id=llm_1&conversation_id=my-session-1" \
+curl -N -X POST "https://mind.example.com/api/v1/public/apps/<token>/invoke?mode=stream&conversation_id=my-session-1" \
   -H "Content-Type: application/json" \
   -d '{"inputs":{"q":"帮我总结这份材料"}}'
 
@@ -151,11 +156,21 @@ curl -N -X POST "https://mind.example.com/api/v1/public/apps/<token>/invoke" \
 
 ### 3.4 返回
 
-- **非流式**：`application/json`，字段 `run_id`、`status`、`outputs`、`elapsed_time`、`total_tokens`、`error_code`、`error_message`、`error_node_id`、`created_at`。
-- **流式**：`text/event-stream`，事件依次为 `run.started` → `answer.delta`（增量文本，可能多条）→ `run.completed` / `run.failed` / `run.stopped`。每 15 秒会收到一行 `: ping` 注释用于保活，解析时应忽略。
+- **非流式**：`application/json`，字段 `run_id`、`status`、`outputs`、`elapsed_time`、`total_tokens`、`error_code`、`error_message`、`error_node_id`、`created_at`，以及 `record_id`（本轮的稳定记录 ID）、`knowledge_sources`（知识来源）、`reasoning_content`（思考过程）。
+- **流式**：`text/event-stream`，事件依次为 `run.started` → `reasoning.delta`（模型思考过程增量，可能多条；仅最终节点、且模型返回思考时才有）→ `answer.started`（本次实际选中的最终节点）→ `answer.delta`（增量文本，可能多条）→ `run.completed` / `run.failed` / `run.stopped`。`run.completed` 额外带 `answer_node_id` / `answer_node_title` / `record_id` / `knowledge_sources` / `reasoning_content`。每 15 秒会收到一行 `: ping` 注释用于保活，解析时应忽略。
 - 单次调用**硬顶 30 分钟**；超时返回流式错误。
 
-### 3.5 错误码
+### 3.5 分享页辅助接口
+
+```http
+GET  /public/apps/{token}/messages?conversation_id=...&limit=30
+POST /public/apps/{token}/runs/{run_id}/stop
+```
+
+- `messages`：返回该会话的问答轮次（用户/助手消息、`record_id`、`knowledge_sources`、`reasoning_content`），供分享页/嵌入页恢复历史。
+- `stop`：停止正在运行的一次调用；运行已结束时返回 `{"stopped":false,"status":"..."}`。
+
+### 3.6 错误码
 
 | 码 | 含义 |
 |---|---|
@@ -167,9 +182,9 @@ curl -N -X POST "https://mind.example.com/api/v1/public/apps/<token>/invoke" \
 | 429 | 触发限流或当日配额 |
 | 503 | 文件存储不可用 |
 
-### 3.6 调用方注意事项
+### 3.7 调用方注意事项
 
-1. **HTTP 客户端超时**必须大于预计运行时长（最长 30 分钟），默认 30~60 秒的客户端会自己先断开；断开后**运行不会停止**，仍消耗额度。
+1. **HTTP 客户端超时**必须大于预计运行时长（最长 30 分钟），默认 30~60 秒的客户端会自己先断开；断开后运行默认不会停止（仍消耗额度）；需要主动停止请调用 `/runs/{run_id}/stop`。
 2. **流式必须禁用客户端缓冲**（curl 用 `-N`，Python `requests` 加 `stream=True` 并逐块读，Go/Java 用对应的流式读取）。
 3. 客户端断开**不会**取消运行——需要中断只能等其自然结束（另有 30 分钟硬顶）。
 4. 令牌被重置或撤销后，旧地址立即返回 404，调用方需要更新配置。
@@ -386,3 +401,112 @@ API 页签给的 curl 示例，主机名同样是**你打开弹窗时面板的�
 | 日限额权威判定与临界区 | `app/core/workflow_engine/runner.py`（`count_today_app_runs` / `_db_create_run` / `_START_LOCK`） |
 | API 示例与分享链接生成 | 前端 `components/workflow-app/app-share-dialog.tsx`、`lib/api.ts` |
 | 同源转发配置 | 前端 `next.config.mjs` |
+
+## 4. 分享页 / 嵌入页增强（P1–P3）
+
+### 4.1 应用展示与访问设置
+
+管理端通过 `PATCH /api/v1/apps/{app_id}` 更新（仅管理员）：
+
+| 字段 | 说明 |
+| --- | --- |
+| `prologue` | 开场白（历史为空时显示） |
+| `theme_color` | 主题色（#RRGGBB） |
+| `logo_url` / `background_url` | LOGO / 聊天背景 |
+| `user_avatar_url` / `assistant_avatar_url` | 头像 |
+| `disclaimer_text` | 免责声明 |
+| `show_source` / `show_history` / `show_reasoning` | 是否展示知识来源 / 历史 / 思考过程 |
+| `access_code` | 公开访问口令（留空取消） |
+| `whitelist_enabled` / `whitelist` | IP/CIDR 白名单 |
+| `client_daily_limit` | 每客户端（IP）每日运行上限，0=不限 |
+
+公开应用详情（`GET /public/apps/{token}`）会返回上述展示字段和 `requires_access_code`、`client_daily_limit`，但不返回白名单内容。
+
+### 4.2 公开访问控制
+
+```http
+POST /public/apps/{token}/auth     body: {"code":"..."}
+```
+
+- 校验通过返回 `grant`（12 小时有效），后续请求带 `X-App-Access-Token: <grant>`；也可直接带 `X-App-Access-Code`。
+- 未通过/未带口令返回 401；IP 不在白名单返回 403；超过客户端日限额返回 429。
+- 白名单与口令只作用于分享页/嵌入页/公开接口，不影响 MaxKB 兼容 API（Bearer 令牌）。
+
+### 4.3 回答反馈
+
+```http
+POST /public/apps/{token}/records/{record_id}/vote   body: {"vote":"like|dislike","reason":"..."}
+GET  /api/v1/apps/{app_id}/votes                     # 管理员查看计数与最近反馈
+```
+
+`record_id` 来自 `run.completed` 或 `/messages` 返回的 `record_id`。
+
+### 4.4 嵌入方式
+
+- 全屏/移动端 iframe：`/embed/{token}`；移动端高度用 `100dvh`。
+- 浮窗脚本：
+
+```html
+<script src="https://<前端域名>/embed.js"
+        data-token="<应用访问令牌>"
+        data-position="right"      <!-- right/left -->
+        data-color="#0f766e"
+        data-title="在线助手"></script>
+```
+
+脚本会在右下角生成浮窗按钮，点击加载 `/embed/{token}?float=1`；iframe 通过 `postMessage` 上报内容高度，父页面自动调整高度。
+
+## 5. 显示设置扩展（P4）
+
+管理端「分享与接入 → 显示设置」是一个独立的双栏弹窗：左侧实时预览，右侧分「外观 / 内容 / 访问控制」三组，统一保存。新增字段仍走 `PATCH /api/v1/apps/{app_id}`：
+
+| 字段 | 说明 |
+| --- | --- |
+| `header_text_color` | 头部标题字体颜色（#RRGGBB，空=跟随主题） |
+| `locale` | 分享页固定文案语言：`zh-CN` / `en-US`（不翻译工作流输出） |
+| `show_user_avatar` / `show_assistant_avatar` | 是否展示提问用户 / AI 回复头像 |
+| `float_icon_url` | 浮窗入口图标 |
+| `float_position` | 浮窗默认位置：`{"side":"left|right","offsetX":0-500,"vside":"top|bottom","offsetY":0-500}` |
+| `float_draggable` | 浮窗图标是否可拖拽（位置记在访问者浏览器 localStorage） |
+| `show_execution_detail` | 是否展示节点执行详情 |
+| `guide_image_url` / `show_guide_image` | 浮窗引导图及开关 |
+| `allow_share_conversation` | 是否允许把对话生成只读分享链接 |
+
+### 5.1 图片素材上传（MinIO）
+
+```http
+POST /api/v1/apps/{app_id}/assets        # multipart: purpose + file
+GET  /api/v1/public/app-assets/{key}     # 公开只读
+```
+
+- `purpose`：`logo` / `background` / `user_avatar` / `assistant_avatar` / `float_icon` / `guide_image`。
+- 只按文件头识别 PNG/JPEG/GIF/WEBP，拒绝 SVG；单文件 ≤10MB。
+- 对象写入 `STORAGE_TYPE` 指定的存储（生产为 MinIO），key 为 `workflow-apps/{tenant}/{app}/{purpose}-{uuid}.{ext}`；重复上传同一用途会删除旧对象。
+- 上传接口只写对象、不落字段：弹窗点「取消」不会改变已保存配置，点「保存」才写入 `*_url` 并生效。
+- 公开地址由后端代理输出（不依赖 MinIO 桶的公开读策略），响应带一年 `immutable` 缓存。
+- 上传后未点「保存」就关闭弹窗时，对象已写入 MinIO 但不会被引用；key 带随机串、不对外暴露，可在对象存储里按前缀定期清理。
+
+### 5.2 执行详情
+
+开启 `show_execution_detail` 后，运行结果与 `/messages` 的助手消息会带有 `execution_steps`：
+
+```json
+[{"title":"知识检索","node_type":"knowledge_retrieval","status":"succeeded","elapsed_ms":320}]
+```
+
+只包含节点标题、类型、状态和耗时，**不包含**节点 ID、提示词、配置和节点输出。
+
+### 5.3 对话分享（只读）
+
+```http
+POST /public/apps/{token}/shares                        body: {"conversation_id":"..."}
+GET  /public/apps/shares/{share_token}                  # 无需应用令牌
+```
+
+- 需先开启 `allow_share_conversation`，否则 403。
+- 链接形如 `/share/c/{share_token}`，7 天有效；数据库只存 token 的 SHA-256。
+- 关闭开关后该应用所有分享链接立即失效；分享页只展示应用品牌、问答内容，以及按开关展示的思考过程/知识来源/执行详情。
+
+### 5.4 浮窗脚本配置
+
+`embed.js` 会读取 `GET /api/v1/public/apps/{token}` 的显示设置，图标、颜色、默认位置、标题以应用配置为准；`data-*` 仅作为加载前的兜底。开启 `float_draggable` 后，访问者可拖拽图标，位置保存在其浏览器中。

@@ -605,6 +605,43 @@ def test_consume_run_events_filters_stream_node():
     assert collected == ["A", "B"]
 
 
+def test_consume_run_events_auto_selects_executed_candidate():
+    class _Handle:
+        def __init__(self):
+            self.queue = asyncio.Queue()
+
+    handle = _Handle()
+    for node_id, delta in [
+        ("llm_other", "忽略"),
+        ("llm_2", "A"),
+        ("llm_1", "忽略"),
+        ("llm_2", "B"),
+    ]:
+        handle.queue.put_nowait(
+            SimpleNamespace(type="node.delta", payload={"node_id": node_id, "delta": delta})
+        )
+    handle.queue.put_nowait(SimpleNamespace(type="workflow.completed", payload={}))
+
+    collected: list[str] = []
+
+    async def run():
+        async def on_delta(delta):
+            collected.append(delta)
+
+        await worker._consume_run_events(
+            handle,
+            None,
+            on_delta,
+            candidates=[
+                {"id": "llm_1", "title": "分支一"},
+                {"id": "llm_2", "title": "分支二"},
+            ],
+        )
+
+    asyncio.run(run())
+    assert collected == ["A", "B"]
+
+
 def test_dingtalk_media_field_validation(alice_env, monkeypatch):
     monkeypatch.setattr(app_service, "SessionLocal", alice_env.session_factory)
     client = alice_env.client

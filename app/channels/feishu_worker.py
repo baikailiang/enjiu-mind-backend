@@ -44,6 +44,7 @@ from app.models.workflow_app import WfWorkflowApp
 from app.services import workflow_app_service as app_service
 from app.services import workflow_conversation_service as conversation_service
 from app.services import workflow_input_service as assets
+from app.services.answer_stream import AnswerStreamSelector
 
 log = logging.getLogger("app.channels.feishu")
 
@@ -500,17 +501,19 @@ async def _run_stream(
 ) -> tuple[Any, str, bool]:
     """边跑边把增量推进 CardKit；返回 (SendResult, 累计文本, 是否超时)。"""
     accumulated = {"text": "", "timed_out": False}
+    selector = AnswerStreamSelector(
+        candidates=getattr(plan, "stream_candidates", None),
+        fixed_node_id=plan.stream_node_id,
+        event_type="node.delta",
+    )
 
     async def producer(stream) -> None:
         await stream.set_content(_CARD_INITIAL)
         while True:
             event = await handle.queue.get()
-            if (
-                event.type == "node.delta"
-                and plan.stream_node_id
-                and event.payload.get("node_id") == plan.stream_node_id
-            ):
-                delta = str(event.payload.get("delta") or "")
+            accepted = selector.accept(event)
+            if accepted is not None:
+                _, delta, _ = accepted
                 if delta:
                     accumulated["text"] += delta
                     await stream.append(delta)
@@ -678,7 +681,7 @@ async def _run_and_reply(
     timed_out = False
     stream_error: Optional[Exception] = None
 
-    if plan.stream_node_id:
+    if plan.mode == "stream":
         try:
             stream_result, streamed_text, timed_out = await _run_stream(
                 channel, message, handle, plan, timeout
@@ -715,20 +718,24 @@ async def _run_and_reply(
                 card_message_id=getattr(stream_result, "message_id", None),
             )
             return
-        if plan.conversation_id:
-            try:
-                conversation_service.record_turn_for_run(
-                    db,
-                    conversation_id=plan.conversation_id,
-                    run_id=handle.run_id,
-                    user_content=plan.conversation_user_text,
-                    assistant_content=conversation_service.answer_text_from_outputs(
-                        payload.get("outputs") or {}
-                    ),
-                    status=str(payload.get("status") or "failed"),
-                )
-            except Exception:  # noqa: BLE001 - 记忆写入失败不能影响回复
-                log.exception("飞书消息 #%s 会话轮次回写失败", incoming.row_id)
+        try:
+            conversation_service.record_turn_for_run(
+                db,
+                conversation_id=plan.conversation_id,
+                run_id=handle.run_id,
+                user_content=plan.conversation_user_text,
+                assistant_content=conversation_service.answer_text_from_outputs(
+                    payload.get("outputs") or {}
+                ),
+                status=str(payload.get("status") or "failed"),
+                memory_user_id=plan.user_id,
+                tenant_id=plan.tenant_id,
+                app_id=plan.app_id,
+                workflow_id=plan.workflow_id,
+                channel=conversation_service.CHANNEL_FEISHU,
+            )
+        except Exception:  # noqa: BLE001 - 记忆写入失败不能影响回复
+            log.exception("飞书消息 #%s 会话轮次回写失败", incoming.row_id)
 
     if timed_out:
         final = f"运行超过 {timeout} 秒，已停止。请缩短工作流耗时或稍后重试。"

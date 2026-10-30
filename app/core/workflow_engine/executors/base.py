@@ -43,9 +43,11 @@ class NodeExecutionContext:
     #: （后者对任何调用方都恒成立，等于这条路径上隔离失效）。单节点试跑/程序化调用可能为 None。
     user_id: Optional[int] = None
     inputs: dict[str, Any] = field(default_factory=dict)
-    #: 会话记忆：由应用层加载后传入。只有显式开启 use_conversation_history 的
-    #: LLM 节点会读取；其余节点完全忽略。
+    #: 会话记忆：由应用层加载后传入。LLM 节点默认读取最近几轮；其余节点完全忽略。
     conversation_history: list[dict[str, str]] = field(default_factory=list)
+    #: 长期记忆：由应用层从 agent-engine 召回后传入。有结果就注入 LLM 节点，
+    #: 无开关；其余节点完全忽略。
+    long_memory: list[str] = field(default_factory=list)
     # LLM 流式增量回调（整图流式运行时由引擎注入）
     emit_delta: Callable[[str], None] = lambda _text: None
     # 是否处于流式调试模式

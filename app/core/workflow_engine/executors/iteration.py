@@ -9,7 +9,8 @@
     },
     "concurrency": 3,                   // 并发上限（1-10）
     "timeout": 60,                      // 单项子图超时（秒）
-    "error_policy": "terminate"         // terminate=任一项失败即失败 / skip=失败项记错误继续
+    "error_policy": "terminate",        // terminate=任一项失败即失败 / skip=失败项记错误继续
+    "context": {"sys": "{{#agg_1.sys#}}"}  // 可选：循环体外变量按值带入每一项子图
 }
 
 语义：
@@ -91,11 +92,21 @@ class IterationExecutor(NodeExecutor):
         # 否则它们会继续在后台跑（继续发 LLM / HTTP 请求、继续写事件）。
         sub_engines: list[Any] = []
 
+        # 循环体引用的循环外变量按值取一次，再带给每个子图（子图不共享父级变量池）。
+        context_refs = ctx.get("context") or {}
+        shared_inputs: dict[str, Any] = {}
+        if isinstance(context_refs, dict):
+            for raw_name, raw_value in context_refs.items():
+                name = str(raw_name or "").strip()
+                if not name or name in ("item", "index"):
+                    continue
+                shared_inputs[name] = ctx.resolve(raw_value)
+
         async def run_one(index: int, item: Any) -> Any:
             async with semaphore:
                 sub_engine = sub_engine_cls(
                     graph,
-                    {"item": item, "index": index},
+                    {"item": item, "index": index, **shared_inputs},
                     run_id=f"{ctx.run_id}:iter:{ctx.node.id}:{index}",
                     tenant_id=ctx.tenant_id,
                     # 子图也要带上发起人：否则子图里的知识检索节点会退化成「只按租户过滤」

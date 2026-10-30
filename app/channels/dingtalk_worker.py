@@ -53,6 +53,7 @@ from app.models.workflow_app import WfWorkflowApp
 from app.services import workflow_app_service as app_service
 from app.services import workflow_conversation_service as conversation_service
 from app.services import workflow_input_service as assets
+from app.services.answer_stream import AnswerStreamSelector
 
 log = logging.getLogger("app.channels.dingtalk")
 
@@ -413,15 +414,23 @@ async def _ignore(incoming: _Incoming, message, reason: str) -> None:
     )
 
 
-async def _consume_run_events(handle, target_node_id, on_delta) -> None:
+async def _consume_run_events(
+    handle,
+    target_node_id,
+    on_delta,
+    *,
+    candidates=None,
+) -> None:
+    selector = AnswerStreamSelector(
+        candidates=candidates,
+        fixed_node_id=target_node_id,
+        event_type="node.delta",
+    )
     while True:
         event = await handle.queue.get()
-        if (
-            event.type == "node.delta"
-            and target_node_id
-            and event.payload.get("node_id") == target_node_id
-        ):
-            delta = str(event.payload.get("delta") or "")
+        accepted = selector.accept(event)
+        if accepted is not None:
+            _, delta, _ = accepted
             if delta:
                 try:
                     await on_delta(delta)
@@ -587,7 +596,12 @@ async def _run_and_reply(
             raise
 
     async def consume_events() -> None:
-        await _consume_run_events(handle, plan.stream_node_id, on_delta)
+        await _consume_run_events(
+            handle,
+            plan.stream_node_id,
+            on_delta,
+            candidates=getattr(plan, "stream_candidates", None),
+        )
         log.info(
             "钉钉消息 #%s 事件流结束：deltas=%s delta_chars=%s card_updates=%s card_update_errors=%s card=%s",
             incoming.row_id,
@@ -666,20 +680,24 @@ async def _run_and_reply(
                 card=card,
             )
             return
-        if plan.conversation_id:
-            try:
-                conversation_service.record_turn_for_run(
-                    db,
-                    conversation_id=plan.conversation_id,
-                    run_id=handle.run_id,
-                    user_content=plan.conversation_user_text,
-                    assistant_content=conversation_service.answer_text_from_outputs(
-                        payload.get("outputs") or {}
-                    ),
-                    status=str(payload.get("status") or "failed"),
-                )
-            except Exception:  # noqa: BLE001 - 记忆写入失败不能影响回复
-                log.exception("钉钉消息 #%s 会话轮次回写失败", incoming.row_id)
+        try:
+            conversation_service.record_turn_for_run(
+                db,
+                conversation_id=plan.conversation_id,
+                run_id=handle.run_id,
+                user_content=plan.conversation_user_text,
+                assistant_content=conversation_service.answer_text_from_outputs(
+                    payload.get("outputs") or {}
+                ),
+                status=str(payload.get("status") or "failed"),
+                memory_user_id=plan.user_id,
+                tenant_id=plan.tenant_id,
+                app_id=plan.app_id,
+                workflow_id=plan.workflow_id,
+                channel=conversation_service.CHANNEL_DINGTALK,
+            )
+        except Exception:  # noqa: BLE001 - 记忆写入失败不能影响回复
+            log.exception("钉钉消息 #%s 会话轮次回写失败", incoming.row_id)
 
     if payload.get("status") != "succeeded":
         error = str(payload.get("error_message") or payload.get("status") or "运行失败")

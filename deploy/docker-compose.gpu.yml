@@ -1,0 +1,44 @@
+# GPU 覆盖文件：与 docker-compose.yml 叠加使用，CPU 版本保持不变。
+#
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d
+#   bash deploy/install.sh --gpu --domain=ai.example.com
+#
+# GPU 只用于两处：
+#   1) TEI：bge-m3 向量化（GPU 镜像）
+#   2) worker：FunASR 语音/视频转写（CUDA 版 torch）
+# API / beat / 渠道 / 迁移 / 文档解析仍使用 CPU 镜像，避免整机镜像翻倍。
+
+services:
+  tei:
+    image: ${TEI_GPU_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:1.8}
+    environment:
+      NVIDIA_VISIBLE_DEVICES: ${GPU_COUNT:-all}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-all}
+              capabilities: [gpu]
+
+  worker:
+    image: ${BACKEND_GPU_IMAGE:-enjiu/mind-backend-gpu}:${GPU_IMAGE_TAG:-gpu}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        # CUDA 12.6 轮子；torch 2.11.0 在该索引可用。驱动需支持 CUDA 12.6。
+        TORCH_INDEX_URL: ${TORCH_CUDA_INDEX_URL:-https://download.pytorch.org/whl/cu126}
+        TORCH_VERSION: ${TORCH_VERSION:-2.11.0}
+        TORCHAUDIO_VERSION: ${TORCHAUDIO_VERSION:-2.11.0}
+    environment:
+      FUNASR_DEVICE: cuda:0
+      NVIDIA_VISIBLE_DEVICES: ${GPU_COUNT:-all}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: ${GPU_COUNT:-all}
+              capabilities: [gpu]

@@ -5,6 +5,7 @@ import pytest
 
 from app.core.workflow_engine import runner as wf_runner
 from app.services import workflow_app_service as app_service
+from app.services import workflow_memory_service as memory_service
 from tests.workflow.conftest import login_as
 
 
@@ -42,6 +43,20 @@ def _graph(result_prefix: str = "") -> dict:
 def _publish(client, workflow_id: int) -> None:
     res = client.post(f"/workflows/{workflow_id}/publish", json={"note": "test"})
     assert res.status_code == 200, res.text
+
+
+def test_create_app_rejects_duplicate_workflow(alice_env):
+    client = alice_env.client
+    wf = client.post(
+        "/workflows", json={"name": "单应用工作流", "graph_dsl": _graph()}
+    ).json()
+    _publish(client, wf["id"])
+
+    first = client.post("/apps", json={"workflow_id": wf["id"], "name": "第一个"})
+    assert first.status_code == 201, first.text
+    second = client.post("/apps", json={"workflow_id": wf["id"], "name": "第二个"})
+    assert second.status_code == 409, second.text
+    assert "已创建过智能体" in second.json()["detail"]
 
 
 def test_app_create_pin_member_run_and_refresh(alice_env, monkeypatch):
@@ -247,7 +262,7 @@ def _stream_graph() -> dict:
                     "api_key": "test-key",
                     "prompt": "{{#start_1.q#}}",
                     "stream": True,
-                    "reply_to_user": True,
+                    "is_result": True,
                 },
             },
             {
@@ -270,6 +285,116 @@ def _stream_graph() -> dict:
     }
 
 
+def _branch_stream_graph() -> dict:
+    """两个互斥分支，每个分支一个最终结果节点；A 分支前面还有一个中间 LLM。"""
+    llm = {
+        "provider": "custom",
+        "model": "test-model",
+        "api_base": "http://mock.local/v1",
+        "api_key": "test-key",
+        "prompt": "{{#start_1.q#}}",
+        "stream": True,
+    }
+    return {
+        "version": "1.0",
+        "nodes": [
+            {
+                "id": "start_1",
+                "type": "start",
+                "title": "开始",
+                "position": {"x": 0, "y": 0},
+                "data": {
+                    "trigger": "user_input",
+                    "variables": [
+                        {"name": "q", "type": "string", "required": True},
+                        {"name": "branch", "type": "string", "required": True},
+                    ],
+                },
+            },
+            {
+                "id": "if_1",
+                "type": "if_else",
+                "title": "判断器",
+                "position": {"x": 180, "y": 0},
+                "data": {
+                    "cases": [
+                        {
+                            "id": "a",
+                            "title": "分支 A",
+                            "logical": "and",
+                            "conditions": [
+                                {
+                                    "left": "{{#start_1.branch#}}",
+                                    "operator": "eq",
+                                    "right": "a",
+                                }
+                            ],
+                        }
+                    ]
+                },
+            },
+            {
+                "id": "llm_middle",
+                "type": "llm",
+                "title": "中间处理",
+                "position": {"x": 360, "y": -80},
+                "data": {**llm, "is_result": False},
+            },
+            {
+                "id": "llm_a",
+                "type": "llm",
+                "title": "分支 A 最终",
+                "position": {"x": 540, "y": -80},
+                "data": {**llm, "is_result": True},
+            },
+            {
+                "id": "llm_b",
+                "type": "llm",
+                "title": "分支 B 最终",
+                "position": {"x": 360, "y": 80},
+                "data": {**llm, "is_result": True},
+            },
+            {
+                "id": "end_a",
+                "type": "end",
+                "title": "结束 A",
+                "position": {"x": 720, "y": -80},
+                "data": {
+                    "outputs": [{"name": "result", "value": "{{#llm_a.text#}}"}]
+                },
+            },
+            {
+                "id": "end_b",
+                "type": "end",
+                "title": "结束 B",
+                "position": {"x": 540, "y": 80},
+                "data": {
+                    "outputs": [{"name": "result", "value": "{{#llm_b.text#}}"}]
+                },
+            },
+        ],
+        "edges": [
+            {"id": "e1", "source": "start_1", "target": "if_1"},
+            {
+                "id": "e2",
+                "source": "if_1",
+                "target": "llm_middle",
+                "sourceHandle": "case-a",
+            },
+            {"id": "e3", "source": "llm_middle", "target": "llm_a"},
+            {"id": "e4", "source": "llm_a", "target": "end_a"},
+            {
+                "id": "e5",
+                "source": "if_1",
+                "target": "llm_b",
+                "sourceHandle": "else",
+            },
+            {"id": "e6", "source": "llm_b", "target": "end_b"},
+        ],
+        "features": {},
+    }
+
+
 def _prepare_public_app(alice_env, graph: dict, name: str) -> tuple[object, dict, str]:
     client = alice_env.client
     wf = client.post("/workflows", json={"name": name, "graph_dsl": graph}).json()
@@ -280,6 +405,52 @@ def _prepare_public_app(alice_env, graph: dict, name: str) -> tuple[object, dict
     issued = client.post(f"/apps/{app['id']}/token")
     assert issued.status_code == 200, issued.text
     return wf, app, issued.json()["token"]
+
+
+def _mock_streaming_llm(monkeypatch, chunks=("你", "好")) -> None:
+    import json
+
+    import httpx
+
+    from app.core.workflow_engine.executors import llm as llm_mod
+
+    lines = [
+        f"data: {json.dumps({'choices': [{'delta': {'content': chunk}}]}, ensure_ascii=False)}\n\n"
+        for chunk in chunks
+    ]
+    lines.append(
+        'data: {"choices": [{"delta": {}, "finish_reason": "stop"}],'
+        ' "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}}\n\n'
+    )
+    lines.append("data: [DONE]\n\n")
+    sse = "".join(lines).encode("utf-8")
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, content=sse))
+    real_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        kwargs.pop("transport", None)
+        return real_client(transport=transport, *args, **kwargs)
+
+    monkeypatch.setattr(llm_mod.httpx, "AsyncClient", factory)
+
+
+def test_resolve_mode_auto_follows_is_result_branch():
+    graph = _branch_stream_graph()
+    mode, target, candidates = app_service._resolve_invoke_mode(graph, "auto", None)
+    assert mode == "stream"
+    assert target is None
+    assert {item["id"] for item in candidates} == {"llm_a", "llm_b"}
+
+    # 没有任何最终结果节点时不再回退旧规则
+    no_result = _branch_stream_graph()
+    for node in no_result["nodes"]:
+        if node["id"] in {"llm_a", "llm_b"}:
+            node["data"].pop("is_result", None)
+    mode, target, _ = app_service._resolve_invoke_mode(no_result, "auto", None)
+    assert (mode, target) == ("json", None)
+    with pytest.raises(Exception) as exc:
+        app_service._resolve_invoke_mode(no_result, "stream", None)
+    assert getattr(exc.value, "status_code", None) == 400
 
 
 def test_public_invoke_json_execution_identity_and_revoke(alice_env, monkeypatch):
@@ -398,3 +569,136 @@ def test_public_invoke_streams_llm_answer(alice_env, monkeypatch):
     assert '"chunk": "好"' in text
     assert "event: run.completed" in text
     assert '"result": "你好"' in text
+
+
+def test_public_invoke_auto_follows_branch_without_stream_node_id(alice_env, monkeypatch):
+    monkeypatch.setattr(app_service, "SessionLocal", alice_env.session_factory)
+    _mock_streaming_llm(monkeypatch)
+    client = alice_env.client
+    _, app, token = _prepare_public_app(
+        alice_env, _branch_stream_graph(), "分支自动流式应用"
+    )
+
+    assert {item["id"] for item in app["stream_nodes"]} == {"llm_a", "llm_b"}
+    meta = client.get(f"/public/apps/{token}").json()
+    assert {item["id"] for item in meta["stream_nodes"]} == {"llm_a", "llm_b"}
+
+    with client.stream(
+        "POST",
+        f"/public/apps/{token}/invoke?mode=stream",
+        json={"inputs": {"q": "hi", "branch": "a"}},
+    ) as response:
+        assert response.status_code == 200, response.text
+        assert "text/event-stream" in response.headers["content-type"]
+        text = "".join(response.iter_text())
+
+    assert '"node_id": "llm_a"' in text
+    assert "event: answer.started" in text
+    assert "event: answer.delta" in text
+    # 中间 LLM 也开了输出给用户，但它不是最终结果，不能混进用户流。
+    assert '"node_id": "llm_middle"' not in text
+    assert '"node_id": "llm_b"' not in text
+    assert '"answer_node_id": "llm_a"' in text
+    assert '"result": "你好"' in text
+
+    # 不传 mode 时默认 auto，同样自动跟随另一条分支
+    with client.stream(
+        "POST",
+        f"/public/apps/{token}/invoke",
+        json={"inputs": {"q": "hi", "branch": "b"}},
+    ) as response:
+        assert response.status_code == 200, response.text
+        assert "text/event-stream" in response.headers["content-type"]
+        text = "".join(response.iter_text())
+    assert '"node_id": "llm_b"' in text
+    assert '"node_id": "llm_a"' not in text
+    assert '"answer_node_id": "llm_b"' in text
+    assert '"result": "你好"' in text
+
+
+def test_app_memory_management_endpoints(alice_env, monkeypatch):
+    client = alice_env.client
+    wf = client.post(
+        "/workflows", json={"name": "记忆管理应用", "graph_dsl": _graph()}
+    ).json()
+    _publish(client, wf["id"])
+    created = client.post("/apps", json={"workflow_id": wf["id"], "name": "记忆应用"})
+    assert created.status_code == 201, created.text
+    app_id = created.json()["id"]
+    task_id = f"workflow:{wf['id']}"
+    seen: dict[str, tuple] = {}
+
+    async def fake_list(tenant_id, user_id, *, task_id="", limit=100):
+        seen["list"] = (tenant_id, user_id, task_id)
+        return [
+            {
+                "id": "m1",
+                "memory": "用户是老师",
+                "created_at": "2026-10-27T10:00:00",
+                "metadata": {
+                    "type": "profile",
+                    "scope": "user",
+                    "confidence": 0.9,
+                },
+            },
+            {
+                "id": "m2",
+                "memory": "方案不能写薪资要求",
+                "created_at": "2026-10-27T11:00:00",
+                "metadata": {
+                    "type": "constraint",
+                    "scope": "task",
+                    "task_id": task_id,
+                    "confidence": 0.55,
+                    "entity": "人才培养方案",
+                    "status": "active",
+                    "conflict": True,
+                    "revision": 2,
+                    "source": "user_confirmed",
+                },
+            },
+        ]
+
+    async def fake_update(tenant_id, user_id, memory_id, *, content, task_id=""):
+        seen["update"] = (tenant_id, user_id, memory_id, content, task_id)
+        return True
+
+    async def fake_delete(tenant_id, user_id, memory_id, *, task_id=""):
+        seen["delete"] = (tenant_id, user_id, memory_id, task_id)
+        return True
+
+    async def fake_resolve(tenant_id, user_id, memory_id, *, task_id=""):
+        seen["resolve"] = (tenant_id, user_id, memory_id, task_id)
+        return True
+
+    monkeypatch.setattr(memory_service, "enabled", lambda: True)
+    monkeypatch.setattr(memory_service, "list_memories", fake_list)
+    monkeypatch.setattr(memory_service, "update_memory", fake_update)
+    monkeypatch.setattr(memory_service, "delete_memory", fake_delete)
+    monkeypatch.setattr(memory_service, "resolve_conflict", fake_resolve)
+
+    listed = client.get(f"/apps/{app_id}/memories")
+    assert listed.status_code == 200, listed.text
+    items = listed.json()
+    assert [item["id"] for item in items] == ["m1", "m2"]
+    assert items[1]["type_label"] == "约束与要求"
+    assert items[1]["entity"] == "人才培养方案"
+    assert items[1]["uncertain"] is True
+    assert items[1]["conflict"] is True
+    assert items[1]["revision"] == 2
+    assert items[1]["source"] == "user_confirmed"
+    assert seen["list"] == (1, 1, task_id)
+
+    updated = client.patch(
+        f"/apps/{app_id}/memories/m2", json={"content": "方案里不能写薪资要求"}
+    )
+    assert updated.status_code == 200, updated.text
+    assert seen["update"] == (1, 1, "m2", "方案里不能写薪资要求", task_id)
+
+    resolved = client.post(f"/apps/{app_id}/memories/m2/resolve")
+    assert resolved.status_code == 200, resolved.text
+    assert seen["resolve"] == (1, 1, "m2", task_id)
+
+    deleted = client.delete(f"/apps/{app_id}/memories/m2")
+    assert deleted.status_code == 200, deleted.text
+    assert seen["delete"] == (1, 1, "m2", task_id)

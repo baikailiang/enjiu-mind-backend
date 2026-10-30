@@ -16,6 +16,8 @@ class WorkflowEventType:
     NODE_LOG = "node.log"
     NODE_COMPLETED = "node.completed"
     ANSWER = "answer"
+    #: LLM 的思考过程增量（reasoning_content）。节点级事件，按 node_id 区分。
+    REASONING = "reasoning"
 
 
 @dataclass

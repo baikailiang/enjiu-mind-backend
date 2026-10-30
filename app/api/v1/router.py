@@ -6,7 +6,8 @@ from fastapi import APIRouter
 from app.api.v1.endpoints import (
     auth, users, knowledge, models, workflows, workflow_inputs, workflow_copilot,
     workflow_apps, workflow_app_channels, workflow_app_dingtalk, workflow_app_public,
-    workflow_app_feishu, workflow_app_credentials, workflow_app_generic_channels,
+    workflow_app_assets, workflow_app_feishu, workflow_app_credentials,
+    workflow_app_generic_channels,
     channel_webhooks,
     chat, org, kgraph, global_kgraph, mcp, skill_packs,
 )
@@ -33,6 +34,8 @@ api_router.include_router(channel_webhooks.router)
 api_router.include_router(workflow_apps.router)
 # 公开应用只认应用 token，不挂登录依赖；执行身份由应用配置决定。
 api_router.include_router(workflow_app_public.router)
+# 分享页品牌素材：公开只读，key 带随机串，无需登录。
+api_router.include_router(workflow_app_assets.router)
 api_router.include_router(workflows.router)
 api_router.include_router(kgraph.router)
 api_router.include_router(global_kgraph.router)

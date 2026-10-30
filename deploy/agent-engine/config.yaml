@@ -1,0 +1,70 @@
+# agent-engine 配置（挂载到 /app/config.yaml）
+# 用途：enjiu-mind 的长期记忆（/v1/memory capture/recall/upsert）。
+# 存储：SQLite（engine-data 卷）；记忆本身落 mem0-server + pgvector。
+server:
+  host: 0.0.0.0
+  port: 9000
+  token: "${ENGINE_TOKEN}"
+
+storage:
+  url: "sqlite+aiosqlite:///./data/engine.db"
+
+runtime:
+  type: mock
+  max_delegate_depth: 3
+  max_concurrent_delegations: 8
+
+models:
+  providers: {}
+
+workspace:
+  root: ./data/ws
+  retention_s: 86400
+
+limits_defaults:
+  timeout_s: 300
+  max_turns: 20
+  max_tokens_budget: 200000
+
+tools:
+  dirs: [./tools_builtin, ./tools]
+  execute_remote_in_mock: false
+
+agents_dir: ./agents
+mcp_servers: {}
+skills_dir: ./skills
+
+# 长期记忆：运行前召回注入、运行后自动沉淀
+memory:
+  enabled: true
+  backend: mem0-server
+  extraction:
+    enabled: true
+    raw_fallback: false
+    timeout_s: 20
+    max_items: 5
+  base_url: http://mem0:8888
+  api_key_env: ""
+  api_key_header: X-API-Key
+  timeout_s: 30
+  # 引擎级抽取使用的 LLM（不是 mem0 的抽取配置时也走这里）
+  llm:
+    provider: deepseek
+    model: deepseek-chat
+    api_key_env: DEEPSEEK_API_KEY
+    base_url: https://api.deepseek.com/v1
+    max_tokens: 2000
+  inject:
+    top_k: 5
+    min_score: 0.0
+    min_confidence: 0.5
+    max_chars: 4000
+  capture_on_completion: true
+  capture_max_chars: 12000
+  default_user_id: anonymous
+
+deployment:
+  mode: local
+
+tenancy:
+  enabled: false

@@ -85,6 +85,7 @@ class _Runtime:
         max_concurrency: int,
         on_event: Optional[Callable[[WorkflowEvent], None]],
         conversation_history: Optional[list[dict[str, Any]]] = None,
+        long_memory: Optional[list[str]] = None,
     ) -> None:
         self.graph = graph
         self.inputs = dict(inputs or {})
@@ -96,6 +97,7 @@ class _Runtime:
         self.workflow_id = workflow_id
         self.stream = stream
         self.conversation_history = list(conversation_history or [])
+        self.long_memory = list(long_memory or [])
         self._on_event = on_event
         self.semaphore = asyncio.Semaphore(max(1, min(max_concurrency, 50)))
 
@@ -207,6 +209,7 @@ def _exec_node_factory(runtime: _Runtime, node_id: str):
             pool=runtime.pool,
             inputs=runtime.inputs if node.type == "start" else {},
             conversation_history=runtime.conversation_history,
+            long_memory=runtime.long_memory,
             emit_delta=emit_delta,
             stream_enabled=runtime.stream,
             emit_log=emit_log,
@@ -411,6 +414,7 @@ class LangGraphEngine:
         max_concurrency: int = 10,
         stream: bool = False,
         conversation_history: Optional[list[dict[str, Any]]] = None,
+        long_memory: Optional[list[str]] = None,
     ) -> None:
         self.graph = graph
         self.rt = _Runtime(
@@ -424,6 +428,7 @@ class LangGraphEngine:
             max_concurrency=max_concurrency,
             on_event=on_event,
             conversation_history=conversation_history,
+            long_memory=long_memory,
         )
         # 迭代节点的子图也走 LangGraph（构造签名一致，直接注入本类即可）
         self.rt.engine_factory = LangGraphEngine

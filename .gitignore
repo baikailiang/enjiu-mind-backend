@@ -47,3 +47,11 @@ graph_store/*.db
 graph_store/*.db-wal
 graph_store/*.db-shm
 global_workspace/
+
+# Docker 部署生成物（不要提交密码与证书）
+deploy/.env
+deploy/nginx/default.conf
+deploy/nginx/certs/
+deploy/sandbox/sandbox.toml
+deploy/mem0/config.yaml
+deploy/offline-bundle/

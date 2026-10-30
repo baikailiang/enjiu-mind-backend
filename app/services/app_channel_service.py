@@ -49,6 +49,7 @@ from app.models.app_channel import (
 from app.services import workflow_app_service as app_service
 from app.services import workflow_conversation_service as conversation_service
 from app.services import workflow_input_service as assets
+from app.services.answer_stream import AnswerStreamSelector
 
 log = logging.getLogger(__name__)
 
@@ -723,6 +724,10 @@ async def _consume_stream(
     与公开 API 的 SSE 不同，那里给的是增量、由前端自己拼接。
     """
     buffer = ""
+    selector = AnswerStreamSelector(
+        candidates=getattr(plan, "stream_candidates", None),
+        fixed_node_id=getattr(plan, "stream_node_id", None),
+    )
     deadline = time.monotonic() + max(1, timeout)
     while True:
         remaining = deadline - time.monotonic()
@@ -736,11 +741,11 @@ async def _consume_stream(
         except asyncio.TimeoutError:
             continue
         if event.type == "answer":
-            node_id = str(event.payload.get("node_id") or "")
-            if plan.stream_node_id and node_id != plan.stream_node_id:
+            accepted = selector.accept(event)
+            if accepted is None:
                 continue
-            chunk = event.payload.get("chunk")
-            if isinstance(chunk, str) and chunk:
+            _, chunk, _ = accepted
+            if chunk:
                 buffer += chunk
                 try:
                     await adapter.send_stream_update(

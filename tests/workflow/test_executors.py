@@ -355,8 +355,8 @@ async def test_llm_stream_emits_deltas(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_llm_reply_to_user_forwards_answer_events(monkeypatch):
-    """「输出给最终用户」打开时，生成过程中的增量要同时推给 answer 通道。
+async def test_llm_is_result_forwards_answer_events(monkeypatch):
+    """标了「最终结果」时，生成过程中的增量要同时推给 answer 通道。
 
     这是最终用户能看到**真**流式的唯一来源：answer / end 节点都在上游跑完之后才执行，
     只能切块假装逐字；只有 LLM 节点拿得到模型真实的 token 流。
@@ -373,14 +373,14 @@ async def test_llm_reply_to_user_forwards_answer_events(monkeypatch):
     pool = VariablePool()
     pool.set_node_outputs("start_1", {"q": "hi"})
 
-    # 打开开关 + 流式：每个增量都推一条 answer，且与画布卡片的 delta 一一对应
-    ctx = build_ctx(_llm_node(reply_to_user=True), pool, stream=True)
+    # 标了最终结果 + 流式：每个增量都推一条 answer，且与画布卡片的 delta 一一对应
+    ctx = build_ctx(_llm_node(is_result=True), pool, stream=True)
     result = await LlmExecutor().execute(ctx)
     assert result.outputs["text"] == "你好"
     assert ctx._deltas == ["你", "好"]  # type: ignore[attr-defined]
     assert ctx._events == [("answer", {"chunk": "你"}), ("answer", {"chunk": "好"})]  # type: ignore[attr-defined]
 
-    # 不打开开关：画布卡片照旧，但一条 answer 都不推（默认行为不变）
+    # 未标最终结果：画布卡片照旧，但一条 answer 都不推
     ctx2 = build_ctx(_llm_node(), pool, stream=True)
     await LlmExecutor().execute(ctx2)
     assert ctx2._deltas == ["你", "好"]  # type: ignore[attr-defined]
@@ -388,12 +388,57 @@ async def test_llm_reply_to_user_forwards_answer_events(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_llm_reply_to_user_non_stream_pushes_whole_text_once(monkeypatch):
-    """非流式时（没勾「流式输出」）推的是**完整文本一块**，而不是什么都不推。
+async def test_llm_long_memory_injected_when_enabled(monkeypatch):
+    import json as _json
 
-    各条厂商链路在非流式下也会拿完整文本调一次 emit_delta，所以「输出给最终用户」
-    单独打开时用户至少能收到一整块内容，不会空手而归。
-    """
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = _json.loads(request.read())
+        seen["last_message"] = payload["messages"][-1]["content"]
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    _mock_llm_client(monkeypatch, handler)
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "hi"})
+    ctx = build_ctx(_llm_node(), pool)
+    ctx.long_memory = ["用户喜欢蓝色"]  # type: ignore[attr-defined]
+    result = await LlmExecutor().execute(ctx)
+    assert result.outputs["text"] == "answer"
+    assert "<memory-context>" in seen["last_message"]
+    assert "用户喜欢蓝色" in seen["last_message"]
+    assert "不要反问用户" in seen["last_message"]
+    assert "我记得你" in seen["last_message"]
+
+
+@pytest.mark.asyncio
+async def test_llm_long_memory_not_injected_when_empty(monkeypatch):
+    import json as _json
+
+    seen: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = _json.loads(request.read())
+        seen["last_message"] = payload["messages"][-1]["content"]
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        })
+
+    _mock_llm_client(monkeypatch, handler)
+    pool = VariablePool()
+    pool.set_node_outputs("start_1", {"q": "hi"})
+    ctx = build_ctx(_llm_node(), pool)
+    await LlmExecutor().execute(ctx)
+    assert "<memory-context>" not in seen["last_message"]
+
+
+@pytest.mark.asyncio
+async def test_llm_is_result_non_stream_pushes_whole_text_once(monkeypatch):
+    """非流式时（没勾「流式输出」）推的是**完整文本一块**，而不是什么都不推。"""
     _mock_llm_client(monkeypatch, lambda request: httpx.Response(200, json={
         "choices": [{"message": {"content": "完整回答"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
@@ -401,7 +446,7 @@ async def test_llm_reply_to_user_non_stream_pushes_whole_text_once(monkeypatch):
     pool = VariablePool()
     pool.set_node_outputs("start_1", {"q": "hi"})
 
-    ctx = build_ctx(_llm_node(reply_to_user=True, stream=False), pool, stream=True)
+    ctx = build_ctx(_llm_node(is_result=True, stream=False), pool, stream=True)
     result = await LlmExecutor().execute(ctx)
     assert result.outputs["text"] == "完整回答"
     assert ctx._events == [("answer", {"chunk": "完整回答"})]  # type: ignore[attr-defined]

@@ -113,6 +113,8 @@ from app.api.v1.endpoints import workflow_app_feishu as workflow_app_feishu_rout
 from app.api.v1.endpoints import workflow_app_credentials as workflow_app_credentials_router
 from app.api.v1.endpoints import workflow_app_generic_channels as workflow_app_generic_channels_router
 from app.api.v1.endpoints import workflow_app_public as workflow_app_public_router
+from app.api.v1.endpoints import workflow_app_assets as workflow_app_assets_router
+from app.api.v1.endpoints import maxkb_compat as maxkb_compat_router
 from app.api.v1.endpoints import channel_webhooks as channel_webhooks_router
 from app.api.v1.endpoints import workflow_copilot as workflow_copilot_router
 from app.api.v1.endpoints import workflow_inputs as workflow_inputs_router
@@ -180,6 +182,8 @@ def _make_api_env():
     app.include_router(channel_webhooks_router.router)
     app.include_router(workflow_apps_router.router)
     app.include_router(workflow_app_public_router.router)
+    app.include_router(workflow_app_assets_router.router)
+    app.include_router(maxkb_compat_router.router)
     app.include_router(workflows_router.router)
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_current_active_user] = override_user

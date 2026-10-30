@@ -59,6 +59,11 @@ class Settings(BaseSettings):
     FIRST_SUPERUSER_USERNAME: str = "admin"
     FIRST_SUPERUSER_PASSWORD: str = "admin@123456"
 
+    # MaxKB 只读拉取（迁移功能）：只允许访问这些主机的 HTTPS 接口。
+    # 拉取路径固定为 MaxKB 的 admin API（登录 + 应用 + 工具详情），不含任何写接口。
+    MAXKB_READONLY_BASE_URL: str = "https://ai.ejkj.top"
+    MAXKB_READONLY_ALLOWED_HOSTS: str = "ai.ejkj.top"
+
     # 文件上传 / 文档解析输出目录
     UPLOAD_DIR: str = "uploads"
     PARSED_DIR: str = "parsed"
@@ -198,13 +203,39 @@ class Settings(BaseSettings):
     # 传给钉钉/飞书注册接口的来源标识。
     APP_CREDENTIAL_REGISTRATION_SOURCE: str = "enjiu-mind"
 
-    # ── 工作流应用会话记忆（仅显式开启的 LLM 节点读取）──────────────────────
-    # 总开关：关闭后不再创建会话、不加载历史，行为与未上线记忆前一致。
+    # ── 工作流应用会话记忆（有 LLM 节点的工作流默认启用）────────────────────
+    # 系统级降级开关：关闭后不创建短期会话、不加载历史；不暴露给业务用户。
     WORKFLOW_LLM_HISTORY_ENABLED: bool = True
-    # 默认携带最近多少轮（一轮 = 用户 + 助手）；LLM 节点可单独覆盖。
+    # 全局携带最近多少轮（一轮 = 用户 + 助手）；节点级配置已移除。
     WORKFLOW_LLM_HISTORY_TURNS: int = 6
     # 历史总字符预算；超出后从最旧的一轮开始丢弃。
     WORKFLOW_LLM_HISTORY_MAX_CHARS: int = 8000
+
+    # ── 长期记忆（调用 agent-engine 的 /v1/memory，集中管理）────────────────
+    # 无开关：配置了 AGENT_ENGINE_URL 即始终生效（召回失败/未配置时自动降级）。
+    AGENT_ENGINE_URL: str = ""
+    # 平台令牌只从环境变量读取，不落库、不进 DSL。
+    AGENT_ENGINE_TOKEN: str = ""
+    # agent-engine 通常是内网服务：默认不走系统代理，避免本地代理把请求拦成 502。
+    AGENT_ENGINE_TRUST_ENV: bool = False
+    # 召回参数与超时；超时/不可用时降级为空记忆，不阻断运行。
+    WORKFLOW_LONG_MEMORY_TOP_K: int = 5
+    WORKFLOW_LONG_MEMORY_MIN_SCORE: float = 0.0
+    # 低于该置信度的记忆只在存储里保留，不注入提示词（旧记忆无置信度按 1.0 处理）。
+    WORKFLOW_LONG_MEMORY_MIN_CONFIDENCE: float = 0.5
+    # 管理类调用（列表/删除/冲突处理）的默认超时。
+    WORKFLOW_LONG_MEMORY_TIMEOUT_S: float = 5.0
+    # 召回在对话主链路上，预算要短；写记忆在后台任务里，可以等久一点。
+    WORKFLOW_LONG_MEMORY_RECALL_TIMEOUT_S: float = 2.0
+    WORKFLOW_LONG_MEMORY_WRITE_TIMEOUT_S: float = 10.0
+    # 召回熔断：连续失败达到次数后暂停召回一段时间，避免每轮都等满超时。
+    WORKFLOW_LONG_MEMORY_BREAKER_FAILURES: int = 5
+    WORKFLOW_LONG_MEMORY_BREAKER_OPEN_S: float = 30.0
+    # 召回结果短缓存（同一用户/任务/查询）；0 表示关闭。
+    WORKFLOW_LONG_MEMORY_CACHE_TTL_S: float = 60.0
+    # 抽取/分类/槽位归一化由 agent-engine 通用记忆内核负责，enjiu-mind 不再配置抽取模型。
+    # Mem0 的 agent_id 命名空间：全项目统一一份长期记忆。
+    WORKFLOW_LONG_MEMORY_NAMESPACE: str = "enjiu-mind"
 
     REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379

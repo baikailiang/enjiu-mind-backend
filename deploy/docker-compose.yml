@@ -1,0 +1,504 @@
+# 恩久智脑 · 全功能 Docker 编排
+#
+# 全部服务：MySQL / Redis / MinIO / Milvus(+etcd) / TEI(bge-m3) / Neo4j /
+#          agent-engine + mem0 + pgvector / OpenSandbox / API / worker / beat /
+#          钉钉/飞书/企微渠道进程 / 前端 / nginx
+#
+# 常用：
+#   docker compose up -d                         # 用 .env 里的 COMPOSE_PROFILES 启动
+#   docker compose --profile tools run --rm migrate
+#   docker compose --profile tools run --rm models-init
+#   docker compose logs -f api
+#
+# 可选组件用 profiles 控制（在 .env 的 COMPOSE_PROFILES 中列出）：
+#   storage=MinIO  vector=Milvus+TEI  graph=Neo4j  memory=agent-engine+mem0
+#   sandbox=OpenSandbox  channels=钉钉/飞书/企微  frontend=Next 前端  proxy=nginx
+#
+# 安全提醒：OpenSandbox 需要挂载宿主 Docker socket，等同于宿主 root 权限，
+# 只应部署在专用机器上，8090 端口不要暴露公网。
+
+name: ${COMPOSE_PROJECT_NAME:-enjiu-mind}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+x-backend: &backend
+  image: ${BACKEND_IMAGE:-enjiu/mind-backend}:${IMAGE_TAG:-latest}
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+    args:
+      PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+      TORCH_INDEX_URL: ${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cpu}
+      TORCH_VERSION: ${TORCH_VERSION:-2.11.0}
+      TORCHAUDIO_VERSION: ${TORCHAUDIO_VERSION:-2.11.0}
+  env_file:
+    - .env
+  environment:
+    MYSQL_HOST: mysql
+    MYSQL_PORT: "3306"
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    STORAGE_MINIO_ENDPOINT: minio:9000
+    STORAGE_MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:-enjiu}
+    STORAGE_MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?请在 .env 设置 MINIO_ROOT_PASSWORD}
+    MILVUS_URI: http://milvus:19530
+    NEO4J_URI: bolt://neo4j:7687
+    LOCAL_EMBEDDING_API_BASE: http://tei:80/v1
+    AGENT_ENGINE_URL: http://agent-engine:9000
+    OPENSANDBOX_DOMAIN: opensandbox-server:8090
+    DOCLING_MODEL_ROOT_LINUX: /data/docling_models
+    PICTURE_OCR_MODEL_DIR_LINUX: /data/docling_models/rapidocr
+    FUNASR_MODEL_ROOT_LINUX: /data/funasr_models
+    STORAGE_CACHE_DIR: /app/.cache/parsed
+    GLOBAL_KGRAPH_WORKSPACE: /app/global_workspace
+    TZ: ${TZ:-Asia/Shanghai}
+  volumes:
+    - backend-cache:/app/.cache
+    - backend-parsed:/app/parsed
+    - global-workspace:/app/global_workspace
+    - docling-models:/data/docling_models
+    - funasr-models:/data/funasr_models
+  networks:
+    - internal
+  logging: *default-logging
+  restart: unless-stopped
+
+services:
+  # ── 基础数据服务 ─────────────────────────────────────────────────────────
+
+  mysql:
+    image: ${MYSQL_IMAGE:-mysql:8.0}
+    command:
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_unicode_ci"
+      - "--max_connections=500"
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DB:-enjiu_mind}
+      MYSQL_USER: ${MYSQL_USER:-enjiu}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?请在 .env 设置 MYSQL_PASSWORD}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p\"$$MYSQL_ROOT_PASSWORD\" --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7.2-alpine}
+    command:
+      - "redis-server"
+      - "--appendonly"
+      - "yes"
+      - "--requirepass"
+      - "${REDIS_PASSWORD:?请在 .env 设置 REDIS_PASSWORD}"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      TZ: ${TZ:-Asia/Shanghai}
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── 对象存储（应用原文档/解析产物/素材 + Milvus 桶）─────────────────────
+
+  minio:
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}
+    profiles: ["storage"]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-enjiu}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?请在 .env 设置 MINIO_ROOT_PASSWORD}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9000/minio/health/live || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── 向量库：etcd + Milvus（对象数据写上面 MinIO 的 milvus 桶）──────────
+
+  etcd:
+    image: ${ETCD_IMAGE:-quay.io/coreos/etcd:v3.5.18}
+    profiles: ["vector"]
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command:
+      - "etcd"
+      - "-advertise-client-urls=http://etcd:2379"
+      - "-listen-client-urls=http://0.0.0.0:2379"
+      - "--data-dir=/etcd"
+    volumes:
+      - etcd-data:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  milvus:
+    image: ${MILVUS_IMAGE:-milvusdb/milvus:v2.5.4}
+    profiles: ["vector"]
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-enjiu}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?请在 .env 设置 MINIO_ROOT_PASSWORD}
+      MINIO_BUCKET_NAME: ${MILVUS_BUCKET:-milvus}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - milvus-data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9091/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 120s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── 本地向量服务：Hugging Face TEI + bge-m3 ─────────────────────────────
+
+  tei:
+    image: ${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:cpu-1.8}
+    profiles: ["vector"]
+    command:
+      - "--model-id"
+      - "${TEI_MODEL_ID:-BAAI/bge-m3}"
+      - "--port"
+      - "80"
+      - "--max-client-batch-size"
+      - "${TEI_MAX_CLIENT_BATCH_SIZE:-16}"
+      - "--max-batch-tokens"
+      - "${TEI_MAX_BATCH_TOKENS:-16384}"
+      - "--auto-truncate"
+    environment:
+      HF_HOME: /data
+      HF_ENDPOINT: ${HF_ENDPOINT:-https://huggingface.co}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - tei-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:80/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 300s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── 知识图谱 ────────────────────────────────────────────────────────────
+
+  neo4j:
+    image: ${NEO4J_IMAGE:-neo4j:5.26-community}
+    profiles: ["graph"]
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:?请在 .env 设置 NEO4J_PASSWORD}
+      NEO4J_USER: ${NEO4J_USER:-neo4j}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+      NEO4J_server_memory_heap_initial__size: ${NEO4J_HEAP_INIT:-1G}
+      NEO4J_server_memory_heap_max__size: ${NEO4J_HEAP_MAX:-2G}
+      NEO4J_server_memory_pagecache_size: ${NEO4J_PAGECACHE:-1G}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - neo4j-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u \"$${NEO4J_USER}\" -p \"$${NEO4J_PASSWORD}\" \"RETURN 1\" >/dev/null 2>&1"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── 长期记忆：mem0-server + pgvector + agent-engine ────────────────────
+
+  mem0-postgres:
+    image: ${MEM0_PG_IMAGE:-pgvector/pgvector:pg16}
+    profiles: ["memory"]
+    environment:
+      POSTGRES_DB: mem0
+      POSTGRES_USER: mem0
+      POSTGRES_PASSWORD: ${MEM0_PG_PASSWORD:?请在 .env 设置 MEM0_PG_PASSWORD}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - mem0-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mem0 -d mem0"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  mem0:
+    image: ${MEM0_IMAGE:-mem0ai/mem0:latest}
+    profiles: ["memory"]
+    environment:
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?请在 .env 设置 DEEPSEEK_API_KEY}
+      POSTGRES_HOST: mem0-postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: mem0
+      POSTGRES_USER: mem0
+      POSTGRES_PASSWORD: ${MEM0_PG_PASSWORD}
+      MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-deepseek-chat}
+      MEM0_EMBED_MODEL: ${MEM0_EMBED_MODEL:-bge-m3}
+      MEM0_EMBED_BASE: ${MEM0_EMBED_BASE:-http://tei:80/v1}
+      MEM0_EMBED_API_KEY: ${MEM0_EMBED_API_KEY:-tei}
+      MEM0_COLLECTION: ${MEM0_COLLECTION:-enjiu_memory}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - ./mem0/config.yaml:/app/config.yaml:ro
+    depends_on:
+      mem0-postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  agent-engine:
+    image: ${AGENT_ENGINE_IMAGE:-enjiu/agent-engine}:${IMAGE_TAG:-latest}
+    profiles: ["memory"]
+    build:
+      context: ${AGENT_ENGINE_CONTEXT:-../../agent-engine}
+      dockerfile: deploy/Dockerfile
+    environment:
+      ENGINE_TOKEN: ${AGENT_ENGINE_TOKEN:?请在 .env 设置 AGENT_ENGINE_TOKEN}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - engine-data:/app/data
+      - ./agent-engine/config.yaml:/app/config.yaml:ro
+    depends_on:
+      mem0:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── 代码沙箱：OpenSandbox server（需要宿主 Docker）──────────────────────
+
+  opensandbox-server:
+    image: ${OPEN_SANDBOX_SERVER_IMAGE:-opensandbox/server:latest}
+    profiles: ["sandbox"]
+    environment:
+      SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
+      OPENSANDBOX_INSECURE_SERVER: "YES"
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./sandbox/sandbox.toml:/etc/opensandbox/config.toml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8090' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  # ── 后端进程：API / worker / beat / 渠道 ───────────────────────────────
+
+  api:
+    <<: *backend
+    command: ["api"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-18000}:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  worker:
+    <<: *backend
+    command: ["worker"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  beat:
+    <<: *backend
+    command: ["beat"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  channel-dingtalk:
+    <<: *backend
+    profiles: ["channels"]
+    command: ["channel-dingtalk"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  channel-feishu:
+    <<: *backend
+    profiles: ["channels"]
+    command: ["channel-feishu"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  channel-generic:
+    <<: *backend
+    profiles: ["channels"]
+    command: ["channel-generic"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ── 一次性任务：迁移 / 模型预下载 ───────────────────────────────────────
+
+  migrate:
+    <<: *backend
+    profiles: ["tools"]
+    command: ["migrate"]
+    restart: "no"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  models-init:
+    <<: *backend
+    profiles: ["tools"]
+    command: ["models"]
+    restart: "no"
+
+  # ── 前端与网关 ─────────────────────────────────────────────────────────
+
+  frontend:
+    image: ${FRONTEND_IMAGE:-enjiu/mind-frontend}:${IMAGE_TAG:-latest}
+    profiles: ["frontend"]
+    build:
+      context: ${FRONTEND_CONTEXT:-../../enjiu-mind-frontend}
+      dockerfile: Dockerfile
+      args:
+        API_PROXY_ORIGIN: ${API_PROXY_ORIGIN:-http://api:8000}
+        NEXT_PUBLIC_APP_NAME: ${APP_NAME:-恩久智脑}
+    depends_on:
+      api:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:3000/',r=>process.exit(r.statusCode?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - edge
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+  nginx:
+    image: ${NGINX_IMAGE:-nginx:1.27-alpine}
+    profiles: ["proxy"]
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_DIR:-./nginx/certs}:/etc/nginx/certs:ro
+    depends_on:
+      - api
+    networks:
+      - edge
+      - internal
+    logging: *default-logging
+    restart: unless-stopped
+
+volumes:
+  mysql-data:
+  redis-data:
+  minio-data:
+  etcd-data:
+  milvus-data:
+  tei-data:
+  neo4j-data:
+  mem0-pg:
+  engine-data:
+  backend-cache:
+  backend-parsed:
+  global-workspace:
+  docling-models:
+  funasr-models:
+
+networks:
+  edge:
+    driver: bridge
+  internal:
+    driver: bridge

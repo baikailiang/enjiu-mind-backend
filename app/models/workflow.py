@@ -162,6 +162,10 @@ class WfWorkflowRun(Base):
     conversation_id: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True, index=True, comment="会话记忆 ID；未开启记忆时为空"
     )
+    #: 公开调用的客户端标识（IP），用于「每客户端每日运行上限」统计。
+    client_key: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, comment="客户端标识（公开调用按 IP）"
+    )
     workflow_version_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, comment="运行的版本快照ID")
     # 运行基于哪份图：draft=编辑调试 / published=已发布
     source: Mapped[str] = mapped_column(
@@ -288,3 +292,26 @@ class WfNodeExecution(Base):
 
     def __repr__(self) -> str:  # pragma: no cover
         return f"<WfNodeExecution id={self.id} run={self.run_id} node={self.node_id!r} status={self.status!r}>"
+
+
+class WfAppMessageVote(Base):
+    """公开回答的点赞/点踩反馈。"""
+
+    __tablename__ = "wf_app_message_votes"
+    __table_args__ = (
+        UniqueConstraint("app_id", "record_id", "client_key", name="uq_wf_app_vote_client"),
+        Index("ix_wf_app_votes_app_created", "app_id", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键")
+    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="租户 ID")
+    app_id: Mapped[int] = mapped_column(Integer, nullable=False, comment="应用 ID")
+    record_id: Mapped[str] = mapped_column(String(64), nullable=False, comment="回答记录 ID")
+    vote: Mapped[str] = mapped_column(String(8), nullable=False, comment="like/dislike")
+    reason: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="", comment="原因")
+    client_key: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default="", comment="客户端标识（IP）"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False, comment="创建时间"
+    )

@@ -64,6 +64,91 @@ class WfWorkflowApp(Base):
     daily_run_limit: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0", comment="每日运行上限，0=不限制"
     )
+    # ---- 分享页/嵌入页展示设置（P1）----
+    prologue: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default="", comment="开场白"
+    )
+    theme_color: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="", server_default="", comment="主题色"
+    )
+    logo_url: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default="", comment="LOGO 地址"
+    )
+    background_url: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default="", comment="聊天背景地址"
+    )
+    user_avatar_url: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default="", comment="用户头像地址"
+    )
+    assistant_avatar_url: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default="", comment="助手头像地址"
+    )
+    disclaimer_text: Mapped[str] = mapped_column(
+        Text, nullable=False, default="", server_default="", comment="免责声明"
+    )
+    show_source: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1", comment="展示知识来源"
+    )
+    show_history: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1", comment="展示历史会话"
+    )
+    show_reasoning: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1", comment="展示思考过程"
+    )
+    # ---- 显示设置扩展（对齐 MaxKB 显示面板）----
+    header_text_color: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="", server_default="", comment="头部标题字体颜色"
+    )
+    locale: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="zh-CN", server_default="zh-CN", comment="分享页语言"
+    )
+    show_user_avatar: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1", comment="展示提问用户头像"
+    )
+    show_assistant_avatar: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default="1", comment="展示 AI 回复头像"
+    )
+    float_icon_url: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default="", comment="浮窗入口图标"
+    )
+    float_position_json: Mapped[str] = mapped_column(
+        String(128),
+        nullable=False,
+        default='{"side":"right","offsetX":24,"vside":"bottom","offsetY":24}',
+        server_default='{"side":"right","offsetX":24,"vside":"bottom","offsetY":24}',
+        comment="浮窗图标默认位置 JSON",
+    )
+    float_draggable: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="浮窗图标可拖拽"
+    )
+    show_execution_detail: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="展示执行详情"
+    )
+    guide_image_url: Mapped[str] = mapped_column(
+        String(512), nullable=False, default="", server_default="", comment="浮窗引导图"
+    )
+    show_guide_image: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="浮窗展示引导图"
+    )
+    allow_share_conversation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="允许分享对话记录"
+    )
+    # ---- 公开访问控制（P3）----
+    access_code_hash: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, comment="访问口令 SHA-256"
+    )
+    access_code_plain: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, comment="访问口令明文（仅管理员可见）"
+    )
+    whitelist_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0", comment="启用 IP 白名单"
+    )
+    whitelist_json: Mapped[str] = mapped_column(
+        Text, nullable=False, default="[]", server_default="[]", comment="IP/CIDR 白名单 JSON"
+    )
+    client_daily_limit: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0", comment="每客户端每日运行上限，0=不限制"
+    )
     is_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="1", comment="是否启用"
     )

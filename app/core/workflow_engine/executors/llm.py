@@ -280,6 +280,31 @@ def _vision_cfg(cfg: LlmConfig) -> LlmConfig:
     return replace(cfg, api_base=compat)
 
 
+def _reasoning_text(obj: dict[str, Any]) -> str:
+    """把不同厂商的思考字段归一成一段文本。
+
+    OpenAI 兼容端点常见三种写法：`reasoning_content`（DeepSeek/Qwen/vLLM）、
+    `reasoning`（OpenRouter 等）、`thinking`；部分网关用 `reasoning_details`
+    数组。都拿不到时返回空串。
+    """
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = obj.get(key)
+        if isinstance(value, str) and value:
+            return value
+    details = obj.get("reasoning_details")
+    if isinstance(details, list):
+        parts = []
+        for item in details:
+            if isinstance(item, dict):
+                text = item.get("text") or item.get("content")
+                if isinstance(text, str) and text:
+                    parts.append(text)
+            elif isinstance(item, str) and item:
+                parts.append(item)
+        return "".join(parts)
+    return ""
+
+
 async def chat_completion(
     cfg: LlmConfig,
     messages: list[dict],
@@ -289,6 +314,7 @@ async def chat_completion(
     timeout: float = _DEFAULT_TIMEOUT,
     stream: bool = False,
     emit_delta: Callable[[str], None] = lambda _t: None,
+    emit_reasoning: Callable[[str], None] = lambda _t: None,
     client_factory: Optional[Callable[[], httpx.AsyncClient]] = None,
     extra_body: Optional[dict[str, Any]] = None,
 ) -> tuple[str, TokenUsage, Optional[str]]:
@@ -453,13 +479,13 @@ async def chat_completion(
         if choices:
             delta_obj = choices[0].get("delta") or choices[0].get("message") or {}
             delta = delta_obj.get("content") or ""
-            # 推理型模型（qwen-max / o 系列等）会先推一大段 reasoning_content，
-            # 这段时间 content 恒为空。**不透传**（思考过程不是产物正文），
-            # 但必须记下来 —— 否则现象就是「点了生成，前端一直转圈，日志一行没有」，
-            # 完全看不出是模型在思考而不是链路卡死。
-            reasoning = delta_obj.get("reasoning_content") or ""
+            # 推理型模型（qwen-max / o 系列 / deepseek 等）会先推一大段
+            # reasoning_content，这段时间 content 恒为空。思考过程单独回调，
+            # 与正文分流（不混进答案）。
+            reasoning = _reasoning_text(delta_obj)
             if reasoning:
                 reasoning_chars += len(reasoning)
+                emit_reasoning(reasoning)
                 if not logged_reasoning:
                     logged_reasoning = True
                     log.info(
@@ -716,15 +742,14 @@ class LlmExecutor(NodeExecutor):
         system_prompt = str(config.get("system_prompt") or "")
         prompt = str(config.get("prompt") or "")
 
-        # 会话上下文：只有显式开启的 LLM 节点才读取；其他节点完全忽略这个字段。
-        # 历史由应用层加载并裁剪，这里只做角色/空值校验和节点级轮数限制。
+        # 会话上下文：LLM 节点默认读取最近几轮（节点级开关已移除）；
+        # 轮数由全局配置控制，历史由应用层加载并裁剪。
         history_messages: list[dict[str, str]] = []
-        if settings.WORKFLOW_LLM_HISTORY_ENABLED and ctx.get("use_conversation_history") is True:
-            raw_turns = ctx.get("history_turns")
+        if settings.WORKFLOW_LLM_HISTORY_ENABLED:
             try:
-                turns = int(raw_turns)
-            except (TypeError, ValueError):
                 turns = int(settings.WORKFLOW_LLM_HISTORY_TURNS or 6)
+            except (TypeError, ValueError):
+                turns = 6
             turns = max(1, min(turns, 20))
             for item in (ctx.conversation_history or [])[-(turns * 2):]:
                 if not isinstance(item, dict):
@@ -739,6 +764,36 @@ class LlmExecutor(NodeExecutor):
                     "info",
                     f"已注入 {len(history_messages)} 条会话历史（最近 {turns} 轮）",
                 )
+
+        # 长期记忆：运行前由应用层召回，这里只格式化注入。
+        # 无节点开关：只要有召回结果就注入；失败/为空时完全不影响。
+        memories = [str(item).strip() for item in (ctx.long_memory or []) if str(item).strip()]
+        if memories:
+            if len(memories) == 1 and "<memory-context>" in memories[0]:
+                # agent-engine 的通用召回内核已经生成完整上下文块与使用规则。
+                prompt = f"{memories[0]}\n\n{prompt}"
+                ctx.emit_log("info", "已注入 1 段长期记忆上下文")
+            else:
+                block = "\n".join(f"- {item}" for item in memories)
+                prompt = (
+                    "<memory-context>\n"
+                    "以下是从过往对话中沉淀的长期记忆（按类别标注）。使用规则：\n"
+                    "- 「当前任务上下文 / 已确认结论」用于衔接进度；遇到「上次、刚才、继续」等指代时"
+                    "据此消解，不要反问用户。\n"
+                    "- 「约束与要求」优先级最高，「用户偏好」次之；与本次输入冲突时以本次输入为准。\n"
+                    "- 「已知用户信息 / 已知知识」当作已有背景直接使用，不要复述，也不要说"
+                    "「我记得你……」「根据我的记忆……」这类话。\n"
+                    "- 「待补充知识」说明用户在这里还没弄懂：先用一两句话解释清楚，再给做法，"
+                    "不要假设用户已经知道。\n"
+                    "- 标有「（待确认）」的条目仅作参考，不确定时自然确认，不要当成事实。\n"
+                    "- 标有「（存在冲突）」的条目说明有多个未确认的说法并存：默认采用与本次输入一致的，"
+                    "必要时向用户说明存在不同说法。\n"
+                    "- 只引用与本次问题相关的内容，不要罗列全部记忆。\n\n"
+                    f"{block}\n"
+                    "</memory-context>\n\n"
+                    f"{prompt}"
+                )
+                ctx.emit_log("info", f"已注入 {len(memories)} 条长期记忆")
 
         # 图片地址归一化：拍平嵌套数组、去空去重、最多 MAX_IMAGES 张。
         # 超过上限不报错（用户多半是把数组整个拖进来的），但要说清丢了几张
@@ -860,11 +915,24 @@ class LlmExecutor(NodeExecutor):
         # 注意：下面各条厂商链路（通用 OpenAI 兼容 / dashscope / zhipu / volces）在
         # **非流式**时也会拿完整文本调一次 emit_delta，所以这里不需要再补一次兜底 ——
         # 关掉「流式输出」只是变成「一次性推完整文本」。
-        reply_to_user = ctx.get("reply_to_user") is True
+        # 「最终结果」是分支级的输出语义：条件分支各自标记一个最终 LLM，
+        # 运行时只执行命中的那条，所以不需要调用方预先知道节点 id。
+        is_result = ctx.get("is_result") is True
+
+        # 思考过程：默认透出（可被节点 show_reasoning=false 关闭）。
+        # 与正文分流：answer 通道只发正文，思考走独立的 reasoning 事件。
+        show_reasoning = ctx.get("show_reasoning") is not False
+        reasoning_parts: list[str] = []
+
+        def _emit_reasoning(chunk: str) -> None:
+            if not show_reasoning:
+                return
+            reasoning_parts.append(chunk)
+            ctx.emit_event("reasoning", {"chunk": chunk})
 
         def _emit_delta(text_chunk: str) -> None:
             ctx.emit_delta(text_chunk)  # 画布节点卡片（调试用）
-            if reply_to_user:
+            if is_result:
                 # emit_event 由引擎补上 run_id / node_id，多个 LLM 节点时调用方可据此区分
                 ctx.emit_event("answer", {"chunk": text_chunk})
 
@@ -876,6 +944,7 @@ class LlmExecutor(NodeExecutor):
             timeout=timeout,
             stream=want_stream,
             emit_delta=_emit_delta,
+            emit_reasoning=_emit_reasoning,
         )
 
         metadata: dict[str, Any] = {
@@ -883,9 +952,12 @@ class LlmExecutor(NodeExecutor):
             "model": cfg.model,
             "provider": cfg.provider,
             "stream": want_stream,
-            "reply_to_user": reply_to_user,
+            "is_result": is_result,
             "temperature": temperature,
         }
+        reasoning_text = "".join(reasoning_parts)
+        if reasoning_text:
+            metadata["reasoning_chars"] = len(reasoning_text)
         if image_parts:
             # 只记元信息：metadata 是 JSON 落库字段，把 base64 塞进去会让单行涨到
             # 几 MB，运行记录表与诊断接口一起变慢（缩略图走单独取流端点）
@@ -902,6 +974,7 @@ class LlmExecutor(NodeExecutor):
         return NodeExecutionResult(
             outputs={
                 "text": text,
+                "reasoning_content": reasoning_text,
                 "model": cfg.model,
                 "finish_reason": finish_reason or "",
                 "usage": usage.to_dict(),

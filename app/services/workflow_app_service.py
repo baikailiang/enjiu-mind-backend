@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
+import re
 import secrets
 from dataclasses import dataclass, field
 from typing import Any, Optional, Protocol
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.core.config import settings
 from app.core.workflow_engine import WorkflowDSLError, parse_graph
@@ -21,15 +23,27 @@ from app.db.session import SessionLocal
 from app.models.dingtalk_channel import WfAppDingTalkChannel, WfDingTalkMessage
 from app.models.feishu_channel import WfAppFeishuChannel, WfFeishuMessage
 from app.models.user import User
-from app.models.workflow import WfWorkflowRun, WfWorkflowVersion
+from app.models.workflow import WfNodeExecution, WfWorkflowRun, WfWorkflowVersion
 from app.models.workflow_app import WfWorkflowApp
+from app.models.workflow_conversation import WfAppConversationTurn
 from app.services import workflow_input_service as assets
 from app.services import workflow_conversation_service as conversation_service
+from app.services import workflow_memory_service as memory_service
 from app.services import workflow_service as svc
+from app.services.workflow_app_asset_service import release_replaced_asset
 
 _APP_INPUT_TYPES = {"string", "number", "object", "document", "image"}
 _MANAGE_ROLES = {"owner", "admin"}
 _FILE_INPUT_TYPES = {"document", "image"}
+
+
+@dataclass(frozen=True)
+class StreamCandidate:
+    """一个可输出给用户的 LLM 节点。"""
+
+    id: str
+    title: str
+    stream: bool
 
 
 @dataclass(frozen=True)
@@ -43,12 +57,22 @@ class InvokePlan:
     inputs: dict[str, Any]
     mode: str
     stream_node_id: Optional[str] = None
+    #: 本次运行可能命中的最终节点。调用方不指定 stream_node_id 时，
+    #: 流式消费者在运行时锁定实际执行的那个。
+    stream_candidates: list[dict[str, str]] = field(default_factory=list)
     #: 运行触发方式：API 用 api，钉钉通道用 dingtalk，飞书通道用 feishu。
     trigger: str = "api"
     #: 会话记忆：由应用/通道层加载后传入；不写入 run.inputs。
     conversation_id: Optional[int] = None
     conversation_history: list[dict[str, Any]] = field(default_factory=list)
     conversation_user_text: str = ""
+    #: 对外稳定记录 ID（MaxKB chat_record_id 等价物）；re_chat 复用。
+    record_uid: Optional[str] = None
+    #: 公开调用的客户端标识（IP），用于每客户端日限额与反馈归属。
+    client_key: Optional[str] = None
+    #: re_chat：被重跑的旧轮次不进入历史，成功后覆盖而不是新增。
+    exclude_turn_id: Optional[int] = None
+    replace_turn_id: Optional[int] = None
     #: 应用当日运行上限；权威判定由 runner 在启动临界区内完成，0 表示不限制。
     daily_run_limit: int = 0
 
@@ -110,6 +134,14 @@ def create_app(
     icon: Optional[str] = None,
 ) -> WfWorkflowApp:
     wf, version = _published_version(db, tenant_id, workflow_id)
+    existing = db.scalar(
+        select(WfWorkflowApp).where(
+            WfWorkflowApp.tenant_id == int(tenant_id),
+            WfWorkflowApp.workflow_id == int(workflow_id),
+        )
+    )
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="该工作流已创建过智能体，不能重复创建")
     app = WfWorkflowApp(
         tenant_id=int(tenant_id),
         workflow_id=int(workflow_id),
@@ -166,6 +198,31 @@ def update_app(
     run_as_user_id: Optional[int] = None,
     daily_run_limit: Optional[int] = None,
     refresh_version: bool = False,
+    prologue: Optional[str] = None,
+    theme_color: Optional[str] = None,
+    logo_url: Optional[str] = None,
+    background_url: Optional[str] = None,
+    user_avatar_url: Optional[str] = None,
+    assistant_avatar_url: Optional[str] = None,
+    disclaimer_text: Optional[str] = None,
+    show_source: Optional[bool] = None,
+    show_history: Optional[bool] = None,
+    show_reasoning: Optional[bool] = None,
+    header_text_color: Optional[str] = None,
+    locale: Optional[str] = None,
+    show_user_avatar: Optional[bool] = None,
+    show_assistant_avatar: Optional[bool] = None,
+    float_icon_url: Optional[str] = None,
+    float_position: Optional[dict[str, Any]] = None,
+    float_draggable: Optional[bool] = None,
+    show_execution_detail: Optional[bool] = None,
+    guide_image_url: Optional[str] = None,
+    show_guide_image: Optional[bool] = None,
+    allow_share_conversation: Optional[bool] = None,
+    access_code: Optional[str] = None,
+    whitelist_enabled: Optional[bool] = None,
+    whitelist: Optional[list[str]] = None,
+    client_daily_limit: Optional[int] = None,
 ) -> WfWorkflowApp:
     app = get_app(db, tenant_id, app_id)
     if refresh_version:
@@ -187,9 +244,154 @@ def update_app(
         app.run_as_user_id = int(user.id)
     if daily_run_limit is not None:
         app.daily_run_limit = int(daily_run_limit or 0)
+    if prologue is not None:
+        app.prologue = str(prologue)[:2000]
+    if theme_color is not None:
+        app.theme_color = str(theme_color)[:32]
+    if logo_url is not None:
+        old = str(app.logo_url or "")
+        app.logo_url = str(logo_url)[:512]
+        release_replaced_asset(old, app.logo_url)
+    if background_url is not None:
+        old = str(app.background_url or "")
+        app.background_url = str(background_url)[:512]
+        release_replaced_asset(old, app.background_url)
+    if user_avatar_url is not None:
+        old = str(app.user_avatar_url or "")
+        app.user_avatar_url = str(user_avatar_url)[:512]
+        release_replaced_asset(old, app.user_avatar_url)
+    if assistant_avatar_url is not None:
+        old = str(app.assistant_avatar_url or "")
+        app.assistant_avatar_url = str(assistant_avatar_url)[:512]
+        release_replaced_asset(old, app.assistant_avatar_url)
+    if disclaimer_text is not None:
+        app.disclaimer_text = str(disclaimer_text)[:1000]
+    if show_source is not None:
+        app.show_source = bool(show_source)
+    if show_history is not None:
+        app.show_history = bool(show_history)
+    if show_reasoning is not None:
+        app.show_reasoning = bool(show_reasoning)
+    if header_text_color is not None:
+        app.header_text_color = normalize_color(header_text_color, "头部标题字体颜色")
+    if locale is not None:
+        app.locale = str(locale)
+    if show_user_avatar is not None:
+        app.show_user_avatar = bool(show_user_avatar)
+    if show_assistant_avatar is not None:
+        app.show_assistant_avatar = bool(show_assistant_avatar)
+    for field_name, value in (
+        ("float_icon_url", float_icon_url),
+        ("guide_image_url", guide_image_url),
+    ):
+        if value is not None:
+            old = str(getattr(app, field_name) or "")
+            new = str(value)[:512]
+            setattr(app, field_name, new)
+            release_replaced_asset(old, new)
+    if float_position is not None:
+        app.float_position_json = json.dumps(
+            normalize_float_position(float_position), ensure_ascii=False
+        )
+    if float_draggable is not None:
+        app.float_draggable = bool(float_draggable)
+    if show_execution_detail is not None:
+        app.show_execution_detail = bool(show_execution_detail)
+    if show_guide_image is not None:
+        app.show_guide_image = bool(show_guide_image)
+    if allow_share_conversation is not None:
+        app.allow_share_conversation = bool(allow_share_conversation)
+    if access_code is not None:
+        code = str(access_code).strip()
+        app.access_code_plain = code[:64] or None
+        app.access_code_hash = (
+            hashlib.sha256(code.encode("utf-8")).hexdigest() if code else None
+        )
+    if whitelist_enabled is not None:
+        app.whitelist_enabled = bool(whitelist_enabled)
+    if whitelist is not None:
+        app.whitelist_json = json.dumps(normalize_whitelist(whitelist), ensure_ascii=False)
+    if client_daily_limit is not None:
+        app.client_daily_limit = int(client_daily_limit or 0)
     db.commit()
     db.refresh(app)
     return app
+
+
+_HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def normalize_color(value: str, label: str) -> str:
+    """主题色/标题色只接受 #RGB 或 #RRGGBB，空串表示跟随默认。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not _HEX_COLOR.match(text):
+        raise HTTPException(status_code=400, detail=f"{label}必须是 #RRGGBB 格式")
+    return text.lower()
+
+
+def normalize_float_position(value: dict[str, Any]) -> dict[str, Any]:
+    """浮窗位置：左右/上下 + 0-500px 偏移；非法方向直接 400。"""
+    raw = value if isinstance(value, dict) else {}
+    side = str(raw.get("side") or "right").strip().lower()
+    vside = str(raw.get("vside") or "bottom").strip().lower()
+    if side not in ("left", "right"):
+        raise HTTPException(status_code=400, detail="浮窗水平位置只能是 left 或 right")
+    if vside not in ("top", "bottom"):
+        raise HTTPException(status_code=400, detail="浮窗垂直位置只能是 top 或 bottom")
+
+    def _offset(raw_value: Any, default: int) -> int:
+        try:
+            number = int(raw_value)
+        except (TypeError, ValueError):
+            return default
+        return max(0, min(500, number))
+
+    return {
+        "side": side,
+        "offsetX": _offset(raw.get("offsetX"), 24),
+        "vside": vside,
+        "offsetY": _offset(raw.get("offsetY"), 24),
+    }
+
+
+def app_float_position(app) -> dict[str, Any]:
+    """读取应用的浮窗位置（脏数据回落到默认），供公开输出使用。"""
+    try:
+        value = json.loads(app.float_position_json or "{}")
+    except (TypeError, ValueError):
+        value = {}
+    if not isinstance(value, dict):
+        value = {}
+    try:
+        return normalize_float_position(value)
+    except HTTPException:
+        return normalize_float_position({})
+
+
+def normalize_whitelist(items: list[str]) -> list[str]:
+    """校验并归一 IP/CIDR 白名单；非法条目直接 400。"""
+    import ipaddress
+
+    result: list[str] = []
+    for raw in items or []:
+        value = str(raw or "").strip()
+        if not value:
+            continue
+        try:
+            result.append(str(ipaddress.ip_network(value, strict=False)))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"白名单条目不是合法 IP/CIDR：{value}") from exc
+    return list(dict.fromkeys(result))
+
+
+def app_whitelist(app) -> list[str]:
+    try:
+        value = json.loads(app.whitelist_json or "[]")
+    except (TypeError, ValueError):
+        return []
+    return [str(item) for item in value] if isinstance(value, list) else []
 
 
 def delete_app(db, *, tenant_id: int, app_id: int) -> None:
@@ -371,68 +573,150 @@ def validate_inputs(fields: list[dict[str, Any]], inputs: dict[str, Any]) -> Non
             raise HTTPException(status_code=400, detail=f"缺少必填输入：{name}")
 
 
-def _stream_nodes_from_graph(graph_dsl: dict[str, Any]) -> list[dict[str, str]]:
-    """可做真流式输出的 LLM 节点：同时开启回复用户和流式生成。"""
+#: 这些节点的出口不确定（条件/多路分类/循环），其下游未必执行。
+_BRANCH_NODE_TYPES = {"if_else", "classifier", "iteration"}
+_REF_PATTERN = re.compile(r"\{\{#([^#{}]+)#\}\}")
+
+
+def referenced_start_inputs(graph_dsl: dict[str, Any]) -> set[str]:
+    """收集「必然执行」的节点对开始节点参数的引用。
+
+    只统计从开始节点出发、不跨过分支节点就能走到的节点：仅在某个分支里用到的
+    参数不参与必填校验，避免把「某条分支才需要」的可选参数误判成必填。
+    """
+    nodes = [n for n in (graph_dsl.get("nodes") or []) if isinstance(n, dict)]
+    start = next((n for n in nodes if n.get("type") == "start"), None)
+    if start is None:
+        return set()
+    start_id = str(start.get("id") or "")
+    if not start_id:
+        return set()
+
+    by_id = {str(n.get("id")): n for n in nodes}
+    adjacency: dict[str, list[str]] = {}
+    for edge in graph_dsl.get("edges") or []:
+        if not isinstance(edge, dict):
+            continue
+        source = str(edge.get("source") or "")
+        target = str(edge.get("target") or "")
+        if source and target:
+            adjacency.setdefault(source, []).append(target)
+
+    visited: set[str] = {start_id}
+    stack = [start_id]
+    names: set[str] = set()
+    while stack:
+        node_id = stack.pop()
+        if node_id != start_id:
+            node = by_id.get(node_id) or {}
+            text = json.dumps(node.get("data") or {}, ensure_ascii=False)
+            for ref in _REF_PATTERN.findall(text):
+                owner, _, path = ref.partition(".")
+                if owner == start_id and path:
+                    names.add(path.split(".")[0])
+            if str(node.get("type") or "") in _BRANCH_NODE_TYPES:
+                continue
+        for target in adjacency.get(node_id, []):
+            if target not in visited:
+                visited.add(target)
+                stack.append(target)
+    return names
+
+
+def validate_referenced_inputs(
+    fields: list[dict[str, Any]],
+    inputs: dict[str, Any],
+    referenced: set[str],
+) -> None:
+    """被必然执行路径引用的参数必须传值，否则运行时一定会报变量不存在。"""
+    for field in fields:
+        name = str(field.get("name") or "")
+        if not name or name not in referenced:
+            continue
+        if field.get("required") or field.get("default") is not None:
+            continue
+        value = inputs.get(name)
+        if value is None or value == [] or (
+            isinstance(value, str) and not value.strip()
+        ):
+            raise HTTPException(status_code=400, detail=f"缺少必填输入：{name}")
+
+
+def _stream_candidates_from_graph(
+    graph_dsl: dict[str, Any],
+) -> list[StreamCandidate]:
+    """解析可能输出给用户的最终节点。
+
+    ``is_result`` 是唯一判定依据；条件分支各自标记一个，运行时按实际执行分支
+    自动选择，因此允许图里同时存在多个候选。
+    """
     try:
         graph = parse_graph(graph_dsl, require_node_config=False)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=409, detail=f"应用工作流图不可用：{exc}") from exc
-    nodes: list[dict[str, str]] = []
-    for node in graph.nodes.values():
-        if node.type != "llm":
-            continue
-        data = node.data or {}
-        if data.get("reply_to_user") is True and data.get("stream", True) is not False:
-            nodes.append(
-                {
-                    "id": node.id,
-                    "title": str(getattr(node, "title", "") or node.id)[:128],
-                }
-            )
-    return nodes
+
+    return [
+        StreamCandidate(
+            id=node.id,
+            title=str(getattr(node, "title", "") or node.id)[:128],
+            stream=(node.data or {}).get("stream", True) is not False,
+        )
+        for node in graph.nodes.values()
+        if node.type == "llm" and (node.data or {}).get("is_result") is True
+    ]
 
 
 def stream_nodes(db, app: WfWorkflowApp) -> list[dict[str, str]]:
-    return _stream_nodes_from_graph(_app_version_graph(db, app))
-
-
-def _stream_node_ids(graph_dsl: dict[str, Any]) -> list[str]:
-    return [item["id"] for item in _stream_nodes_from_graph(graph_dsl)]
+    candidates = _stream_candidates_from_graph(_app_version_graph(db, app))
+    return [
+        {"id": item.id, "title": item.title}
+        for item in candidates
+        if item.stream
+    ]
 
 
 def _resolve_invoke_mode(
     graph_dsl: dict[str, Any],
     mode: str,
     stream_node_id: Optional[str],
-) -> tuple[str, Optional[str]]:
+) -> tuple[str, Optional[str], list[dict[str, str]]]:
+    """返回 (运行模式, 固定节点, 全部候选节点)。"""
     if mode not in ("auto", "json", "stream"):
         raise HTTPException(status_code=400, detail="mode 只能是 auto、json 或 stream")
-    eligible = _stream_node_ids(graph_dsl)
+
+    candidates = _stream_candidates_from_graph(graph_dsl)
+    streamable = [item for item in candidates if item.stream]
+    streamable_ids = {item.id for item in streamable}
+    candidates_payload = [
+        {"id": item.id, "title": item.title} for item in candidates
+    ]
+
     if stream_node_id:
-        if stream_node_id not in eligible:
+        if stream_node_id not in streamable_ids:
             raise HTTPException(
                 status_code=400,
-                detail="stream_node_id 必须是同时开启「输出给最终用户」和「流式输出」的 LLM 节点",
+                detail="stream_node_id 必须是开启「最终结果」和「流式输出」的 LLM 节点",
             )
-        return "stream", stream_node_id
+        return "stream", stream_node_id, candidates_payload
+
     if mode == "json":
-        return "json", None
+        return "json", None, candidates_payload
+
     if mode == "stream":
-        if not eligible:
+        if not streamable:
             raise HTTPException(
                 status_code=400,
-                detail="工作流没有可流式输出的 LLM 节点（需要同时开启「输出给最终用户」和「流式输出」）",
+                detail=(
+                    "工作流没有开启流式输出的最终结果节点"
+                    "（需要 LLM 节点开启「最终结果」和「流式输出」）"
+                ),
             )
-        if len(eligible) > 1:
-            raise HTTPException(
-                status_code=400,
-                detail="工作流有多个可流式输出节点，请通过 stream_node_id 指定一个",
-            )
-        return "stream", eligible[0]
-    # auto：只有一个明确目标才流式；多个目标时降级为 JSON，避免内容交错
-    if len(eligible) == 1:
-        return "stream", eligible[0]
-    return "json", None
+        return "stream", None, candidates_payload
+
+    # auto：有开启流式输出的最终节点就走 SSE，否则 JSON。
+    if not streamable:
+        return "json", None, candidates_payload
+    return "stream", None, candidates_payload
 
 
 def _invoke_total_bytes_limit() -> int:
@@ -470,7 +754,7 @@ async def _store_invoke_files(
         if not parts:
             continue
         kind = file_fields[name]
-        max_count = 1 if kind == "document" else 4
+        max_count = 10 if kind == "document" else 4
         if len(parts) > max_count:
             raise HTTPException(
                 status_code=400,
@@ -522,6 +806,10 @@ async def prepare_public_invoke(
     mode: str = "auto",
     stream_node_id: Optional[str] = None,
     conversation_key: Optional[str] = None,
+    exclude_turn_id: Optional[int] = None,
+    record_uid: Optional[str] = None,
+    replace_turn_id: Optional[int] = None,
+    client_key: Optional[str] = None,
 ) -> InvokePlan:
     """校验应用、配额、输入与文件，并解析本次调用应是 JSON 还是 SSE。"""
     app = get_app_by_token(db, token)
@@ -531,7 +819,9 @@ async def prepare_public_invoke(
     graph_dsl = _app_version_graph(db, app)
     fields = input_fields(db, app)
     execution_user_id = _execution_user_id(db, app)
-    resolved_mode, target = _resolve_invoke_mode(graph_dsl, mode, stream_node_id)
+    resolved_mode, target, stream_candidates = _resolve_invoke_mode(
+        graph_dsl, mode, stream_node_id
+    )
 
     clean_inputs = dict(inputs)
     file_fields = {
@@ -559,11 +849,16 @@ async def prepare_public_invoke(
             )
         )
     validate_inputs(fields, clean_inputs)
+    validate_referenced_inputs(
+        fields, clean_inputs, referenced_start_inputs(graph_dsl)
+    )
     conversation_id = None
     history: list[dict[str, Any]] = []
     user_text = conversation_service.conversation_user_text(clean_inputs, fields)
-    turn_limit = conversation_service.conversation_turn_limit(graph_dsl)
-    if conversation_key and turn_limit is not None:
+    use_history = conversation_service.workflow_uses_history(graph_dsl)
+    if conversation_key:
+        # 会话在“有稳定 conversation 标识”时始终创建：即使没有 LLM 节点不读历史，
+        # 轮次与对外记录（MaxKB 兼容层的 chat_record_id）也要落库。
         conversation = conversation_service.get_or_create_conversation(
             db,
             tenant_id=int(app.tenant_id),
@@ -575,9 +870,11 @@ async def prepare_public_invoke(
             ),
         )
         conversation_id = int(conversation.id)
-        history = conversation_service.load_history(
-            db, conversation_id, max_turns=turn_limit
-        )
+        if use_history:
+            history = conversation_service.load_history(
+                db, conversation_id, max_turns=conversation_service.history_turn_limit(),
+                exclude_turn_id=exclude_turn_id,
+            )
     return InvokePlan(
         tenant_id=int(app.tenant_id),
         workflow_id=int(app.workflow_id),
@@ -588,9 +885,13 @@ async def prepare_public_invoke(
         inputs=clean_inputs,
         mode=resolved_mode,
         stream_node_id=target,
+        stream_candidates=stream_candidates,
         conversation_id=conversation_id,
         conversation_history=history,
         conversation_user_text=user_text,
+        record_uid=record_uid,
+        replace_turn_id=replace_turn_id,
+        client_key=client_key,
         daily_run_limit=int(app.daily_run_limit or 0),
     )
 
@@ -607,6 +908,7 @@ def prepare_channel_invoke(
     conversation_key: Optional[str] = None,
     conversation_channel: str = "app",
     conversation_user_text: Optional[str] = None,
+    exclude_turn_id: Optional[int] = None,
 ) -> InvokePlan:
     """把渠道文本/图片/文件映射到应用固定版本的输入。"""
     if not channel.is_enabled:
@@ -667,13 +969,23 @@ def prepare_channel_invoke(
     if missing_message:
         raise HTTPException(status_code=400, detail=missing_message)
 
-    eligible = _stream_node_ids(graph_dsl)
-    target = eligible[0] if (stream_updates and eligible) else None
+    candidates = _stream_candidates_from_graph(graph_dsl)
+    streamable = [item for item in candidates if item.stream]
+    stream_candidates = [
+        {"id": item.id, "title": item.title} for item in candidates
+    ]
+    if stream_updates and streamable:
+        resolved_mode = "stream"
+        # 渠道 worker 在运行时按实际执行分支绑定，不固定节点。
+        target = None
+    else:
+        resolved_mode = "json"
+        target = None
     conversation_id = None
     history: list[dict[str, Any]] = []
     user_text = str(conversation_user_text or text_value or "").strip()
-    turn_limit = conversation_service.conversation_turn_limit(graph_dsl)
-    if conversation_key and turn_limit is not None:
+    use_history = conversation_service.workflow_uses_history(graph_dsl)
+    if conversation_key and use_history:
         conversation = conversation_service.get_or_create_conversation(
             db,
             tenant_id=int(app.tenant_id),
@@ -686,7 +998,8 @@ def prepare_channel_invoke(
         )
         conversation_id = int(conversation.id)
         history = conversation_service.load_history(
-            db, conversation_id, max_turns=turn_limit
+            db, conversation_id, max_turns=conversation_service.history_turn_limit(),
+            exclude_turn_id=exclude_turn_id,
         )
     return InvokePlan(
         tenant_id=int(app.tenant_id),
@@ -696,8 +1009,9 @@ def prepare_channel_invoke(
         user_id=_execution_user_id(db, app),
         graph_dsl=graph_dsl,
         inputs=inputs,
-        mode="stream" if target else "json",
+        mode=resolved_mode,
         stream_node_id=target,
+        stream_candidates=stream_candidates,
         trigger=trigger,
         conversation_id=conversation_id,
         conversation_history=history,
@@ -741,6 +1055,13 @@ def store_channel_media(
 
 
 async def start_invoke_run(plan: InvokePlan) -> wf_runner.ActiveRun:
+    # 长期记忆无开关：配置了 agent-engine 就召回，未配置/失败时返回空列表。
+    long_memory = await memory_service.recall(
+        plan.tenant_id,
+        plan.user_id,
+        memory_service.query_from_inputs(plan.inputs),
+        task_id=f"workflow:{plan.workflow_id}",
+    )
     try:
         return await wf_runner.start_run(
             graph_dsl=plan.graph_dsl,
@@ -755,7 +1076,9 @@ async def start_invoke_run(plan: InvokePlan) -> wf_runner.ActiveRun:
             stream=plan.mode == "stream",
             conversation_id=plan.conversation_id,
             conversation_history=plan.conversation_history,
+            long_memory=long_memory,
             daily_run_limit=plan.daily_run_limit,
+            client_key=plan.client_key,
         )
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
@@ -781,7 +1104,330 @@ def load_run_payload(
         or int(run.app_id or 0) != int(app_id)
     ):
         raise HTTPException(status_code=404, detail="运行记录不存在")
-    return app_run_payload(run)
+    payload = app_run_payload(run)
+    # 公开结果里附带知识来源与思考过程：分享页/嵌入页可直接展示，第三方 API 也可用。
+    # 附加信息读取失败不能影响运行结果本身。
+    try:
+        payload["knowledge_sources"] = load_run_knowledge_sources(
+            db, tenant_id=int(tenant_id), app_id=int(app_id), run_id=int(run_id)
+        )
+    except Exception:  # noqa: BLE001
+        payload["knowledge_sources"] = []
+    try:
+        payload["reasoning_content"] = load_run_reasoning(
+            db, tenant_id=int(tenant_id), run_id=int(run_id)
+        )
+    except Exception:  # noqa: BLE001
+        payload["reasoning_content"] = ""
+    try:
+        turn = db.scalar(
+            select(WfAppConversationTurn).where(
+                WfAppConversationTurn.tenant_id == int(tenant_id),
+                WfAppConversationTurn.app_id == int(app_id),
+                WfAppConversationTurn.run_id == int(run_id),
+            )
+        )
+        if turn is not None:
+            payload["record_id"] = str(turn.record_uid or turn.id)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        app_row = db.get(WfWorkflowApp, int(app_id))
+        payload["execution_steps"] = (
+            load_run_execution_steps(db, tenant_id=int(tenant_id), run_id=int(run_id))
+            if app_row is not None and bool(app_row.show_execution_detail)
+            else []
+        )
+    except Exception:  # noqa: BLE001
+        payload["execution_steps"] = []
+    return payload
+
+
+def load_run_execution_steps(
+    db, *, tenant_id: int, run_id: int, limit: int = 50
+) -> list[dict[str, Any]]:
+    """执行的节点概览：只给标题/类型/状态/耗时，不含节点 ID、配置和输出。
+
+    分享页的「执行详情」用这个渲染；内部排错仍走管理端的运行详情。
+    """
+    rows = db.execute(
+        select(
+            WfNodeExecution.title,
+            WfNodeExecution.node_type,
+            WfNodeExecution.status,
+            WfNodeExecution.elapsed_time,
+        )
+        .where(
+            WfNodeExecution.tenant_id == int(tenant_id),
+            WfNodeExecution.run_id == int(run_id),
+        )
+        .order_by(WfNodeExecution.sequence, WfNodeExecution.id)
+        .limit(max(1, int(limit)))
+    ).all()
+    steps: list[dict[str, Any]] = []
+    for title, node_type, status, elapsed in rows:
+        steps.append(
+            {
+                "title": str(title or node_type or ""),
+                "node_type": str(node_type or ""),
+                "status": str(status or ""),
+                "elapsed_ms": int(round(float(elapsed or 0) * 1000)),
+            }
+        )
+    return steps
+
+
+def load_run_usage(
+    db, *, tenant_id: int, run_id: int
+) -> dict[str, int]:
+    """汇总一次运行的 token（供 MaxKB 兼容层的 usage 字段）。"""
+    row = db.execute(
+        select(
+            func.coalesce(func.sum(WfNodeExecution.prompt_tokens), 0),
+            func.coalesce(func.sum(WfNodeExecution.completion_tokens), 0),
+        ).where(
+            WfNodeExecution.tenant_id == int(tenant_id),
+            WfNodeExecution.run_id == int(run_id),
+        )
+    ).one()
+    prompt = int(row[0] or 0)
+    completion = int(row[1] or 0)
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": prompt + completion,
+    }
+
+
+#: enjiu 节点类型 -> MaxKB 节点类型（响应/详情里的命名对齐）。
+MAXKB_NODE_TYPES = {
+    "start": "start-node",
+    "end": "end-node",
+    "llm": "ai-chat-node",
+    "knowledge_retrieval": "search-knowledge-node",
+    "code": "tool-lib-node",
+    "answer": "reply-node",
+    "if_else": "condition-node",
+    "document_extractor": "document-extract-node",
+    "iteration": "loop-node",
+    "parameter_extractor": "parameter-extraction-node",
+    "http_request": "http-node",
+}
+
+_EXEC_STATUS = {"succeeded": 200, "failed": 500, "stopped": 500, "skipped": 201, "running": 201}
+
+
+def load_run_reasoning(db, *, tenant_id: int, run_id: int) -> str:
+    """取本次运行的思考过程（MaxKB 的 reasoning_content 等价物）。"""
+    rows = db.scalars(
+        select(WfNodeExecution)
+        .where(
+            WfNodeExecution.tenant_id == int(tenant_id),
+            WfNodeExecution.run_id == int(run_id),
+            WfNodeExecution.status == "succeeded",
+            WfNodeExecution.node_type.in_(("llm", "answer", "code", "end")),
+        )
+        .order_by(WfNodeExecution.sequence.desc())
+        .limit(5)
+    ).all()
+    for row in rows:
+        outputs = row.outputs if isinstance(row.outputs, dict) else {}
+        reasoning = outputs.get("reasoning_content")
+        if isinstance(reasoning, str) and reasoning.strip():
+            return reasoning
+    return ""
+
+
+def load_run_record(
+    db,
+    *,
+    tenant_id: int,
+    app_id: int,
+    turn,
+    chat_id: str,
+) -> dict[str, Any]:
+    """把一轮问答组装成 MaxKB 历史记录结构（含知识来源与执行详情）。"""
+    run = db.get(WfWorkflowRun, int(turn.run_id))
+    if run is None or int(run.tenant_id) != int(tenant_id) or int(run.app_id or 0) != int(app_id):
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    record_uid = str(turn.record_uid or turn.id)
+    execs = list(
+        db.scalars(
+            select(WfNodeExecution)
+            .where(
+                WfNodeExecution.tenant_id == int(tenant_id),
+                WfNodeExecution.run_id == int(run.id),
+            )
+            .order_by(WfNodeExecution.sequence, WfNodeExecution.id)
+        ).all()
+    )
+    usage = load_run_usage(db, tenant_id=tenant_id, run_id=run.id)
+
+    paragraph_list: list[dict[str, Any]] = []
+    kb_ids: set[Any] = set()
+    for row in execs:
+        if row.node_type != "knowledge_retrieval" or str(row.status or "") != "succeeded":
+            continue
+        outputs = row.outputs if isinstance(row.outputs, dict) else {}
+        hits = outputs.get("results") if isinstance(outputs.get("results"), list) else []
+        for index, hit in enumerate(hits):
+            if not isinstance(hit, dict) or not str(hit.get("text") or "").strip():
+                continue
+            kb_id = hit.get("kb_id")
+            if kb_id is not None:
+                kb_ids.add(kb_id)
+            paragraph_list.append({
+                "id": f"{record_uid}:{row.node_id}:{index}",
+                "title": str(hit.get("filename") or hit.get("title") or ""),
+                "content": str(hit.get("text") or ""),
+                "score": hit.get("score"),
+                "knowledge_id": kb_id,
+                "document_id": hit.get("document_id"),
+                "document_name": str(hit.get("filename") or ""),
+                "hit_handling_method": "directly_return",
+                "directly_return": "",
+                "is_hit_handling_method": False,
+            })
+
+    kb_names: dict[Any, str] = {}
+    if kb_ids:
+        from app.models.knowledge import KnowledgeBase
+
+        kb_names = {
+            kb.id: str(kb.name or "")
+            for kb in db.scalars(select(KnowledgeBase).where(KnowledgeBase.id.in_(list(kb_ids)))).all()
+        }
+        for item in paragraph_list:
+            if item.get("knowledge_id") in kb_names:
+                item["knowledge_name"] = kb_names[item["knowledge_id"]]
+    knowledge_list = [
+        {"id": kb_id, "knowledge_name": kb_names.get(kb_id, ""), "knowledge_type": "base"}
+        for kb_id in kb_ids
+    ]
+
+    execution_details = []
+    for row in execs:
+        details = {
+            "name": row.title or row.node_id,
+            "type": MAXKB_NODE_TYPES.get(row.node_type, row.node_type),
+            "status": _EXEC_STATUS.get(str(row.status or ""), 201),
+            "run_time": float(row.elapsed_time or 0),
+            "index": int(row.sequence or 0),
+            "message_tokens": int(row.prompt_tokens or 0),
+            "answer_tokens": int(row.completion_tokens or 0),
+            "enableException": False,
+        }
+        if str(row.status or "") == "failed":
+            details["err_message"] = str(row.error_message or "")[:500]
+        execution_details.append(details)
+
+    index = int(
+        db.scalar(
+            select(func.count())
+            .select_from(WfAppConversationTurn)
+            .where(
+                WfAppConversationTurn.conversation_id == int(turn.conversation_id),
+                WfAppConversationTurn.id <= int(turn.id),
+            )
+        )
+        or 1
+    )
+    answer_node = next(
+        (row for row in reversed(execs) if str(row.status or "") == "succeeded" and row.node_type in ("llm", "answer", "code", "end")),
+        None,
+    )
+    real_node_id = str(answer_node.node_id) if answer_node is not None else ""
+    answer_text = str(turn.assistant_content or "")
+    answer_outputs = answer_node.outputs if (answer_node is not None and isinstance(answer_node.outputs, dict)) else {}
+    answer_reasoning = str(answer_outputs.get("reasoning_content") or "")
+    if not answer_reasoning:
+        # 结束节点本身不产出思考：回溯实际产出思考的 LLM 节点。
+        for row in reversed(execs):
+            outputs = row.outputs if isinstance(row.outputs, dict) else {}
+            reasoning = outputs.get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning.strip():
+                answer_reasoning = reasoning
+                break
+    return {
+        "id": record_uid,
+        "chat_id": str(chat_id),
+        "vote_status": None,
+        "vote_reason": None,
+        "vote_other_content": None,
+        "problem_text": str(turn.user_content or ""),
+        "answer_text": answer_text,
+        "message_tokens": usage["prompt_tokens"],
+        "answer_tokens": usage["completion_tokens"],
+        "const": None,
+        "improve_paragraph_id_list": [],
+        "run_time": float(run.elapsed_time or 0),
+        "index": index,
+        "answer_text_list": [{
+            "view_type": MAXKB_NODE_TYPES.get((answer_node.node_type if answer_node else ""), "ai-chat-node"),
+            "content": answer_text,
+            "runtime_node_id": f"{record_uid}:{real_node_id}",
+            "chat_record_id": record_uid,
+            "child_node": {},
+            "real_node_id": real_node_id,
+            "reasoning_content": answer_reasoning,
+        }],
+        "create_time": turn.created_at.isoformat() if turn.created_at else "",
+        "update_time": turn.created_at.isoformat() if turn.created_at else "",
+        "padding_problem_text": None,
+        "knowledge_list": knowledge_list,
+        "paragraph_list": paragraph_list,
+        "execution_details": execution_details,
+    }
+
+
+def load_run_knowledge_sources(
+    db,
+    *,
+    tenant_id: int,
+    app_id: int,
+    run_id: int,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """本次运行实际命中的知识片段，供公开 API/适配层返回“知识来源”。
+
+    运行记录本身只存 outputs；知识命中在节点执行表里，按 run_id 取即可，
+    不需要改引擎。
+    """
+    run = db.get(WfWorkflowRun, int(run_id))
+    if run is None or int(run.tenant_id) != int(tenant_id) or int(run.app_id or 0) != int(app_id):
+        raise HTTPException(status_code=404, detail="运行记录不存在")
+    rows = db.scalars(
+        select(WfNodeExecution)
+        .where(
+            WfNodeExecution.tenant_id == int(tenant_id),
+            WfNodeExecution.run_id == int(run_id),
+            WfNodeExecution.node_type == "knowledge_retrieval",
+        )
+        .order_by(WfNodeExecution.sequence, WfNodeExecution.id)
+    ).all()
+    sources: list[dict[str, Any]] = []
+    for row in rows:
+        if str(row.status or "") != "succeeded":
+            continue
+        outputs = row.outputs if isinstance(row.outputs, dict) else {}
+        hits = outputs.get("results") if isinstance(outputs.get("results"), list) else []
+        for hit in hits:
+            if not isinstance(hit, dict):
+                continue
+            text = str(hit.get("text") or "").strip()
+            if not text:
+                continue
+            sources.append({
+                "node_id": row.node_id,
+                "title": row.title or "",
+                "kb_id": hit.get("kb_id"),
+                "filename": str(hit.get("filename") or "")[:200],
+                "score": hit.get("score"),
+                "content": text[:1000],
+            })
+            if len(sources) >= max(1, int(limit)):
+                return sources
+    return sources
 
 
 async def run_app(
@@ -807,8 +1453,8 @@ async def run_app(
         user_text = conversation_service.conversation_user_text(inputs, fields)
         conversation_row_id = None
         history: list[dict[str, Any]] = []
-        turn_limit = conversation_service.conversation_turn_limit(graph_dsl)
-        if turn_limit is not None:
+        use_history = conversation_service.workflow_uses_history(graph_dsl)
+        if use_history:
             external_key = conversation_service.make_external_key(
                 conversation_service.CHANNEL_APP,
                 app_id,
@@ -826,10 +1472,16 @@ async def run_app(
             )
             conversation_row_id = int(conversation.id)
             history = conversation_service.load_history(
-                db, conversation_row_id, max_turns=turn_limit
+                db, conversation_row_id, max_turns=conversation_service.history_turn_limit()
             )
 
     try:
+        long_memory = await memory_service.recall(
+            tenant_id,
+            user_id,
+            memory_service.query_from_inputs(inputs),
+            task_id=f"workflow:{workflow_id}",
+        )
         handle = await wf_runner.start_run(
             graph_dsl=graph_dsl,
             inputs=inputs,
@@ -843,6 +1495,7 @@ async def run_app(
             stream=False,
             conversation_id=conversation_row_id,
             conversation_history=history,
+            long_memory=long_memory,
             daily_run_limit=daily_run_limit,
         )
         await handle.finished.wait()
@@ -855,17 +1508,22 @@ async def run_app(
 
     with SessionLocal() as db:  # type: ignore[call-arg]
         run = svc.get_run(db, tenant_id, workflow_id, handle.run_id)
-        if conversation_row_id:
-            conversation_service.record_turn_for_run(
-                db,
-                conversation_id=conversation_row_id,
-                run_id=handle.run_id,
-                user_content=user_text,
-                assistant_content=conversation_service.answer_text_from_outputs(
-                    run.outputs or {}
-                ),
-                status=run.status,
-            )
+        # 有会话写短期轮次；长期记忆无论有没有会话都沉淀（服务层未配置时自动跳过）。
+        conversation_service.record_turn_for_run(
+            db,
+            conversation_id=conversation_row_id,
+            run_id=handle.run_id,
+            user_content=user_text,
+            assistant_content=conversation_service.answer_text_from_outputs(
+                run.outputs or {}
+            ),
+            status=run.status,
+            memory_user_id=int(user_id),
+            tenant_id=int(tenant_id),
+            app_id=int(app_id),
+            workflow_id=int(workflow_id),
+            channel=conversation_service.CHANNEL_APP,
+        )
         return {
             "run_id": int(run.id),
             "status": run.status,

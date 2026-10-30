@@ -22,6 +22,11 @@ from app.models.user import User
 from app.schemas.common import Page
 from app.schemas.workflow import (
     DSLImportRequest,
+    MaxKBFetchOut,
+    MaxKBFetchRequest,
+    MaxKBMigrationImportRequest,
+    MaxKBMigrationPreviewOut,
+    MaxKBMigrationRequest,
     NodeExecutionLogOut,
     NodeExecutionOut,
     NodeTestRequest,
@@ -39,6 +44,8 @@ from app.schemas.workflow import (
     WorkflowVersionDetailOut,
     WorkflowVersionOut,
 )
+from app.services import maxkb_fetch_service as maxkb_fetch
+from app.services import maxkb_migration_service as maxkb_service
 from app.services import workflow_run_access as run_access
 from app.services import workflow_service as svc
 from app.services.workflow_service import TenantContext
@@ -159,6 +166,97 @@ def import_dsl(db: DbDep, ctx: TenantDep, user: UserDep, body: DSLImportRequest,
         description=description,
         icon=icon,
         graph_dsl=graph,
+    )
+    return WorkflowDetail.model_validate(wf)
+
+
+@router.post(
+    "/maxkb/fetch",
+    response_model=MaxKBFetchOut,
+    summary="只读拉取 MaxKB 应用快照",
+)
+def fetch_maxkb_snapshot(
+    db: DbDep,
+    ctx: TenantDep,
+    user: UserDep,
+    body: MaxKBFetchRequest,
+) -> MaxKBFetchOut:
+    """只调用 MaxKB 的登录/应用详情/工具详情 GET，不修改 MaxKB 数据。"""
+    try:
+        snapshot = maxkb_fetch.fetch_maxkb_snapshot(
+            body.app_url,
+            base_url=body.base_url,
+            username=body.username,
+            password=body.password,
+            token=body.token,
+        )
+    except maxkb_fetch.MaxKBFetchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    app = snapshot.get("data") if isinstance(snapshot.get("data"), dict) else snapshot
+    return MaxKBFetchOut(
+        app_id=str(app.get("id") or ""),
+        name=str(app.get("name") or ""),
+        snapshot=snapshot,
+    )
+
+
+@router.post(
+    "/maxkb/preview",
+    response_model=MaxKBMigrationPreviewOut,
+    summary="预览 MaxKB 应用快照转换结果",
+)
+def preview_maxkb_migration(
+    db: DbDep,
+    ctx: TenantDep,
+    user: UserDep,
+    body: MaxKBMigrationRequest,
+) -> MaxKBMigrationPreviewOut:
+    """只转换，不落库；模型和知识库留空，由用户进入编辑器后手动选择。"""
+    try:
+        result = maxkb_service.preview_maxkb_snapshot(
+            body.snapshot, body.options.model_dump()
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return MaxKBMigrationPreviewOut(
+        name=result.name,
+        description=result.description,
+        icon=result.icon,
+        graph_dsl=result.graph_dsl,
+        issues=[item.as_dict() for item in result.issues],
+        summary=result.summary,
+    )
+
+
+@router.post(
+    "/maxkb/import",
+    response_model=WorkflowDetail,
+    summary="把 MaxKB 应用快照导入为工作流草稿",
+)
+def import_maxkb_migration(
+    db: DbDep,
+    ctx: TenantDep,
+    user: UserDep,
+    body: MaxKBMigrationImportRequest,
+) -> WorkflowDetail:
+    """草稿导入，不发布、不创建应用；模型/知识库需用户后续手动配置。"""
+    try:
+        result = maxkb_service.preview_maxkb_snapshot(
+            body.snapshot, body.options.model_dump()
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if result.errors:
+        detail = "；".join(f"{item.code}: {item.message}" for item in result.errors)
+        raise HTTPException(status_code=400, detail=detail)
+    wf = svc.create_workflow(
+        db,
+        ctx.tenant_id,
+        user.id,
+        name=body.name or result.name,
+        description=body.description if body.description is not None else result.description,
+        icon=body.icon or result.icon,
+        graph_dsl=result.graph_dsl,
     )
     return WorkflowDetail.model_validate(wf)
 
@@ -500,7 +598,7 @@ def _sse_response(handle: "wf_runner.ActiveRun", request: Request) -> StreamingR
     return StreamingResponse(
         event_gen(),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        headers={"Cache-Control": "no-cache, no-transform", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 
 

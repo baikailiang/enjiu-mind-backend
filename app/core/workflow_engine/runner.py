@@ -136,6 +136,7 @@ def _db_create_run(
     app_id: Optional[int] = None,
     conversation_id: Optional[int] = None,
     daily_run_limit: Optional[int] = None,
+    client_key: Optional[str] = None,
 ) -> int:
     with SessionLocal() as db:  # type: ignore[call-arg]
         # 应用日限额的权威判定：计数与建 run 行落在同一个会话里，且整个函数
@@ -151,6 +152,7 @@ def _db_create_run(
             workflow_id=workflow_id,
             app_id=app_id,
             conversation_id=conversation_id,
+            client_key=client_key,
             workflow_version_id=workflow_version_id,
             source=source,
             trigger=trigger,
@@ -420,7 +422,9 @@ async def start_run(
     stream: bool = False,
     conversation_id: Optional[int] = None,
     conversation_history: Optional[list[dict[str, Any]]] = None,
+    long_memory: Optional[list[str]] = None,
     daily_run_limit: Optional[int] = None,
+    client_key: Optional[str] = None,
 ) -> ActiveRun:
     """创建运行记录并启动后台引擎。抛出 WorkflowDSLError 交给调用方转 400。
 
@@ -449,7 +453,7 @@ async def start_run(
             _db_create_run,
             tenant_id, workflow_id, user_id, source, trigger,
             inputs, len(graph.nodes), workflow_version_id, payload_scope, app_id,
-            conversation_id, daily_run_limit,
+            conversation_id, daily_run_limit, client_key,
         )
         handle = ActiveRun(run_id)
         # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退
@@ -465,6 +469,7 @@ async def start_run(
             workflow_id=workflow_id,
             stream=stream,
             conversation_history=conversation_history,
+            long_memory=long_memory,
         )
         handle.engine = engine
         _ACTIVE_RUNS[run_id] = handle

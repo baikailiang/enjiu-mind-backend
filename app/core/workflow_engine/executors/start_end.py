@@ -16,7 +16,7 @@ from app.core.workflow_engine.executors.base import (
 )
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
-_ASSET_TYPES = {"document": 1, "image": 4}
+_ASSET_TYPES = {"document": 10, "image": 4}
 
 
 class StartExecutor(NodeExecutor):
@@ -98,8 +98,6 @@ async def _resolve_asset_input(
         raise ValueError(f"输入参数 {name!r}：{exc}") from exc
     if not items:
         raise ValueError(f"输入参数 {name!r} 需要上传一个文件")
-    if vtype == "document":
-        return items[0]
     if isinstance(value, (list, tuple)) or len(items) > 1:
         return items
     return items[0]

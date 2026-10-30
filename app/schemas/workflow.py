@@ -300,6 +300,57 @@ class DSLImportRequest(BaseModel):
     name: Optional[str] = Field(default=None, max_length=128, description="覆盖 DSL 内的名称")
 
 
+class MaxKBMigrationOptions(BaseModel):
+    include_globals: Optional[list[str]] = Field(
+        default=None, description="只保留这些 MaxKB 全局变量；不传则保留全部非系统变量"
+    )
+    tool_overrides: dict[str, Any] = Field(
+        default_factory=dict,
+        description="按工具节点 ID/名称补充函数参数，例如 {node_id: {args: {postIds: '{{#start-node.rpId#}}'}}}",
+    )
+
+
+class MaxKBMigrationRequest(BaseModel):
+    snapshot: dict[str, Any] = Field(description="MaxKB 应用 JSON 快照（只读，不会回写 MaxKB）")
+    options: MaxKBMigrationOptions = Field(default_factory=MaxKBMigrationOptions)
+
+
+class MaxKBMigrationImportRequest(MaxKBMigrationRequest):
+    name: Optional[str] = Field(default=None, max_length=128)
+    description: Optional[str] = Field(default=None, max_length=512)
+    icon: Optional[str] = Field(default=None, max_length=32)
+
+
+class MaxKBMigrationIssueOut(BaseModel):
+    level: str
+    code: str
+    message: str
+    node_id: str = ""
+
+
+class MaxKBMigrationPreviewOut(BaseModel):
+    name: str
+    description: str
+    icon: str
+    graph_dsl: dict[str, Any]
+    issues: list[MaxKBMigrationIssueOut] = Field(default_factory=list)
+    summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class MaxKBFetchRequest(BaseModel):
+    app_url: str = Field(min_length=8, description="MaxKB 应用工作流页面链接")
+    base_url: Optional[str] = Field(default=None, description="MaxKB 站点地址；默认取服务端配置")
+    token: Optional[str] = Field(default=None, description="MaxKB 只读 token；与账号密码二选一")
+    username: Optional[str] = Field(default=None, description="MaxKB 账号（只读登录用，不落库）")
+    password: Optional[str] = Field(default=None, description="MaxKB 密码（只读登录用，不落库）")
+
+
+class MaxKBFetchOut(BaseModel):
+    app_id: str
+    name: str
+    snapshot: dict[str, Any]
+
+
 # ---------- 租户 ----------
 class TenantInfo(BaseModel):
     model_config = ConfigDict(from_attributes=True)

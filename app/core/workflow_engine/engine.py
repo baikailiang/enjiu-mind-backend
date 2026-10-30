@@ -202,6 +202,7 @@ class GraphEngine:
         max_concurrency: int = 10,
         stream: bool = False,
         conversation_history: Optional[list[dict[str, Any]]] = None,
+        long_memory: Optional[list[str]] = None,
     ) -> None:
         self.graph = graph
         self.inputs = dict(inputs or {})
@@ -215,6 +216,7 @@ class GraphEngine:
         self.stream = stream
         #: 仅传递给节点上下文；引擎本身不查库、不改变非 LLM 节点行为。
         self.conversation_history = list(conversation_history or [])
+        self.long_memory = list(long_memory or [])
         self._on_event = on_event
 
         self.pool = VariablePool()
@@ -445,6 +447,7 @@ class GraphEngine:
             pool=self.pool,
             inputs=self.inputs if node.type == "start" else {},
             conversation_history=self.conversation_history,
+            long_memory=self.long_memory,
             emit_delta=emit_delta,
             stream_enabled=self.stream,
             emit_log=emit_log,

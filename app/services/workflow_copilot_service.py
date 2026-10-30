@@ -103,8 +103,11 @@ _NODE_CATALOG = """
 - start: data={trigger:"user_input", variables:[{name,type,required,default?,description?}]}；
   type 可用 string/number/object/document/image。整个图恰好 1 个 start，作为源点。
 - end: data={outputs:[{name,value:"{{#节点ID.变量#}}"}]}；至少 1 个 end，作为终点。
-- llm: data={provider,model,model_type:"llm",system_prompt,prompt,temperature,max_tokens,timeout,reply_to_user:true}；
+- llm: data={provider,model,model_type:"llm",system_prompt,prompt,temperature,max_tokens,timeout,is_result:false}；
   prompt 支持 {{#节点ID.变量#}}；输出变量 text / model / finish_reason / usage。
+  LLM 节点默认读取最近几轮会话历史，无需配置开关。
+  分支工作流里，每个分支的收尾 LLM 应设 is_result:true（公开 API 会按实际执行分支自动输出），
+  中间用于分类/抽取的 LLM 保持 is_result:false。
 - document_extractor: data={url,max_chars,parse_timeout}；url 可引用 document/image 输入；
   输出变量 text / char_count / file_type。
 - knowledge_retrieval: data={kb_id,query,top_k,score_threshold,max_chars}；kb_id 必须来自资源列表；

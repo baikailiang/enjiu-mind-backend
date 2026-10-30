@@ -79,13 +79,48 @@ class DocumentExtractorExecutor(NodeExecutor):
     node_type = "document_extractor"
 
     async def execute(self, ctx: NodeExecutionContext) -> NodeExecutionResult:
+        """url 既可以是单个文档，也可以是文档列表；列表按顺序拼接为一段文本。"""
+        raw = ctx.resolve(ctx.get("url") or "")
+        values = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+        values = [item for item in values if item not in (None, "")]
+        if not values:
+            raise ClassifiedError(
+                ErrorCode.UNSUPPORTED_FILE_TYPE,
+                "文档节点没有可读取的文件",
+                suggestion="在开始节点上传文档，或在文档节点里填写 http(s) 直链。",
+            )
+        results = [await self._execute_single(ctx, item) for item in values]
+        if len(results) == 1:
+            return results[0]
+        try:
+            max_chars = int(ctx.get("max_chars") or 100000)
+        except (TypeError, ValueError):
+            max_chars = 100000
+        texts = [str(result.outputs.get("text") or "") for result in results]
+        combined = "\n\n".join(text for text in texts if text)
+        file_types = {str(result.outputs.get("file_type") or "") for result in results}
+        ctx.emit_log("info", f"合并解析 {len(results)} 个文档，共 {len(combined)} 字符")
+        return NodeExecutionResult(
+            outputs={
+                "text": combined[:max_chars],
+                "char_count": len(combined),
+                "file_type": file_types.pop() if len(file_types) == 1 else "mixed",
+                "document_count": len(results),
+            },
+            metadata={
+                "documents": [result.metadata for result in results],
+                "count": len(results),
+                "truncated": len(combined) > max_chars,
+            },
+        )
+
+    async def _execute_single(self, ctx: NodeExecutionContext, raw: Any) -> NodeExecutionResult:
         from app.core.workflow_engine.executors.http import (
             _guard_private_host,
             _guard_redirect_hop,
         )
         from app.services import workflow_input_service as assets
 
-        raw = ctx.resolve(ctx.get("url") or "")
         try:
             asset_id = assets.describe_asset_ref(raw)
         except assets.InputAssetError as exc:
