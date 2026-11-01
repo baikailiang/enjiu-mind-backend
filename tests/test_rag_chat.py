@@ -18,7 +18,8 @@ from app.api.v1.endpoints import chat as chat_router
 from app.core.config import settings
 from app.db.base_class import Base
 from app.models.user import User
-from app.services import rag_chat_service
+from app.services import embedding_router, rag_chat_service
+from app.services.embedding_client import EmbeddingConfig
 
 
 # ════════════════════════════════ 服务层 ═══════════════════════════════════
@@ -126,6 +127,314 @@ def test_hit_to_source_truncates_long_snippet(monkeypatch):
     source = rag_chat_service.hit_to_source(_video_hit(text="长" * 500))
     assert len(source.snippet) <= 101
     assert source.snippet.endswith("…")
+
+
+# ════════════════════════ 句级定位：字面 + 语义 ════════════════════════
+
+
+@pytest.fixture
+def sentence_align_settings(monkeypatch):
+    monkeypatch.setattr(settings, "RAG_SENTENCE_ALIGN_SEMANTIC_ENABLED", True)
+    monkeypatch.setattr(settings, "RAG_SENTENCE_ALIGN_LEXICAL_FAST_SCORE", 0.55)
+    monkeypatch.setattr(settings, "RAG_SENTENCE_ALIGN_SEMANTIC_MIN_SCORE", 0.5)
+    monkeypatch.setattr(settings, "RAG_SENTENCE_ALIGN_SEMANTIC_MARGIN", 0.1)
+
+
+@pytest.fixture
+def clear_sentence_vector_cache():
+    with rag_chat_service._SENTENCE_VECTOR_CACHE_LOCK:
+        rag_chat_service._SENTENCE_VECTOR_CACHE.clear()
+    yield
+    with rag_chat_service._SENTENCE_VECTOR_CACHE_LOCK:
+        rag_chat_service._SENTENCE_VECTOR_CACHE.clear()
+
+
+def _embedding_config(name: str) -> EmbeddingConfig:
+    return EmbeddingConfig(
+        api_base="http://embedding.invalid/v1",
+        api_key="",
+        model=name,
+        dimension=2,
+    )
+
+
+def _transcript_hit(**overrides):
+    hit = {
+        "task_id": "task-align",
+        "media_type": "audio",
+        "content_kind": "transcript",
+        "start_time": 0.0,
+        "end_time": 30.0,
+        "start_ms": 0,
+    }
+    hit.update(overrides)
+    return hit
+
+
+def _fake_embedding(mapping: dict[str, list[float]]):
+    calls: list[list[str]] = []
+
+    def fake(texts, config=None):
+        calls.append(list(texts))
+        return [mapping[text] for text in texts]
+
+    return fake, calls
+
+
+def test_align_transcript_lexical_fast_path_skips_semantic(
+    monkeypatch, sentence_align_settings
+):
+    monkeypatch.setattr(
+        rag_chat_service,
+        "_load_transcript_lines",
+        lambda task_id: ((10.0, "早起其实值得"),),
+    )
+
+    def must_not_embed(*args, **kwargs):
+        raise AssertionError("字面快路径不应调用向量模型")
+
+    monkeypatch.setattr(embedding_router, "embed_texts", must_not_embed)
+    hit = _transcript_hit()
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "早起其实值得", embedding_config=_embedding_config("fast-path")
+    )
+
+    assert hit["start_time"] == 10.0
+    assert hit["end_time"] == 30.0
+    assert hit["start_ms"] == 10000
+
+
+def test_align_transcript_uses_semantic_when_lexical_is_dead(
+    monkeypatch, sentence_align_settings, clear_sentence_vector_cache
+):
+    lines = (
+        (3.0, "你看起一夜没睡啊"),
+        (14.0, "所以你为了研究早起反而没睡好"),
+        (19.0, "研究也是一种生产力"),
+    )
+    monkeypatch.setattr(
+        rag_chat_service, "_load_transcript_lines", lambda task_id: lines
+    )
+    fake, _ = _fake_embedding(
+        {
+            "怎么才能睡得好": [1.0, 0.0],
+            "你看起一夜没睡啊": [0.0, 1.0],
+            "所以你为了研究早起反而没睡好": [0.85, 0.5],
+            "研究也是一种生产力": [0.0, 1.0],
+        }
+    )
+    monkeypatch.setattr(embedding_router, "embed_texts", fake)
+    hit = _transcript_hit()
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "怎么才能睡得好", embedding_config=_embedding_config("semantic")
+    )
+
+    assert hit["start_time"] == 14.0
+    assert hit["end_time"] == 19.0
+    assert hit["start_ms"] == 14000
+
+
+def test_align_transcript_uses_lexical_to_break_close_semantic_scores(
+    monkeypatch, sentence_align_settings, clear_sentence_vector_cache
+):
+    lines = (
+        (27.0, "今天的问题是早起真那"),
+        (30.0, "值得吗说"),
+        (33.0, "有早睡才值得不"),
+    )
+    monkeypatch.setattr(
+        rag_chat_service, "_load_transcript_lines", lambda task_id: lines
+    )
+    fake, _ = _fake_embedding(
+        {
+            "早起真的值得吗": [1.0, 0.0],
+            "今天的问题是早起真那": [0.725, 0.689],
+            "值得吗说": [0.4, 0.9],
+            "有早睡才值得不": [0.81, 0.586],
+        }
+    )
+    monkeypatch.setattr(embedding_router, "embed_texts", fake)
+    hit = _transcript_hit(end_time=40.0)
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "早起真的值得吗", embedding_config=_embedding_config("tie-break")
+    )
+
+    # 语义前两名只差 0.08，字面分 27s 明显更高，不能被“早睡才值得”抢走
+    assert hit["start_time"] == 27.0
+    assert hit["end_time"] == 30.0
+
+
+def test_align_transcript_prefers_earlier_context_when_lexical_ties(
+    monkeypatch, sentence_align_settings, clear_sentence_vector_cache
+):
+    lines = (
+        (27.0, "今天的问题是早起真那"),
+        (30.0, "值得吗说"),
+        (33.0, "有早睡才值得不"),
+    )
+    monkeypatch.setattr(
+        rag_chat_service, "_load_transcript_lines", lambda task_id: lines
+    )
+    fake, _ = _fake_embedding(
+        {
+            "早起值得吗": [1.0, 0.0],
+            "今天的问题是早起真那": [0.725, 0.689],
+            "值得吗说": [0.4, 0.9],
+            "有早睡才值得不": [0.81, 0.586],
+        }
+    )
+    monkeypatch.setattr(embedding_router, "embed_texts", fake)
+    hit = _transcript_hit(end_time=40.0)
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "早起值得吗", embedding_config=_embedding_config("context")
+    )
+
+    # ASR 把“早起 / 值得吗”拆成 27s 和 30s 两句；字面都只命中一个词时，
+    # 应回到更早的 27s 听完整问题，而不是跳到 33s 的“早睡才值得”
+    assert hit["start_time"] == 27.0
+    assert hit["end_time"] == 30.0
+
+
+def test_align_transcript_falls_back_to_chunk_when_semantic_is_weak(
+    monkeypatch, sentence_align_settings, clear_sentence_vector_cache
+):
+    lines = ((5.0, "今天天气不错"), (12.0, "研究也是一种生产力"))
+    monkeypatch.setattr(
+        rag_chat_service, "_load_transcript_lines", lambda task_id: lines
+    )
+    fake, _ = _fake_embedding(
+        {
+            "怎么才能睡得好": [1.0, 0.0],
+            "今天天气不错": [0.0, 1.0],
+            "研究也是一种生产力": [0.0, 1.0],
+        }
+    )
+    monkeypatch.setattr(embedding_router, "embed_texts", fake)
+    hit = _transcript_hit()
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "怎么才能睡得好", embedding_config=_embedding_config("weak")
+    )
+
+    assert hit["start_time"] == 0.0
+    assert hit["end_time"] == 30.0
+    assert hit["start_ms"] == 0
+
+
+def test_align_transcript_falls_back_to_lexical_when_embedding_fails(
+    monkeypatch, sentence_align_settings, clear_sentence_vector_cache
+):
+    lines = ((12.0, "早起其实值得"),)
+    monkeypatch.setattr(
+        rag_chat_service, "_load_transcript_lines", lambda task_id: lines
+    )
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("embedding down")
+
+    monkeypatch.setattr(embedding_router, "embed_texts", boom)
+    hit = _transcript_hit()
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "早起值得吗", embedding_config=_embedding_config("unavailable")
+    )
+
+    # 向量服务故障不能影响检索：退回原来的字面规则（0.5 >= 0.2）
+    assert hit["start_time"] == 12.0
+    assert hit["end_time"] == 30.0
+
+
+def test_align_transcript_semantic_switch_off_keeps_lexical_path(
+    monkeypatch, sentence_align_settings
+):
+    monkeypatch.setattr(settings, "RAG_SENTENCE_ALIGN_SEMANTIC_ENABLED", False)
+    monkeypatch.setattr(
+        rag_chat_service,
+        "_load_transcript_lines",
+        lambda task_id: ((12.0, "早起其实值得"),),
+    )
+
+    def must_not_embed(*args, **kwargs):
+        raise AssertionError("关闭语义精排后不应调用向量模型")
+
+    monkeypatch.setattr(embedding_router, "embed_texts", must_not_embed)
+    hit = _transcript_hit()
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "早起值得吗", embedding_config=_embedding_config("disabled")
+    )
+
+    assert hit["start_time"] == 12.0
+    assert hit["end_time"] == 30.0
+
+
+def test_align_visual_hit_remains_untouched(monkeypatch):
+    def must_not_load(task_id):
+        raise AssertionError("画面块不应读取转写，也不应参与句级定位")
+
+    monkeypatch.setattr(rag_chat_service, "_load_transcript_lines", must_not_load)
+    hit = _transcript_hit(
+        media_type="video",
+        content_kind="visual",
+        start_time=30.0,
+        end_time=60.0,
+        start_ms=30000,
+    )
+
+    rag_chat_service._align_hits_to_transcript(
+        [hit], "画面上有什么", embedding_config=_embedding_config("visual")
+    )
+
+    assert hit["start_time"] == 30.0
+    assert hit["end_time"] == 60.0
+    assert hit["start_ms"] == 30000
+
+
+def test_sentence_vector_cache_reuses_vectors(
+    monkeypatch, clear_sentence_vector_cache
+):
+    calls: list[list[str]] = []
+
+    def fake(texts, config=None):
+        calls.append(list(texts))
+        return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(embedding_router, "embed_texts", fake)
+    config = _embedding_config("cache")
+
+    first = rag_chat_service._embed_texts_with_cache(["同一句话"], config)
+    second = rag_chat_service._embed_texts_with_cache(["同一句话"], config)
+
+    assert first["同一句话"] == second["同一句话"]
+    assert calls == [["同一句话"]]
+
+
+def test_retrieve_hits_passes_embedding_config_to_sentence_alignment(monkeypatch):
+    from app.haystack import pipelines
+
+    hit = _transcript_hit(score=0.9)
+    monkeypatch.setattr(pipelines, "search", lambda *args, **kwargs: [hit])
+    monkeypatch.setattr(settings, "RAG_MIN_SCORE", 0.0)
+    seen = {}
+
+    def fake_align(hits, query, *, embedding_config=None):
+        seen["hits"] = hits
+        seen["embedding_config"] = embedding_config
+        return hits
+
+    monkeypatch.setattr(
+        rag_chat_service, "_align_hits_to_transcript", fake_align
+    )
+    config = _embedding_config("wiring")
+
+    rag_chat_service.retrieve_hits("问题", embedding_config=config)
+
+    assert seen["hits"] == [hit]
+    assert seen["embedding_config"] is config
 
 
 def test_build_context_block_numbers_and_time_labels():

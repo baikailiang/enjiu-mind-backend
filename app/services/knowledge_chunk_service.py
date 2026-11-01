@@ -46,16 +46,16 @@ def is_editable(task: KnowledgeImportTask) -> bool:
 
 def read_only_reason(task: KnowledgeImportTask) -> Optional[str]:
     if getattr(task, "task_type", "") == TASK_TYPE_REINDEX:
-        return "重建任务不管理分块，请打开原始导入任务"
+        return "重建任务不管理切片，请打开原始导入任务"
     if _task_media_type(task) not in EDITABLE_MEDIA_TYPES:
-        return "音视频分块只读"
+        return "音视频切片只读"
     return None
 
 
 def _require_editable(task: KnowledgeImportTask) -> None:
     if not is_editable(task):
         raise ChunkError(
-            "音视频分块只读；目前只支持编辑文档和图片的分块",
+            "音视频切片只读；目前只支持编辑文档和图片的切片",
             code="CHUNK_READONLY",
             status=409,
         )
@@ -64,10 +64,10 @@ def _require_editable(task: KnowledgeImportTask) -> None:
 def _validate_content(content: str) -> str:
     text = (content or "").strip()
     if not text:
-        raise ChunkError("分块正文不能为空", code="CHUNK_EMPTY")
+        raise ChunkError("切片正文不能为空", code="CHUNK_EMPTY")
     if len(text.encode("utf-8")) > milvus_client.TEXT_MAX_LENGTH:
         raise ChunkError(
-            f"分块正文超过上限（{milvus_client.TEXT_MAX_LENGTH} 字节 UTF-8）",
+            f"切片正文超过上限（{milvus_client.TEXT_MAX_LENGTH} 字节 UTF-8）",
             code="CHUNK_TOO_LARGE",
         )
     return text
@@ -277,7 +277,7 @@ def list_chunks(
 def get_chunk(db: Session, task: KnowledgeImportTask, chunk_id: int) -> KnowledgeChunk:
     chunk = db.get(KnowledgeChunk, chunk_id)
     if chunk is None or chunk.task_id != task.task_id:
-        raise ChunkError("分块不存在", code="CHUNK_NOT_FOUND", status=404)
+        raise ChunkError("切片不存在", code="CHUNK_NOT_FOUND", status=404)
     return chunk
 
 
@@ -338,7 +338,7 @@ def update_chunk(
     _require_editable(task)
     if expected_version is not None and chunk.version != expected_version:
         raise ChunkError(
-            "该分块已被其他人更新，请刷新后重试",
+            "该切片已被其他人更新，请刷新后重试",
             code="CHUNK_VERSION_CONFLICT",
             status=409,
         )

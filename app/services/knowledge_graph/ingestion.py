@@ -49,6 +49,28 @@ from app.services.knowledge_graph.store import Neo4jGraph, get_graph
 
 log = logging.getLogger(__name__)
 
+# 图库异常里可能带出内网地址、Cypher 语句和驱动细节，不能落到任务结果里。
+# 完整异常仍由 log.exception 留在后端日志。
+_GRAPH_INTERNAL_ERROR_RE = re.compile(
+    r"GraphError|Cypher 执行失败|Neo4j|IPv4Address|ResolvedIPv4Address"
+    r"|defunct connection|bolt://|neo4j://|\b(?:\d{1,3}\.){3}\d{1,3}\b",
+    re.IGNORECASE,
+)
+_GRAPH_UNAVAILABLE_MESSAGE = (
+    "知识图谱构建失败：图数据库暂时不可用，请稍后重试；若仍失败，请联系管理员。"
+)
+_GRAPH_UNEXPECTED_MESSAGE = (
+    "知识图谱构建失败：处理过程中出现内部错误，请稍后重试；若仍失败，请联系管理员。"
+)
+
+
+def friendly_graph_error(exc: Exception) -> str:
+    """把图库/驱动异常转成可对用户展示的原因，不暴露地址与 Cypher。"""
+    text = str(exc or "").strip()
+    if text and _GRAPH_INTERNAL_ERROR_RE.search(text):
+        return _GRAPH_UNAVAILABLE_MESSAGE
+    return _GRAPH_UNEXPECTED_MESSAGE
+
 # 任务 result_json["kg"]["status"] 取值（与前端展示约定保持一致）
 KG_STATUS_BUILT = "built"
 KG_STATUS_FAILED = "failed"
@@ -571,9 +593,10 @@ def build_for_task(
         return payload
     except Exception as exc:  # noqa: BLE001 - 图谱失败绝不拖垮主流程
         log.exception("知识图谱构建失败：task_id=%s", task.task_id)
+        message = friendly_graph_error(exc)
         return {"status": KG_STATUS_FAILED,
-                "error": f"{type(exc).__name__}: {exc}"[:500],
-                "errors": [f"{type(exc).__name__}: {exc}"[:300]]}
+                "error": message,
+                "errors": [message]}
 
 
 def cleanup_task(task_id: str) -> None:

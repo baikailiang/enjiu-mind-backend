@@ -561,12 +561,41 @@ def _vectorization_failure_message(
     )
 
 
+_EXCEPTION_PREFIX_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception):\s*")
+
+# 这些异常基本都意味着代码本身有缺陷（变量没定义、参数对不上、字段取错），
+# 原始信息对用户没有可操作性：日志里留完整堆栈，任务错误里只给一句人话。
+_INTERNAL_EXCEPTION_TYPES = (
+    NameError,
+    UnboundLocalError,
+    AttributeError,
+    TypeError,
+    KeyError,
+    IndexError,
+    ImportError,
+)
+
+
+def _internal_failure_message(exc: Exception, stage: str) -> Optional[str]:
+    if not isinstance(exc, _INTERNAL_EXCEPTION_TYPES):
+        return None
+    if stage == "向量化":
+        return "内容向量化失败：处理过程中出现内部错误，请稍后重试；若仍失败，请联系管理员。"
+    return "文件解析失败：处理过程中出现内部错误，请稍后重试；若仍失败，请联系管理员。"
+
+
+def _user_error_message(message: str) -> str:
+    """去掉异常类名前缀，任务错误里只保留用户能看懂的原因。"""
+    text = _EXCEPTION_PREFIX_RE.sub("", (message or "").strip()).strip()
+    return text or "处理失败"
+
+
 def mark_failed(db: Session, task: KnowledgeImportTask, message: str) -> None:
     """把任务置为失败并记录原因。"""
     task.status = IMPORT_STATUS_FAILED
     task.current_stage = IMPORT_STAGE_FAILED
     task.stage_message = "处理失败"
-    task.error_message = message[:2000]
+    task.error_message = _user_error_message(message)[:2000]
     task.finished_at = datetime.now()
     db.commit()
 
@@ -836,8 +865,11 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             return RESULT_TIMEOUT
         except Exception as exc:  # noqa: BLE001 - 任何解析异常都落到任务状态上
             log.exception("导入任务解析失败：task_id=%s", task_id)
-            raw = f"{type(exc).__name__}: {exc}"
-            if failing_stage == "向量化":
+            raw = _user_error_message(str(exc))
+            internal = _internal_failure_message(exc, failing_stage)
+            if internal:
+                raw = internal
+            elif failing_stage == "向量化":
                 # 向量化失败是「模型/服务」问题，必须把库名、模型名、地址一起报出来，
                 # 否则用户分不清是服务没启动还是配置指错了（实测踩过）
                 raw = _vectorization_failure_message(db, task, embedding_model, raw)
@@ -1101,8 +1133,11 @@ def process_reindex_task(task_id: str, *, worker_id: str) -> str:
             return RESULT_TIMEOUT
         except Exception as exc:  # noqa: BLE001 - 任何异常都落到任务状态上
             log.exception("重建索引失败：task_id=%s", task_id)
-            raw = f"{type(exc).__name__}: {exc}"
-            if failing_stage == "向量化":
+            raw = _user_error_message(str(exc))
+            internal = _internal_failure_message(exc, failing_stage)
+            if internal:
+                raw = internal
+            elif failing_stage == "向量化":
                 raw = _vectorization_failure_message(db, task, embedding_model, raw)
             _mark_task_failed(db, task, raw)
             return RESULT_FAILED
@@ -1419,7 +1454,7 @@ def _build_knowledge_graph(
     if not result.markdown or not result.markdown.strip():
         return None
 
-    from app.services.knowledge_graph.ingestion import build_for_task
+    from app.services.knowledge_graph.ingestion import build_for_task, friendly_graph_error
 
     try:
         update_progress(
@@ -1434,7 +1469,7 @@ def _build_knowledge_graph(
         )
     except Exception as exc:  # noqa: BLE001 - KG 绝不拖垮主流程，这是最后保险
         log.exception("知识图谱后置任务异常：task_id=%s", task.task_id)
-        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+        return {"status": "failed", "error": friendly_graph_error(exc)}
 
 
 def _summarize_document(
@@ -1494,7 +1529,7 @@ def _summarize_document(
     except Exception as exc:  # noqa: BLE001 - 总结绝不拖垮主流程，这是最后保险
         log.exception("内容总结后置任务异常：task_id=%s", task.task_id)
         return {"status": summary_service.SUMMARY_STATUS_FAILED,
-                "error": f"{type(exc).__name__}: {exc}"}
+                "error": str(exc).strip() or "处理失败"}
 
 
 def _task_chunk_permission(db: Session, task: KnowledgeImportTask) -> dict:

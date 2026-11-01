@@ -92,8 +92,11 @@ def build_from_import(
             return {
                 "status": "skipped",
                 "texts": len(clean),
-                "reason": (f"有效课程切片不足（{len(clean)} 条 < "
-                           f"{MIN_IMPORT_TEXTS} 条），本次未参与全局聚类"),
+                "min_texts": MIN_IMPORT_TEXTS,
+                "reason": (
+                    f"本次只识别到 {len(clean)} 门课程，"
+                    f"未达到全局宏观图谱所需的 {MIN_IMPORT_TEXTS} 门课程，已跳过"
+                ),
             }
 
         vectors = pipeline.embed_texts(clean)

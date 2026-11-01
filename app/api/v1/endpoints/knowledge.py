@@ -1924,7 +1924,13 @@ def get_import_task_graph(
             for n in graph_nodes
         ]
     except GraphError as exc:
-        raise HTTPException(status_code=503, detail=f"图存储暂不可用：{exc}") from exc
+        log.warning(
+            "读取任务图谱失败：kb_id=%s task_id=%s", kb_id, task_id, exc_info=True
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="图存储暂时不可用，请稍后重试；若仍失败，请联系管理员。",
+        ) from exc
 
     result = task.result or {}
     kg = result.get("kg") if isinstance(result.get("kg"), dict) else None
@@ -1995,7 +2001,11 @@ def get_knowledge_base_graph(
         edges = [e for e in edges
                  if e.source in node_uids and e.target in node_uids]
     except GraphError as exc:
-        raise HTTPException(status_code=503, detail=f"图存储暂不可用：{exc}") from exc
+        log.warning("读取整库图谱失败：kb_id=%s", kb_id, exc_info=True)
+        raise HTTPException(
+            status_code=503,
+            detail="图存储暂时不可用，请稍后重试；若仍失败，请联系管理员。",
+        ) from exc
 
     return KbGraphResponse(kb_id=kb_id, nodes=nodes, edges=edges)
 

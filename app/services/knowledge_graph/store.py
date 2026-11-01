@@ -31,6 +31,31 @@ class GraphUnavailable(GraphError):
     """图库不可用（未配置 / 连不上 / 驱动缺失）。"""
 
 
+# 驱动可能从连接池里取到服务端/网络已经断开的连接：第一次失败后换一条连接
+# 重试一次即可恢复。当前图谱写入都是 MERGE / DELETE 的幂等语句，重试不会产生重复数据。
+_TRANSIENT_CONNECTION_MESSAGES = (
+    "defunct connection",
+    "failed to read from defunct connection",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "service unavailable",
+    "session expired",
+)
+
+
+def _is_transient_connection_error(exc: Exception) -> bool:
+    try:
+        from neo4j.exceptions import ServiceUnavailable, SessionExpired
+
+        if isinstance(exc, (ServiceUnavailable, SessionExpired)):
+            return True
+    except ImportError:
+        pass
+    text = str(exc).lower()
+    return any(message in text for message in _TRANSIENT_CONNECTION_MESSAGES)
+
+
 # ═══════════════════════════════ Neo4j 驱动 ═══════════════════════════════
 
 
@@ -75,11 +100,20 @@ class Neo4jGraph:
 
     def run(self, cypher: str, **params) -> list[dict[str, Any]]:
         """执行只读/参数化写语句，返回 data() 列表。异常转 GraphError。"""
-        try:
-            with self._driver.session(database=self.database) as session:
-                return session.run(cypher, **params).data()
-        except Exception as exc:  # noqa: BLE001
-            raise GraphError(f"Cypher 执行失败：{exc}") from exc
+        last_error: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                with self._driver.session(database=self.database) as session:
+                    return session.run(cypher, **params).data()
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if attempt == 0 and _is_transient_connection_error(exc):
+                    log.warning(
+                        "Neo4j 连接已失效，丢弃池连接后重试一次：%s", exc
+                    )
+                    continue
+                break
+        raise GraphError(f"Cypher 执行失败：{last_error}") from last_error
 
     def all_nodes(self, *, tenant_id: Optional[int] = None,
                   label: Optional[str] = None, limit: int = 500) -> list[dict]:

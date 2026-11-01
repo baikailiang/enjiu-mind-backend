@@ -60,6 +60,23 @@ def workspace(tmp_path, monkeypatch):
 # ═════════════════════ 模块 1：数学与流水线 ══════════════════════════════
 
 
+def test_import_skip_reason_uses_course_wording(monkeypatch):
+    """单课程导入的跳过原因要说人话：课程数不足，而不是内部“课程切片 1 < 2”。"""
+    monkeypatch.setattr(
+        importer.pipeline,
+        "denoise_chunks",
+        lambda texts, min_chars: ["Web 前端开发"],
+    )
+    result = importer.build_from_import(None, tenant_id=1, texts=["Web 前端开发"])
+
+    assert result["status"] == "skipped"
+    assert result["texts"] == 1
+    assert result["min_texts"] == 2
+    assert "本次只识别到 1 门课程" in result["reason"]
+    assert "所需的 2 门课程" in result["reason"]
+    assert "有效课程切片" not in result["reason"]
+
+
 class TestMathEquivalence:
     def test_l2_normalize_unit_norm(self):
         raw = np.array([[3.0, 4.0], [0.0, 5.0], [-1.0, 0.0]], dtype=np.float32)

@@ -145,7 +145,7 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "default": False,
         "applies_to": ["audio", "video"],
         "description": "音视频说话人识别。",
-        "limitations": "需要服务端配置说话人模型。",
+        "limitations": "",
     },
     {
         "key": "advanced.videoMode",

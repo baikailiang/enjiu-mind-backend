@@ -11,10 +11,15 @@ OpenAI 兼容 SSE 解析），本模块只负责把两边接起来并补齐 Cita
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
+import threading
+from array import array
+from collections import OrderedDict
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
@@ -212,6 +217,443 @@ def hit_to_source(hit: dict[str, Any]) -> SourceReference:
     )
 
 
+_TRANSCRIPT_MEDIA_TYPES = frozenset({"audio", "video"})
+_TRANSCRIPT_TIME_RE = re.compile(r"^\s*\[(\d{1,3}):(\d{2}):(\d{2})\]\s*(.*)$")
+_TRANSCRIPT_MATCH_MIN_SCORE = 0.2
+# 句子开始时间可能比块边界早不到一秒（Markdown 时间戳截断到整秒），
+# 候选句筛选留一点边界余量，避免刚好跨在块边界上的第一句被漏掉
+_TRANSCRIPT_TIME_TOLERANCE = 0.6
+# 语义接近时，字面分至少差这么多才认为“字面证据”足以改变选择
+_SEMANTIC_LEXICAL_TIE_GAP = 0.05
+# 候选句向量按进程缓存，避免同一视频反复提问时重复调用向量服务。
+# 只存向量、不存句子原文；键里带模型身份，换模型后不会复用旧空间的向量。
+_SENTENCE_VECTOR_CACHE_MAX = 4096
+_SENTENCE_VECTOR_CACHE: OrderedDict[tuple[str, str], Any] = OrderedDict()
+_SENTENCE_VECTOR_CACHE_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _TranscriptCandidate:
+    timestamp: float
+    text: str
+    normalized: str
+    lexical: float
+
+
+@dataclass(frozen=True)
+class _AlignmentPlan:
+    hit: dict[str, Any]
+    lines: tuple[tuple[float, str], ...]
+    chunk_end: float
+    candidates: tuple[_TranscriptCandidate, ...]
+    best_lexical: _TranscriptCandidate
+
+
+def _transcript_lines_from_markdown(markdown: str) -> tuple[tuple[float, str], ...]:
+    """从转写 Markdown 里取出「秒数 + 句子」列表，只解析正文区间。"""
+    lines = markdown.splitlines()
+    start = 0
+    for index, line in enumerate(lines):
+        if line.strip() in ("## 转写正文", "## 语音转写"):
+            start = index + 1
+            break
+    end = len(lines)
+    for index in range(start, len(lines)):
+        if lines[index].startswith("## "):
+            end = index
+            break
+
+    parsed: list[tuple[float, str]] = []
+    for line in lines[start:end]:
+        match = _TRANSCRIPT_TIME_RE.match(line)
+        if not match:
+            continue
+        text = match.group(4).strip()
+        text = re.sub(r"^说话人\s*\d+\s*[：:]\s*", "", text).strip()
+        if not text:
+            continue
+        seconds = (
+            int(match.group(1)) * 3600
+            + int(match.group(2)) * 60
+            + int(match.group(3))
+        )
+        parsed.append((float(seconds), text))
+    return tuple(parsed)
+
+
+@lru_cache(maxsize=128)
+def _load_transcript_lines(task_id: str) -> tuple[tuple[float, str], ...]:
+    """按任务读取转写时间轴；同一个任务只解析一次。"""
+    try:
+        from sqlalchemy import select
+
+        from app.db.session import SessionLocal
+        from app.models.import_task import KnowledgeImportTask
+        from app.services import import_task_service
+
+        with SessionLocal() as db:
+            task = db.scalar(
+                select(KnowledgeImportTask).where(
+                    KnowledgeImportTask.task_id == task_id
+                )
+            )
+        if task is None:
+            return ()
+        path = import_task_service.task_markdown_file(task)
+        if path is None:
+            return ()
+        return _transcript_lines_from_markdown(
+            path.read_text(encoding="utf-8", errors="ignore")
+        )
+    except Exception:  # noqa: BLE001 - 句级定位失败不能让整轮检索失败
+        log.warning("RAG 句级定位读取转写失败：task_id=%s", task_id, exc_info=True)
+        return ()
+
+
+def _normalize_match_text(value: str) -> str:
+    return re.sub(r"[^\w]+", "", (value or "").lower())
+
+
+def _match_score(query: str, text: str) -> float:
+    """查询词与句子的字面匹配分；中文按字符二元组计算，避免依赖分词器。"""
+    if not query or not text:
+        return 0.0
+    if query in text:
+        return 1.0
+    query_grams = {query[index : index + 2] for index in range(len(query) - 1)}
+    if not query_grams:
+        query_chars = set(query)
+        return (
+            len(query_chars & set(text)) / len(query_chars) if query_chars else 0.0
+        )
+    text_grams = {text[index : index + 2] for index in range(len(text) - 1)}
+    return len(query_grams & text_grams) / len(query_grams)
+
+
+def _embedding_identity(config: Any) -> str:
+    """向量缓存的身份：地址、模型名、维度都不同就不能复用。"""
+    return "|".join(
+        str(getattr(config, name, "") or "")
+        for name in ("api_base", "model", "dimension")
+    )
+
+
+def _embedding_is_ready(config: Any) -> bool:
+    return bool(
+        config is not None
+        and str(getattr(config, "api_base", "") or "").strip()
+        and str(getattr(config, "model", "") or "").strip()
+    )
+
+
+def _sentence_vector_key(identity: str, text: str) -> tuple[str, str]:
+    return identity, hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _cache_get_sentence_vector(key: tuple[str, str]) -> Any:
+    with _SENTENCE_VECTOR_CACHE_LOCK:
+        vector = _SENTENCE_VECTOR_CACHE.get(key)
+        if vector is not None:
+            _SENTENCE_VECTOR_CACHE.move_to_end(key)
+        return vector
+
+
+def _cache_put_sentence_vector(key: tuple[str, str], vector: Any) -> None:
+    with _SENTENCE_VECTOR_CACHE_LOCK:
+        _SENTENCE_VECTOR_CACHE[key] = vector
+        _SENTENCE_VECTOR_CACHE.move_to_end(key)
+        while len(_SENTENCE_VECTOR_CACHE) > _SENTENCE_VECTOR_CACHE_MAX:
+            _SENTENCE_VECTOR_CACHE.popitem(last=False)
+
+
+def _embed_texts_with_cache(
+    texts: list[str], config: Any
+) -> dict[str, Any]:
+    """批量取向量，命中缓存的不再重复请求；任何失败返回已拿到的部分。"""
+    unique_texts = list(dict.fromkeys(text for text in texts if text))
+    if not unique_texts or not _embedding_is_ready(config):
+        return {}
+
+    identity = _embedding_identity(config)
+    vector_by_text: dict[str, Any] = {}
+    missing: list[str] = []
+    for text in unique_texts:
+        cached = _cache_get_sentence_vector(_sentence_vector_key(identity, text))
+        if cached is None:
+            missing.append(text)
+        else:
+            vector_by_text[text] = cached
+
+    if not missing:
+        return vector_by_text
+
+    try:
+        from app.services import embedding_router
+
+        vectors = embedding_router.embed_texts(missing, config)
+    except Exception:  # noqa: BLE001 - 语义精排失败时回退字面定位
+        log.warning("RAG 句子向量化失败，回退到字面定位", exc_info=True)
+        return vector_by_text
+    if len(vectors) != len(missing):
+        log.warning(
+            "RAG 句子向量条数不一致：请求 %d 条，返回 %d 条",
+            len(missing),
+            len(vectors),
+        )
+        return vector_by_text
+
+    for text, vector in zip(missing, vectors):
+        if not vector:
+            continue
+        try:
+            stored = array("f", (float(value) for value in vector))
+        except (TypeError, ValueError):
+            log.warning("RAG 句子向量格式非法，跳过该句的语义定位")
+            continue
+        _cache_put_sentence_vector(_sentence_vector_key(identity, text), stored)
+        vector_by_text[text] = stored
+    return vector_by_text
+
+
+def _cosine(left: Any, right: Any) -> float:
+    if not left or not right or len(left) != len(right):
+        return 0.0
+    dot = left_norm = right_norm = 0.0
+    for a, b in zip(left, right):
+        dot += a * b
+        left_norm += a * a
+        right_norm += b * b
+    if left_norm <= 0 or right_norm <= 0:
+        return 0.0
+    return dot / math.sqrt(left_norm * right_norm)
+
+
+def _apply_transcript_alignment(
+    hit: dict[str, Any],
+    lines: tuple[tuple[float, str], ...],
+    chosen: _TranscriptCandidate,
+    chunk_end: float,
+) -> None:
+    """把命中块的时间改成选中句子的起点，并沿用原来的句末推算。"""
+    next_timestamp = next(
+        (timestamp for timestamp, _ in lines if timestamp > chosen.timestamp),
+        None,
+    )
+    sentence_end = (
+        next_timestamp
+        if next_timestamp is not None
+        and next_timestamp <= chunk_end + _TRANSCRIPT_TIME_TOLERANCE
+        else chunk_end
+    )
+    if sentence_end <= chosen.timestamp:
+        sentence_end = chunk_end
+
+    hit["start_time"] = round(chosen.timestamp, 1)
+    hit["end_time"] = round(sentence_end, 1)
+    hit["start_ms"] = int(round(chosen.timestamp * 1000))
+
+
+def _apply_lexical_fallback(plan: _AlignmentPlan) -> bool:
+    """语义不可用时保持原有字面规则：达到原来的最低分才定位。"""
+    if plan.best_lexical.lexical < _TRANSCRIPT_MATCH_MIN_SCORE:
+        return False
+    _apply_transcript_alignment(
+        plan.hit, plan.lines, plan.best_lexical, plan.chunk_end
+    )
+    return True
+
+
+def _select_semantic_candidate(
+    plan: _AlignmentPlan,
+    query_vector: Any,
+    vector_by_text: dict[str, Any],
+) -> Optional[_TranscriptCandidate]:
+    """在块内候选句中选语义最相关的一句，语义接近时用字面分做 tie-break。"""
+    scored: list[tuple[float, _TranscriptCandidate]] = []
+    for candidate in plan.candidates:
+        vector = vector_by_text.get(candidate.text)
+        if vector is None:
+            continue
+        scored.append((_cosine(query_vector, vector), candidate))
+    if not scored:
+        return None
+
+    scored.sort(key=lambda item: (-item[0], item[1].timestamp))
+    top_semantic = scored[0][0]
+    min_score = settings.RAG_SENTENCE_ALIGN_SEMANTIC_MIN_SCORE
+    if top_semantic < min_score:
+        return None
+
+    margin = max(0.0, settings.RAG_SENTENCE_ALIGN_SEMANTIC_MARGIN)
+    close = [
+        (semantic, candidate)
+        for semantic, candidate in scored
+        if semantic >= min_score and top_semantic - semantic <= margin
+    ]
+    if len(close) <= 1:
+        return close[0][1] if close else None
+
+    # 人名、数字、原词这类证据字面分最可靠；语义难分时优先用它。
+    by_lexical = sorted(
+        close,
+        key=lambda item: (-item[1].lexical, -item[0], item[1].timestamp),
+    )
+    if (
+        by_lexical[0][1].lexical - by_lexical[1][1].lexical
+        >= _SEMANTIC_LEXICAL_TIE_GAP
+    ):
+        return by_lexical[0][1]
+    # 字面都有证据但打平（ASR 常把一句问话拆成前后两句）：取更早的一句，
+    # 让用户先听到问题的上下文，而不是直接跳到后面的结论。
+    if all(candidate.lexical > 0 for _, candidate in close):
+        return min(close, key=lambda item: item[1].timestamp)[1]
+    return scored[0][1]
+
+
+def _align_hits_to_transcript(
+    hits: list[dict[str, Any]],
+    query: str,
+    *,
+    embedding_config: Any = None,
+) -> list[dict[str, Any]]:
+    """把命中的音视频转写块细化到块内最匹配的句子。
+
+    第一层检索负责语义召回，这里负责块内定位：
+    - 字面分达到快路径阈值，直接采用原来字面匹配的句子；
+    - 否则用当前知识库的向量模型比较候选句，语义最相关且置信度足够时采用；
+    - 语义不可用或置信度不够时，保留原来的字面兜底，最后才保留块级时间。
+    `content_kind=visual` 的画面描述不参与这一步，仍使用窗口起点。
+    """
+    query_norm = _normalize_match_text(query)
+    if not query_norm or not hits:
+        return hits
+
+    plans: list[_AlignmentPlan] = []
+    for hit in hits:
+        try:
+            if str(hit.get("media_type") or "") not in _TRANSCRIPT_MEDIA_TYPES:
+                continue
+            if str(hit.get("content_kind") or "") != "transcript":
+                continue
+            task_id = str(hit.get("task_id") or "")
+            if not task_id:
+                continue
+            lines = _load_transcript_lines(task_id)
+            if not lines:
+                continue
+
+            chunk_start = _as_float(hit.get("start_time"))
+            chunk_end = _as_float(hit.get("end_time"))
+            if chunk_start is None or chunk_end is None:
+                continue
+
+            candidates: list[_TranscriptCandidate] = []
+            for timestamp, text in lines:
+                if not (
+                    chunk_start - _TRANSCRIPT_TIME_TOLERANCE
+                    <= timestamp
+                    <= chunk_end + _TRANSCRIPT_TIME_TOLERANCE
+                ):
+                    continue
+                normalized = _normalize_match_text(text)
+                if not normalized:
+                    continue
+                candidates.append(
+                    _TranscriptCandidate(
+                        timestamp=timestamp,
+                        text=text,
+                        normalized=normalized,
+                        lexical=_match_score(query_norm, normalized),
+                    )
+                )
+            if not candidates:
+                continue
+
+            best_lexical = max(candidates, key=lambda item: item.lexical)
+            plans.append(
+                _AlignmentPlan(
+                    hit=hit,
+                    lines=lines,
+                    chunk_end=chunk_end,
+                    candidates=tuple(candidates),
+                    best_lexical=best_lexical,
+                )
+            )
+        except Exception:  # noqa: BLE001 - 单条命中失败不影响整轮检索
+            log.debug(
+                "RAG 句级定位失败：task_id=%s", hit.get("task_id"), exc_info=True
+            )
+
+    if not plans:
+        return hits
+
+    fast_score = max(0.0, settings.RAG_SENTENCE_ALIGN_LEXICAL_FAST_SCORE)
+    pending: list[_AlignmentPlan] = []
+    lexical_aligned = 0
+    for plan in plans:
+        best = plan.best_lexical
+        if best.lexical >= fast_score or query_norm in best.normalized:
+            _apply_transcript_alignment(plan.hit, plan.lines, best, plan.chunk_end)
+            lexical_aligned += 1
+        else:
+            pending.append(plan)
+
+    semantic_aligned = 0
+    lexical_fallback = 0
+    if (
+        pending
+        and settings.RAG_SENTENCE_ALIGN_SEMANTIC_ENABLED
+        and _embedding_is_ready(embedding_config)
+    ):
+        texts = [query]
+        for plan in pending:
+            texts.extend(candidate.text for candidate in plan.candidates)
+        vector_by_text = _embed_texts_with_cache(texts, embedding_config)
+        query_vector = vector_by_text.get(query)
+        if query_vector is not None:
+            for plan in pending:
+                try:
+                    chosen = _select_semantic_candidate(
+                        plan, query_vector, vector_by_text
+                    )
+                    if chosen is not None:
+                        _apply_transcript_alignment(
+                            plan.hit, plan.lines, chosen, plan.chunk_end
+                        )
+                        semantic_aligned += 1
+                    elif _apply_lexical_fallback(plan):
+                        lexical_fallback += 1
+                except Exception:  # noqa: BLE001 - 单条语义定位失败不影响检索
+                    log.warning(
+                        "RAG 语义句级定位失败，回退字面定位：task_id=%s",
+                        plan.hit.get("task_id"),
+                        exc_info=True,
+                    )
+                    if _apply_lexical_fallback(plan):
+                        lexical_fallback += 1
+        else:
+            lexical_fallback = sum(
+                1 for plan in pending if _apply_lexical_fallback(plan)
+            )
+    else:
+        lexical_fallback = sum(
+            1 for plan in pending if _apply_lexical_fallback(plan)
+        )
+
+    block_fallback = (
+        len(plans) - lexical_aligned - semantic_aligned - lexical_fallback
+    )
+    log.info(
+        "RAG 句级定位：transcript=%d 字面=%d 语义=%d 字面回退=%d 块级=%d",
+        len(plans),
+        lexical_aligned,
+        semantic_aligned,
+        lexical_fallback,
+        block_fallback,
+    )
+    return hits
+
+
 def retrieve_hits(
     query: str,
     *,
@@ -250,6 +692,9 @@ def retrieve_hits(
         len(hits),
         len(kept),
         min_score,
+    )
+    _align_hits_to_transcript(
+        kept, query, embedding_config=embedding_config
     )
     return kept
 

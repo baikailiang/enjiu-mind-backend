@@ -207,7 +207,9 @@ def _read_plain_text(source_path: Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def _picture_texts(image_paths: list[Path], config: dict) -> dict[str, str]:
+def _picture_texts(
+    image_paths: list[Path], config: dict, vlm_record: object = None
+) -> dict[str, str]:
     """把每张配图认出 / 理解出的文字，整理成 {图片文件名: 追加进正文的 Markdown}。
 
     两步都是「有就加、没有就跳过」，任一步失败都不影响正文本身：
@@ -236,7 +238,11 @@ def _picture_texts(image_paths: list[Path], config: dict) -> dict[str, str]:
     modes, vendor, vlm_model = picture_understanding.options_from_config(config)
     if modes:
         outcome = picture_understanding.understand_pictures(
-            image_paths, modes=modes, vendor=vendor, model=vlm_model, record=vlm_record
+            image_paths,
+            modes=modes,
+            vendor=vendor,
+            model=vlm_model,
+            record=vlm_record,
         )
         for item in outcome.items:
             add(item.image_path, item.label, item.text)
@@ -422,7 +428,9 @@ def parse_document(
     # Word/PPT 那条管道压根没有 OCR），所以这一步是补上「图里的信息」
     if progress and image_paths and not is_image(source_path.name):
         progress("ocr", 40, f"正在识别配图文字（{len(image_paths)} 张）")
-    picture_texts = _picture_texts(image_paths, config or {})
+    picture_texts = _picture_texts(
+        image_paths, config or {}, vlm_record=vlm_record
+    )
     if progress and image_paths and not is_image(source_path.name):
         progress("ocr", 43, "配图文字识别完成")
 

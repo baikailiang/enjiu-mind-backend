@@ -1,7 +1,9 @@
 """知识图谱相关响应 Schema。"""
 from typing import Any, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
+
+from app.schemas.import_task import _sanitize_graph_section
 
 
 class GraphNodeOut(BaseModel):
@@ -32,6 +34,12 @@ class TaskGraphResponse(BaseModel):
     edges: list[GraphEdgeOut]
     # 任务结果里的 kg 摘要（状态/数量/模型）；未开启或旧任务为 None
     kg: Optional[dict[str, Any]] = None
+
+    @field_validator("kg")
+    @classmethod
+    def _strip_graph_internal_errors(cls, value: Optional[dict[str, Any]]):
+        """图谱预览接口同样不能把 Neo4j 地址 / Cypher 回传给用户。"""
+        return _sanitize_graph_section(value)
 
 
 class KbGraphResponse(BaseModel):

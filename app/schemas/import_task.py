@@ -1,10 +1,11 @@
 """
 知识文档导入任务相关 Pydantic Schema。
 """
+import re
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 ImportTaskStatus = Literal["pending", "processing", "success", "failed"]
 ImportTaskStage = Literal[
@@ -22,6 +23,85 @@ ImportTaskStage = Literal[
     "success",
     "failed",
 ]
+
+
+_EXCEPTION_PREFIX_RE = re.compile(r"^[A-Za-z_][\w.]*(?:Error|Exception):\s*")
+# 历史任务可能把 Python 内部错误原文落进了 error_message（如
+# "name 'vlm_record' is not defined"）。这类信息对用户没有可操作性，
+# 响应前统一换成可操作的提示，真实原因只留在后端日志里。
+_INTERNAL_ERROR_RE = re.compile(
+    r"name '.+' is not defined"
+    r"|local variable '.+' referenced before assignment"
+    r"|object has no attribute"
+    r"|object is not subscriptable"
+    r"|object is not callable"
+    r"|unsupported operand type"
+    r"|takes \d+ positional arguments? but \d+ (?:was|were) given"
+    r"|missing \d+ required positional arguments?"
+    r"|list index out of range"
+)
+_FRIENDLY_INTERNAL_ERROR = (
+    "文件处理失败：处理过程中出现内部错误，请重新导入；若仍失败，请联系管理员。"
+)
+
+
+def _sanitize_error_message(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return value
+    text = _EXCEPTION_PREFIX_RE.sub("", value).strip() or value
+    if _INTERNAL_ERROR_RE.search(text):
+        return _FRIENDLY_INTERNAL_ERROR
+    return text
+
+
+# 图库异常可能带出服务器地址、Cypher 和驱动堆栈；只允许在后台日志里出现。
+_GRAPH_INTERNAL_ERROR_RE = re.compile(
+    r"GraphError|Cypher 执行失败|Neo4j|IPv4Address|ResolvedIPv4Address"
+    r"|defunct connection|bolt://|neo4j://|Traceback \(most recent call last\)"
+    r"|File \"[^\"]+\", line \d+|\b(?:\d{1,3}\.){3}\d{1,3}\b",
+    re.IGNORECASE,
+)
+_FRIENDLY_GRAPH_ERROR = (
+    "知识图谱构建失败：图数据库暂时不可用，请稍后重试；若仍失败，请联系管理员。"
+)
+
+
+def _sanitize_graph_text(value: str) -> str:
+    return _FRIENDLY_GRAPH_ERROR if _GRAPH_INTERNAL_ERROR_RE.search(value) else value
+
+
+def _sanitize_graph_section(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    section = dict(value)
+    if isinstance(section.get("error"), str):
+        section["error"] = _sanitize_graph_text(section["error"])
+    errors = section.get("errors")
+    if isinstance(errors, list):
+        cleaned: list[Any] = []
+        for item in errors:
+            if isinstance(item, str):
+                cleaned.append(_sanitize_graph_text(item))
+            elif isinstance(item, dict):
+                nested = dict(item)
+                if isinstance(nested.get("error"), str):
+                    nested["error"] = _sanitize_graph_text(nested["error"])
+                cleaned.append(nested)
+            else:
+                cleaned.append(item)
+        section["errors"] = cleaned
+    return section
+
+
+def _sanitize_result_graph_errors(value: Optional[dict]) -> Optional[dict]:
+    """响应前清理历史任务结果里的图谱内部错误，保留日志中的完整原因。"""
+    if not isinstance(value, dict):
+        return value
+    result = dict(value)
+    for key in ("kg", "kg_global"):
+        if isinstance(result.get(key), dict):
+            result[key] = _sanitize_graph_section(result[key])
+    return result
 
 
 class ImportTask(BaseModel):
@@ -56,6 +136,18 @@ class ImportTask(BaseModel):
     updated_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+    @field_validator("error_message")
+    @classmethod
+    def _strip_exception_class(cls, value: Optional[str]) -> Optional[str]:
+        """历史任务里可能存了 RuntimeError: 前缀 / 程序内部错误，响应前清理。"""
+        return _sanitize_error_message(value)
+
+    @field_validator("result")
+    @classmethod
+    def _strip_graph_internal_errors(cls, value: Optional[dict]) -> Optional[dict]:
+        """历史结果里的 Neo4j 地址、Cypher 与堆栈不能回传给用户。"""
+        return _sanitize_result_graph_errors(value)
 
 
 class ImportTaskListResponse(BaseModel):
@@ -270,3 +362,8 @@ class ImportBatchSummary(BaseModel):
     error_message: Optional[str]
     created_at: Optional[datetime]
     updated_at: Optional[datetime]
+
+    @field_validator("error_message")
+    @classmethod
+    def _clean_error_message(cls, value: Optional[str]) -> Optional[str]:
+        return _sanitize_error_message(value)

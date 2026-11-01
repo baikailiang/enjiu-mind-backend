@@ -366,7 +366,7 @@ class Settings(BaseSettings):
     VLM_MAX_CALLS_PER_VIDEO: int = 200
     # 单次请求超时（秒）、单次回答的 token 上限
     VLM_TIMEOUT: int = 120
-    VLM_MAX_TOKENS: int = 512
+    VLM_MAX_TOKENS: int = 2048
     # 单个窗口失败重试几次（网络抖动很常见），用完还失败就跳过这个窗口
     VLM_MAX_RETRIES: int = 2
     # 画面描述的提示词。要的是能被检索命中的客观描述，不是文学化解说
@@ -477,6 +477,13 @@ class Settings(BaseSettings):
     RAG_RERANK_TIMEOUT: float = 8.0
     # 最多把多少条融合候选送去重排（最终仍只返回 top_k 条）
     RAG_RERANK_TOP_N: int = 20
+    # 音视频转写命中后的块内句级定位：字面分达到快路径阈值就直接采用；
+    # 否则用当前知识库的向量模型比较块内候选句，选出语义最相关的一句。
+    # 画面描述块（content_kind=visual）不参与这一步。
+    RAG_SENTENCE_ALIGN_SEMANTIC_ENABLED: bool = True
+    RAG_SENTENCE_ALIGN_LEXICAL_FAST_SCORE: float = 0.55
+    RAG_SENTENCE_ALIGN_SEMANTIC_MIN_SCORE: float = 0.5
+    RAG_SENTENCE_ALIGN_SEMANTIC_MARGIN: float = 0.1
 
     # 原文档存储适配器（app/services/storage）：local=本地磁盘（默认零依赖），
     # minio=自建 MinIO/S3（私有化交付）。业务层只依赖 BaseStorage，切换无需改代码
