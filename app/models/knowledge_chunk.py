@@ -39,6 +39,9 @@ class KnowledgeChunk(Base):
         String(512), nullable=True, comment="标题路径"
     )
     content: Mapped[str] = mapped_column(Text, nullable=False, comment="分块正文")
+    parent_content: Mapped[Optional[str]] = mapped_column(
+        Text, nullable=True, comment="父块正文：表格整表或所在小节，命中子块后展开"
+    )
     start_ms: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, comment="音视频起始毫秒；文档为 0"
     )

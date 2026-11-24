@@ -64,6 +64,11 @@ class KnowledgeImportTask(Base):
     file_size: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, comment="文件大小（字节）"
     )
+    # 原文件内容的 SHA-256：同一知识库重复上传相同内容时直接跳过，
+    # 避免重复向量化与重复消耗概览 / 图谱 Token。存量数据为空。
+    content_hash: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, comment="原文件 SHA-256（导入去重）"
+    )
     source_path: Mapped[str] = mapped_column(
         String(512), nullable=False, default="", comment="上传文件落盘路径"
     )
@@ -84,6 +89,12 @@ class KnowledgeImportTask(Base):
     )
     parent_task_id: Mapped[Optional[str]] = mapped_column(
         String(32), nullable=True, index=True, comment="父任务标识"
+    )
+    folder_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="目录文件夹；空表示根目录"
+    )
+    sort_order: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, comment="目录内排序"
     )
     task_type: Mapped[str] = mapped_column(
         String(32), nullable=False, default="document", comment="任务类型"

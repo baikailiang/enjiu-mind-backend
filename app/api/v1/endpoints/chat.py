@@ -387,11 +387,13 @@ def _resolve_kb_scope(
 
 
 def _resolve_models(
-    db: Session, ctx: Any
+    db: Session, ctx: Any, model_id: Optional[int] = None
 ) -> tuple[Any, Any, Optional[str]]:
     """解析作答模型与改写模型；失败不在这里中断，交给流内按有无命中处理。"""
     try:
-        answer = rag_chat_service.resolve_chat_llm(db, tenant_id=ctx.tenant_id)
+        answer = rag_chat_service.resolve_chat_llm(
+            db, model_id=model_id, tenant_id=ctx.tenant_id
+        )
         llm_error = None
     except Exception as exc:  # noqa: BLE001
         log.exception("RAG 作答模型解析失败")
@@ -570,6 +572,13 @@ def _stream_response(
                 yield _sse("done", done_payload(fallback_status, error=True))
                 return
 
+            # 父子检索：命中子块后补父块正文（整表 / 所在小节）给大模型。
+            # 读库失败只降级为子块上下文，不能打断已经开始的回答
+            try:
+                with SessionLocal() as parent_session:
+                    rag_chat_service.attach_parent_context(parent_session, hits)
+            except Exception:  # noqa: BLE001
+                log.warning("RAG 父块上下文读取失败，降级为子块", exc_info=True)
             sources = [rag_chat_service.hit_to_source(hit) for hit in hits]
             source_payloads = [source.to_dict() for source in sources]
             if source_payloads:
@@ -832,7 +841,7 @@ async def rag_chat_stream(
     embedding_config = rag_chat_service.resolve_kb_embedding(
         db, kb_id, tenant_id=ctx.tenant_id
     )
-    answer_llm, rewrite_llm, llm_error = _resolve_models(db, ctx)
+    answer_llm, rewrite_llm, llm_error = _resolve_models(db, ctx, body.model_id)
     permission = ctx.milvus_prefilter()
 
     try:
@@ -950,6 +959,22 @@ def get_rag_conversation(
     conv_service.reconcile_stale_streams(db, conversation_id)
     db.refresh(conversation)
     return _conversation_out(conversation)
+
+
+@router.post(
+    "/conversations/{conversation_id}/stop",
+    summary="停止当前生成",
+)
+def stop_rag_conversation(
+    conversation_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    ctx: PermissionDep,
+) -> dict:
+    conversation = conv_service.get_owned_conversation(db, conversation_id, ctx)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    stopped = conv_service.stop_active_streams(db, conversation)
+    return {"conversation_id": conversation_id, "stopped": stopped}
 
 
 @router.patch(

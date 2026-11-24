@@ -177,7 +177,13 @@ class TestReindexExecution:
 
         def fake_index(**kwargs):
             calls.append(("write", kwargs["task_id"]))
-            return SimpleNamespace(chunk_count=3)
+            return SimpleNamespace(
+                chunk_count=3,
+                collection="test_collection",
+                strategy="structure",
+                rows=[],
+                vector_ids=[],
+            )
 
         monkeypatch.setattr(document_indexer, "index_markdown", fake_index)
 

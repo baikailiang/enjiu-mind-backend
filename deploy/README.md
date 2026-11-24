@@ -12,7 +12,9 @@
 | 向量库 | Milvus 2.5 + etcd | `vector` |
 | 本地向量化 | Hugging Face TEI + `BAAI/bge-m3` | `vector` |
 | 知识图谱 | Neo4j 5 | `graph` |
-| 长期记忆 | agent-engine + mem0 + pgvector | `memory` |
+| 文档智能体 | agent-engine（dsh + 文档工具） | 常驻 |
+| 任务智能体 | agent-engine-task（dsh + shell/文件 + 任务工具） | 常驻 |
+| 长期记忆 | agent-engine-memory（独立服务）+ mem0 + pgvector | `memory` |
 | 代码沙箱 | OpenSandbox server + 宿主 Docker | `sandbox` |
 | 钉钉/飞书/企微 | 三个独立渠道进程 | `channels` |
 | 前端 | Next.js 镜像 | `frontend` |
@@ -52,7 +54,7 @@ sudo sysctl -p
 cd /opt/enjiu-mind-backend
 cp deploy/.env.full.example deploy/.env
 vi deploy/.env
-#    必填：DOMAIN、DEEPSEEK_API_KEY
+#    必填：DOMAIN、LLM_API_KEY；本地模型还要填 LLM_MODEL
 #    __GENERATE__ 会自动生成随机密码
 
 # 3) 一键部署
@@ -81,7 +83,7 @@ CPU 版本保持原样；GPU 是叠加出来的另一套编排，随时可以二
 ```bash
 cd enjiu-mind-backend
 cp deploy/.env.full.example deploy/.env
-vi deploy/.env        # DOMAIN、DEEPSEEK_API_KEY
+vi deploy/.env        # DOMAIN、LLM_API_KEY、LLM_MODEL
 bash deploy/install.sh --gpu --domain=ai.example.com
 ```
 
@@ -134,13 +136,61 @@ GPU 包与 CPU 包不能混用（`manifest.env` 会标记 `BUNDLE_KIND`，安装
    - API Base：`http://tei:80/v1`
    - 维度：`1024`
    - 设为默认
-2. 模型中心 → 深度思考：登记 LLM（API Base / Key）
+2. 模型中心 → 深度思考：登记 LLM（API Base / Key），并设一个默认模型
+   - 任务中心和文档问答里的模型下拉都来自这里；选中后按次传给 agent-engine，覆盖引擎默认模型。
+   - 若模型跑在宿主机，API Base 填 `http://host.docker.internal:<端口>/v1`，不要填 `127.0.0.1`（compose 已为 api、两个 agent-engine 和 mem0 配置 host-gateway）。
+   - 本地模型的实际模型 ID 同时填到 `.env` 的 `LLM_MODEL`，作为模型中心不可用或调用方未选模型时的兜底。
 3. 模型中心 → 视觉理解：需要图片/视频理解时登记
 4. 知识库：新建并导入文档，确认能检索
 5. 渠道：填钉钉/飞书/企微凭据；有平台回调的渠道填 `https://域名/api/v1/channels/...`
 6. 智能体：创建应用、开启长期记忆、配置分享访问控制
 
 > 注意：知识库实际使用哪个向量模型，只认“模型中心 → 向量模型”的记录；`LOCAL_EMBEDDING_API_BASE` 只用于本地默认与全局图谱。`EMBEDDING_BATCH_SIZE` 必须 ≤ TEI 的 `TEI_MAX_CLIENT_BATCH_SIZE`。
+
+### 智能体引擎（文档 / 任务）
+
+一键部署会启动四个相互隔离的 agent-engine：
+
+- `agent-engine`：文档智能体；`disable_shell_tools=true`、只读文档工具；
+- `agent-engine-task`：通用任务智能体；`disable_shell_tools=false`、`include_editor_tool=true`、`sandbox.mode=workspace-write`，工具目录为 `tools_task`；
+- `agent-engine-team`：Team 智能体引擎；独立 DSH_HOME/工作区/Token，使用 `config.team.yaml` 的 Team presets；
+- `agent-engine-memory`：平台级长期记忆；runtime 固定 mock，只提供 `/v1/memory/*`，记忆正文存 mem0。
+
+四者使用独立 DSH_HOME（记忆服务不需要）、工作区、storage 和引擎 Token；文档工具和任务工具分别通过 `AGENT_TOOL_TOKEN` / `AGENT_TASK_TOOL_TOKEN` 回调 `http://api:8000`。Team 引擎只在团队任务时使用，未配置 `AGENT_TEAM_ENGINE_URL` 时团队模式不可用。任务引擎不再保存平台记忆，recall/capture 全部转发到 `agent-engine-memory`（`TASK_MEMORY_REMOTE_URL` / `TASK_MEMORY_REMOTE_TOKEN`）。
+
+**可选：把任务/Team 引擎的 shell/fs 切到 OpenSandbox（B1）**  
+在测试租户先设置：
+
+```env
+OPENSANDBOX_ENABLED=true
+DSH_SANDBOX_BACKEND=opensandbox
+```
+
+引擎会通过 `dsh-opensandbox-bridge` 插件替换 `ctx.shell`/`ctx.fs`，模型仍看到 `bash/read/write`，但执行发生在 OpenSandbox 容器内；OpenSandbox 不可用时执行失败关闭，不回退宿主机。默认 `local`，不影响现有任务/文档引擎。
+
+**OpenSandbox P0 安全基线**  
+`sandbox/sandbox.toml.template` 现在强制：
+
+- `[server]` 通过 `OPENSANDBOX_SERVER_API_KEY` 启用 API Key，不再使用 `OPENSANDBOX_INSECURE_SERVER=YES`；
+- `[egress]` 使用 `mode = "dns+nft"`，阻断 DNS、直连 IP、云元数据和内网访问；
+- `[storage] allowed_host_paths = []`，拒绝所有宿主 bind mount；
+- `[docker] sandbox_binds = []`，不允许 Server 级全局宿主挂载；
+- `[docker] publish_host` 默认 `172.17.0.1`，不要把 40000–60000 端口发布到 `0.0.0.0`。
+
+部署后至少验证：无 Key/错 Key 返回 401；带 `networkPolicy` 的沙箱内 `curl 1.1.1.1`、`curl 169.254.169.254`、访问内网服务均失败；带 host volume 的创建被拒绝。
+
+任务引擎启用 dsh 原生 subagent：子代理继承父任务的工作目录、模型和工具，通过 `send_message` 回传结果；委派深度由 `native_subagent_max_depth` 控制（默认 1，禁止子代理继续委派）。
+
+agent-engine 镜像构建时会从 `DSH_REPO_URL` 安装 dsh SDK，并编译 `plugins/tool-bridge`。任务引擎使用 dsh 原生 subagent，**必须把 `DSH_REF` 固定到包含 `@deepseek-ai/dsh-subagent` 的 tag**；当前默认固定为 `dsh-v0.2.2-rc.2`。dsh 0.2.2-rc.2 要求 Node.js >=24.9，镜像使用 `node:24-bookworm-slim` 提供 Node/npm，本地 `start-local.bat` 也会检查 Node 版本。不要使用 `main`，否则上游变化可能让原生工具消失。`DSH_REF` 与 `DSH_NPM_VERSION` 必须成对匹配：前者是源码 tag，后者是 npm 全局运行时版本；升级 dsh 时两个一起改。离线包在制作机上构建镜像，因此服务器不需要再访问 GitHub。
+
+一套 compose 对应一个租户。多租户请为每个租户部署一套，不要多个租户共用一个带有平台 Token 的引擎。
+
+模型配置分两层：
+
+- **用户选择**：任务中心和文档问答的模型下拉都来自模型中心；后端把选中的模型（未选择时用默认模型）随运行请求传给 agent-engine。
+- **部署兜底**：`.env` 只保留 `LLM_BASE_URL`、`LLM_API_KEY`、`LLM_MODEL`。两个 agent-engine 的智能体 YAML 和引擎配置都读取 `${LLM_MODEL:deepseek-flash}`；`MEM0_LLM_MODEL` 留空时由安装脚本自动设为 `LLM_MODEL`，记忆要单独用便宜模型时再覆盖。
+
+也就是说，日常只需要在模型中心选默认模型，并在 `.env` 配一套地址、Key 和兜底模型。用户选中的模型优先于 `LLM_*`。agent-engine 本身仍是 CPU 服务，GPU 只用于 TEI 和 FunASR worker，不需要给 agent-engine 另做 GPU 版本。
 
 ### 知识库音视频上传大小
 
@@ -189,6 +239,10 @@ docker compose --profile tools run --rm migrate
 docker compose up -d
 ```
 
+从旧版本升级到统一模型配置时，在 `.env` 补 `LLM_MODEL`；如果希望记忆也跟随它，把 `MEM0_LLM_MODEL` 留空后重新执行 `install.sh`，脚本会自动补齐。已有值不会被覆盖，需要主动清空。
+
+如果旧 `.env` 里仍是 `DSH_REF=main`，升级前改成 `DSH_REF=dsh-v0.2.2-rc.2`（或另一个包含 `@deepseek-ai/dsh-subagent` 的 tag），否则重建镜像后任务引擎的原生 subagent 可能不可用。
+
 回滚：把 `IMAGE_TAG` 改回旧版本 → `docker compose pull` → `up -d`；若执行过不兼容迁移，先恢复数据库备份。
 
 ## 6. 镜像仓库模式（推荐生产）
@@ -236,7 +290,7 @@ bash deploy/offline-prepare.sh --output=/opt/enjiu-offline
 ```bash
 cd /opt/enjiu-mind-backend
 cp deploy/.env.full.example deploy/.env
-vi deploy/.env          # 填 DOMAIN、DEEPSEEK_API_KEY（或内网 LLM 网关的 Key）
+vi deploy/.env          # 填 DOMAIN、LLM_API_KEY（或内网 LLM 网关的 Key）、LLM_MODEL
 
 bash deploy/install.sh   --domain=ai.example.com   --offline-bundle=/opt/enjiu-offline   --verify-bundle          # 可选：先校验 SHA256SUMS
 ```
@@ -283,12 +337,12 @@ bash deploy/install.sh   --domain=ai.example.com   --offline-bundle=/opt/enjiu-o
 
 **IP 白名单/客户端限额不准**：请求必须经过 nginx，且 nginx 覆盖 `X-Forwarded-For`；后端启动参数带 `--proxy-headers`。
 
-**内存不足**：worker 的 `CELERY_CONCURRENCY` 调成 1；Milvus/TEI/Neo4j 内存参数下调；或拆到多台机器。
+**内存不足**：把 `CELERY_IMPORT_CONCURRENCY`（导入 worker）和 `CELERY_MAINTENANCE_CONCURRENCY`（维护 worker）调成 1；Milvus/TEI/Neo4j 内存参数下调；或拆到多台机器。
 
 ## 10. 安全清单
 
 - `.env` 权限 600，不提交仓库
 - `APP_DEBUG=False`，`SECRET_KEY` 必须是随机值
 - 只暴露 80/443；MySQL/Redis/MinIO/Milvus/Neo4j/TEI/沙箱全部走内部网络
-- `DEEPSEEK_API_KEY`、渠道密钥只放 `.env`
+- `LLM_API_KEY`、渠道密钥只放 `.env`
 - 定期更新基础镜像与依赖

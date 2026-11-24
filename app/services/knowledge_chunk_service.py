@@ -226,6 +226,7 @@ def replace_auto_chunks(
                 content_kind=str(row.get("content_kind") or "text"),
                 section=row.get("section") or None,
                 content=str(row.get("text") or ""),
+                parent_content=row.get("parent_content") or None,
                 start_ms=int(row.get("start_ms") or 0),
                 end_ms=int(row.get("end_ms") or 0),
                 speakers=str(row.get("speakers") or ""),
@@ -277,6 +278,25 @@ def list_chunks(
 def get_chunk(db: Session, task: KnowledgeImportTask, chunk_id: int) -> KnowledgeChunk:
     chunk = db.get(KnowledgeChunk, chunk_id)
     if chunk is None or chunk.task_id != task.task_id:
+        raise ChunkError("切片不存在", code="CHUNK_NOT_FOUND", status=404)
+    return chunk
+
+
+def get_chunk_by_index(
+    db: Session, task: KnowledgeImportTask, chunk_index: int
+) -> KnowledgeChunk:
+    """按切片序号取完整分块。
+
+    引用溯源用：来源 payload 只带预览，用户点「查看完整切片」时按序号回读。
+    已停用的切片也允许读——它可能是历史回答引用过的证据，只是不再参与检索。
+    """
+    chunk = db.scalar(
+        select(KnowledgeChunk).where(
+            KnowledgeChunk.task_id == task.task_id,
+            KnowledgeChunk.chunk_index == chunk_index,
+        )
+    )
+    if chunk is None:
         raise ChunkError("切片不存在", code="CHUNK_NOT_FOUND", status=404)
     return chunk
 

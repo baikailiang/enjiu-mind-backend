@@ -4,7 +4,7 @@
 在 worker 里由 `import_task_service` 在解析成功之后调用，链路是：
 
     document_parser（docling 解析 / OCR / 纯文本直读）-> Markdown 正文
-      -> text_chunker 按向导的切分策略分块（语义 / 固定长度）
+      -> text_chunker 按向导的切分策略分块（自动 / 语义 / 结构）
       -> 按模型来源路由向量化（见 `_embed_texts`）：知识库选的智谱模型走
          zhipu_embedding_client、阿里云百炼走 dashscope_embedding_client，
          其余（本地部署、别家厂商）走 embedding_client 的通用 OpenAI 兼容接口
@@ -42,6 +42,8 @@ class DocumentIndexResult:
     # 分块管理落库用：去掉 vector 后的 Milvus 行 + 对应的主键
     rows: list[dict] = field(default_factory=list)
     vector_ids: list[int] = field(default_factory=list)
+    # 切分质量摘要（策略、表格完整率、回落原因等），写进任务结果供前端展示
+    quality: dict = field(default_factory=dict)
 
 
 def is_configured(embedding_config: Optional[EmbeddingConfig] = None) -> bool:
@@ -85,11 +87,12 @@ def _semantic_embedder(
 ) -> Optional[text_chunker.Embedder]:
     """语义切分要用的向量接口；不该用时返回 None，分块那边会按结构打包。
 
-    只有「语义切分 + 开关打开 + 配了向量服务」三样都齐才给。这一轮向量化是为了找
-    语义边界额外做的：导入会变慢；向量模型若来自第三方厂商，这一轮同样按量计费。
-    所以留了 `SEMANTIC_CHUNK_EMBEDDING` 这个开关，出问题能一键关掉、不用发版。
+    只有「auto / semantic + 开关打开 + 配了向量服务」才给；auto 最终会不会真的
+    用上由文档画像决定，给了也不会白算。这一轮向量化是为了找语义边界额外做的：
+    导入会变慢；向量模型若来自第三方厂商，这一轮同样按量计费。所以留了
+    `SEMANTIC_CHUNK_EMBEDDING` 这个开关，出问题能一键关掉、不用发版。
     """
-    if options.strategy != text_chunker.STRATEGY_SEMANTIC:
+    if options.strategy == text_chunker.STRATEGY_STRUCTURE:
         return None
     if not settings.SEMANTIC_CHUNK_EMBEDDING:
         log.debug("语义边界的向量计算已关闭（SEMANTIC_CHUNK_EMBEDDING），按结构打包")
@@ -121,12 +124,13 @@ def index_markdown(
 ) -> DocumentIndexResult:
     """把一份文档（或图片 OCR 结果）的正文向量化入库，返回写入的块数。
 
-    qa_pairs 非空时走问答对那条路：**一组问答一块**，不经过语义 / 定长切分——
+    qa_pairs 非空时走问答对那条路：**一组问答一块**，不经过普通切分——
     问答对本来就是完整的检索单元，切开只会让问题留在这一块、答案跑到下一块。
 
     任何一步失败都抛 RuntimeError：上层会把它落到任务的失败原因里，
     毕竟「解析成功但没进向量库」的任务看起来是成功的，最容易埋坑。
     """
+    quality: dict = {}
     if qa_pairs:
         from app.services import qa_document
 
@@ -134,18 +138,22 @@ def index_markdown(
         strategy = qa_document.RESULT_STRATEGY_LABEL
     else:
         options = text_chunker.options_from_config(config)
-        chunks = text_chunker.chunk_markdown(
+        plan = text_chunker.plan_chunks(
             markdown,
             options,
             embedder=_semantic_embedder(options, embedding_config, progress),
         )
-        strategy = options.strategy
+        chunks = plan.chunks
+        strategy = plan.strategy
+        quality = plan.quality.to_dict()
 
     if progress:
         progress("chunking", 50, "内容切分完成")
     if not chunks:
         log.info("文档没有可向量化的正文，跳过：task_id=%s", task_id)
-        return DocumentIndexResult(0, settings.MILVUS_COLLECTION, strategy)
+        return DocumentIndexResult(
+            0, settings.MILVUS_COLLECTION, strategy, quality=quality
+        )
 
     media_type = resolve_media_type(filename)
     content_kind = _content_kind(media_type)
@@ -215,4 +223,9 @@ def index_markdown(
         {key: value for key, value in row.items() if key != "vector"}
         for row in rows
     ]
-    return DocumentIndexResult(inserted, collection, strategy, chunk_rows, vector_ids)
+    # 父块正文只落 MySQL，不写 Milvus（Milvus 行已在上面的 insert 用完）
+    for chunk_row, chunk in zip(chunk_rows, chunks):
+        chunk_row["parent_content"] = chunk.parent_text
+    return DocumentIndexResult(
+        inserted, collection, strategy, chunk_rows, vector_ids, quality
+    )

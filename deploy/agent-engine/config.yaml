@@ -1,70 +1,67 @@
-# agent-engine 配置（挂载到 /app/config.yaml）
-# 用途：enjiu-mind 的长期记忆（/v1/memory capture/recall/upsert）。
-# 存储：SQLite（engine-data 卷）；记忆本身落 mem0-server + pgvector。
+# 文档智能体引擎（Docker）。
+#
+# 只负责文档问答，不再承担记忆接口；平台记忆在独立的 agent-engine-memory。
+# 文档智能体只读，不开启 shell/editor。任务智能体使用独立的 agent-engine-task 实例。
 server:
   host: 0.0.0.0
   port: 9000
   token: "${ENGINE_TOKEN}"
 
 storage:
-  url: "sqlite+aiosqlite:///./data/engine.db"
+  url: "sqlite+aiosqlite:///./data/engine-document.db"
 
 runtime:
-  type: mock
-  max_delegate_depth: 3
-  max_concurrent_delegations: 8
+  type: dsh
+  dsh:
+    home: "${DSH_HOME:/app/data/dsh-home-document}"
+    profile: sdk-minimal
+    provider: deepseek-official
+    model: "${LLM_MODEL:deepseek-flash}"
+    max_tokens: 49152
+    request_timeout_s: 600
+    initialize_timeout_s: 120
+    workers: 2
+    api_key_env: LLM_API_KEY
+    base_url_env: LLM_BASE_URL
+    keep_alive_s: 600
+    include_tool_bridge: true
+    include_editor_tool: false
+    disable_shell_tools: true
+    system_prompt_env: DSH_SYSTEM_PROMPT
+    sandbox:
+      mode: workspace-write
+      additional_writable_roots: []
+    prewarm:
+      enabled: true
+      agents: ["document-analyst"]
+      keep_seconds: 600
+      ready_timeout_s: 120
 
 models:
   providers: {}
 
 workspace:
-  root: ./data/ws
+  root: /app/data/ws-document
   retention_s: 86400
 
 limits_defaults:
-  timeout_s: 300
-  max_turns: 20
-  max_tokens_budget: 200000
+  timeout_s: 180
+  max_turns: 12
+  max_tokens_budget: 150000
 
 tools:
+  # ./tools/document_tools.py 启动时自动加载
   dirs: [./tools_builtin, ./tools]
   execute_remote_in_mock: false
 
 agents_dir: ./agents
-mcp_servers: {}
 skills_dir: ./skills
+mcp_servers: {}
 
-# 长期记忆：运行前召回注入、运行后自动沉淀
+# 供工作流长期记忆使用；document-analyst 自身 memory.enabled=false
 memory:
-  enabled: true
-  backend: mem0-server
-  extraction:
-    enabled: true
-    raw_fallback: false
-    timeout_s: 20
-    max_items: 5
-  base_url: http://mem0:8888
-  api_key_env: ""
-  api_key_header: X-API-Key
-  timeout_s: 30
-  # 引擎级抽取使用的 LLM（不是 mem0 的抽取配置时也走这里）
-  llm:
-    provider: deepseek
-    model: deepseek-chat
-    api_key_env: DEEPSEEK_API_KEY
-    base_url: https://api.deepseek.com/v1
-    max_tokens: 2000
-  inject:
-    top_k: 5
-    min_score: 0.0
-    min_confidence: 0.5
-    max_chars: 4000
-  capture_on_completion: true
-  capture_max_chars: 12000
-  default_user_id: anonymous
+  # 文档引擎不再持有平台记忆；记忆读写统一走 agent-engine-memory。
+  enabled: false
 
 deployment:
   mode: local
-
-tenancy:
-  enabled: false

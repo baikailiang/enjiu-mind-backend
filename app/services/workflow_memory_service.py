@@ -100,8 +100,25 @@ _ENTITY_STOPWORDS = {
 }
 
 
+def _memory_engine_url() -> str:
+    return str(
+        settings.MEMORY_ENGINE_URL
+        or settings.WORKFLOW_LONG_MEMORY_ENGINE_URL
+        or settings.AGENT_ENGINE_URL
+        or ""
+    ).rstrip("/")
+
+
+def _memory_namespace() -> str:
+    return str(
+        settings.MEMORY_ENGINE_NAMESPACE
+        or settings.WORKFLOW_LONG_MEMORY_NAMESPACE
+        or "enjiu-mind"
+    )
+
+
 def enabled() -> bool:
-    return bool(settings.AGENT_ENGINE_URL)
+    return bool(_memory_engine_url())
 
 
 def _user_key(tenant_id: Any, user_id: Any) -> str:
@@ -113,7 +130,7 @@ def _get_client() -> httpx.AsyncClient:
     global _client
     if _client is None or _client.is_closed:
         _client = httpx.AsyncClient(
-            base_url=str(settings.AGENT_ENGINE_URL).rstrip("/"),
+            base_url=_memory_engine_url(),
             timeout=httpx.Timeout(float(settings.WORKFLOW_LONG_MEMORY_TIMEOUT_S)),
             # agent-engine 是内网服务：默认不走系统代理，避免本地代理把请求拦成 502。
             trust_env=settings.AGENT_ENGINE_TRUST_ENV,
@@ -123,7 +140,12 @@ def _get_client() -> httpx.AsyncClient:
 
 def _headers() -> dict[str, str]:
     headers: dict[str, str] = {}
-    token = str(settings.AGENT_ENGINE_TOKEN or "").strip()
+    token = str(
+        settings.MEMORY_ENGINE_TOKEN
+        or settings.WORKFLOW_LONG_MEMORY_ENGINE_TOKEN
+        or settings.AGENT_ENGINE_TOKEN
+        or ""
+    ).strip()
     if token:
         headers["X-Engine-Token"] = token
     return headers
@@ -361,7 +383,7 @@ async def _search(
     body = {
         "query": query,
         "user_id": user_id,
-        "agent_id": str(settings.WORKFLOW_LONG_MEMORY_NAMESPACE),
+        "agent_id": _memory_namespace(),
         "top_k": top_k,
         "metadata": metadata,
     }
@@ -385,7 +407,7 @@ async def _list_recent(
     """按时间倒序列出最近记忆；只保留用户级和当前任务级。"""
     params = {
         "user_id": user_id,
-        "agent_id": str(settings.WORKFLOW_LONG_MEMORY_NAMESPACE),
+        "agent_id": _memory_namespace(),
         "limit": limit,
     }
     kwargs: dict[str, Any] = {"params": params, "headers": _headers()}
@@ -437,6 +459,116 @@ async def list_memories(
     return [{key: value for key, value in row.items() if key != "_recent"} for row in rows]
 
 
+async def _all_rows(tenant_id: Any, user_id: Any, limit: int = 500) -> list[dict[str, Any]]:
+    """平台记忆：读取当前用户在同一记忆命名空间下的全部 user/task 记忆。"""
+    params = {
+        "user_id": _user_key(tenant_id, user_id),
+        "agent_id": _memory_namespace(),
+        "limit": max(1, min(int(limit or 500), 500)),
+    }
+    response = await _get_client().get(
+        "/v1/memory/memories", params=params, headers=_headers()
+    )
+    response.raise_for_status()
+    payload = response.json()
+    rows = payload.get("memories") if isinstance(payload, dict) else None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+async def list_platform_memories(
+    tenant_id: Any,
+    user_id: Any,
+    *,
+    source_type: str = "",
+    scope: str = "",
+    type_: str = "",
+    keyword: str = "",
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """设置页「记忆中心」：当前用户跨应用、跨任务的平台记忆。"""
+    if not enabled():
+        return []
+    try:
+        rows = await _all_rows(tenant_id, user_id, max(limit, 200))
+    except Exception as exc:  # noqa: BLE001 - 统一转成 503
+        log.warning("平台记忆列表读取失败：%s", exc)
+        raise MemoryServiceError("长期记忆服务暂不可用") from exc
+    query = str(keyword or "").strip().lower()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        if source_type and str(metadata.get("source_type") or "") != source_type:
+            continue
+        if scope and str(metadata.get("scope") or "") != scope:
+            continue
+        if type_ and str(metadata.get("type") or "") != type_:
+            continue
+        content = str(row.get("memory") or "")
+        if query and query not in content.lower():
+            continue
+        result.append(row)
+    result.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
+    return result[: max(1, min(int(limit or 200), 500))]
+
+
+async def update_platform_memory(
+    tenant_id: Any, user_id: Any, memory_id: Any, *, content: str
+) -> bool:
+    rows = await _all_rows(tenant_id, user_id)
+    target = next(
+        (row for row in rows if str(row.get("id") or "") == str(memory_id)),
+        None,
+    )
+    if target is None:
+        return False
+    metadata = target.get("metadata") if isinstance(target.get("metadata"), dict) else {}
+    return await update_memory(
+        tenant_id,
+        user_id,
+        memory_id,
+        content=content,
+        task_id=str(metadata.get("task_id") or ""),
+    )
+
+
+async def delete_platform_memory(
+    tenant_id: Any, user_id: Any, memory_id: Any
+) -> bool:
+    rows = await _all_rows(tenant_id, user_id)
+    target = next(
+        (row for row in rows if str(row.get("id") or "") == str(memory_id)),
+        None,
+    )
+    if target is None:
+        return False
+    metadata = target.get("metadata") if isinstance(target.get("metadata"), dict) else {}
+    return await delete_memory(
+        tenant_id,
+        user_id,
+        memory_id,
+        task_id=str(metadata.get("task_id") or ""),
+    )
+
+
+async def resolve_platform_memory(
+    tenant_id: Any, user_id: Any, memory_id: Any
+) -> bool:
+    rows = await _all_rows(tenant_id, user_id)
+    target = next(
+        (row for row in rows if str(row.get("id") or "") == str(memory_id)),
+        None,
+    )
+    if target is None:
+        return False
+    metadata = target.get("metadata") if isinstance(target.get("metadata"), dict) else {}
+    return await resolve_conflict(
+        tenant_id,
+        user_id,
+        memory_id,
+        task_id=str(metadata.get("task_id") or ""),
+    )
+
+
 async def _capture_turn(
     tenant_id: Any,
     user_id: Any,
@@ -452,10 +584,16 @@ async def _capture_turn(
     """把一轮问答交给 agent-engine 的通用记忆内核（抽取/分类/槽位/冲突）。"""
     body: dict[str, Any] = {
         "user_id": _user_key(tenant_id, user_id),
-        "agent_id": str(settings.WORKFLOW_LONG_MEMORY_NAMESPACE),
+        "agent_id": _memory_namespace(),
         "user_text": str(user_text or "")[:_MAX_CAPTURE_CHARS],
         "assistant_text": str(assistant_text or "")[:_MAX_CAPTURE_CHARS],
         "task_id": str(task_id or ""),
+        "metadata": {
+            "source_type": "workflow",
+            "source_id": f"workflow:{workflow_id or app_id or ''}",
+            "app_id": app_id,
+            "workflow_id": workflow_id,
+        },
         "evidence": {
             "run_id": run_id,
             "app_id": app_id,
@@ -501,7 +639,7 @@ async def _recall_context(
     """调用 agent-engine 的通用召回内核；失败由 recall 统一熔断处理。"""
     body = {
         "user_id": _user_key(tenant_id, user_id),
-        "agent_id": str(settings.WORKFLOW_LONG_MEMORY_NAMESPACE),
+        "agent_id": _memory_namespace(),
         "query": str(query or "").strip()[:_MAX_RECALL_QUERY_CHARS],
         "task_id": str(task_id or ""),
         "scopes": ["user", "task"],
@@ -554,7 +692,7 @@ async def _add(content: str, user_key: str, metadata: dict[str, Any]) -> bool:
     body: dict[str, Any] = {
         "content": str(content or "").strip()[:_MAX_CAPTURE_CHARS],
         "user_id": user_key,
-        "agent_id": str(settings.WORKFLOW_LONG_MEMORY_NAMESPACE),
+        "agent_id": _memory_namespace(),
         "metadata": metadata,
     }
     if not body["content"]:
@@ -586,7 +724,7 @@ async def _upsert(
     body: dict[str, Any] = {
         "content": str(content or "").strip()[:_MAX_CAPTURE_CHARS],
         "user_id": user_key,
-        "agent_id": str(settings.WORKFLOW_LONG_MEMORY_NAMESPACE),
+        "agent_id": _memory_namespace(),
         "metadata": metadata,
     }
     if idempotency_key:

@@ -219,6 +219,8 @@ class CourseExtraction:
     # 以前只写一条 warning：全部批次失败才抛异常，部分失败则完全静默 ——
     # 用户看到图谱建出来了，并不知道它缺了几批内容。现在原样回传到任务结果里。
     errors: list[str] = field(default_factory=list)
+    # 结果被服务端上限截断等非失败提示（例如节点数超过 KG_MAX_NODES_PER_DOC）
+    warnings: list[str] = field(default_factory=list)
 
     @property
     def node_count(self) -> int:
@@ -292,7 +294,72 @@ def _clean_extraction(payload: dict) -> CourseExtraction:
     return extraction
 
 
-def _build_batches(markdown: str, config: dict) -> list[str]:
+def _apply_limits(extraction: CourseExtraction) -> None:
+    """按配置裁剪单文档的实体/关系数量，并把裁剪情况写进 warnings。
+
+    顺序：先裁工具、再裁实训、再裁知识点，最后才裁课程；裁完统一过滤悬空引用，
+    保证不会留下指向已删除课程的边。
+    """
+    max_nodes = int(settings.KG_MAX_NODES_PER_DOC or 0)
+    if max_nodes > 0 and extraction.node_count > max_nodes:
+        overflow = extraction.node_count - max_nodes
+        for attr in ("tools", "practicums", "knowledge_points"):
+            items = getattr(extraction, attr)
+            cut = min(overflow, len(items))
+            if cut:
+                del items[-cut:]
+                overflow -= cut
+            if overflow <= 0:
+                break
+        if overflow > 0 and extraction.courses:
+            cut = min(overflow, len(extraction.courses))
+            del extraction.courses[-cut:]
+            overflow -= cut
+        extraction.warnings.append(
+            f"实体数量超过上限 {max_nodes}，已截断部分内容"
+        )
+
+    # 裁完节点后过滤引用，避免出现指向已删除实体的边
+    course_names = {course["name"] for course in extraction.courses}
+    practicum_names = {item["name"] for item in extraction.practicums}
+    extraction.knowledge_points = [
+        kp for kp in extraction.knowledge_points if kp["course"] in course_names
+    ]
+    extraction.practicums = [
+        p for p in extraction.practicums if p["course"] in course_names
+    ]
+    extraction.tools = [
+        t for t in extraction.tools if t["practicum"] in practicum_names
+    ]
+    extraction.prerequisites = [
+        p
+        for p in extraction.prerequisites
+        if p["course"] in course_names and p["next"] in course_names
+    ]
+
+    max_edges = int(settings.KG_MAX_EDGES_PER_DOC or 0)
+    if max_edges > 0 and extraction.edge_count > max_edges:
+        overflow = extraction.edge_count - max_edges
+        # 先裁先修关系，再裁工具/实训/知识点（按对主干的贡献从低到高）
+        for attr in ("prerequisites", "tools", "practicums", "knowledge_points"):
+            items = getattr(extraction, attr)
+            cut = min(overflow, len(items))
+            if cut:
+                del items[-cut:]
+                overflow -= cut
+            if overflow <= 0:
+                break
+        extraction.warnings.append(
+            f"关系数量超过上限 {max_edges}，已截断部分内容"
+        )
+
+
+def _build_batches(markdown: str, config: dict) -> tuple[list[str], dict]:
+    """把正文按 KG_CHARS_PER_CALL 攒批，并返回覆盖范围。
+
+    超过 KG_MAX_CALLS_PER_DOC 的尾部不再送模型；coverage 让前端能明确告诉
+    用户“图谱只覆盖了全文的一部分”，而不是静默少抽。
+    """
     from app.services import text_chunker
 
     options = text_chunker.options_from_config(config)
@@ -307,16 +374,28 @@ def _build_batches(markdown: str, config: dict) -> list[str]:
         size += len(chunk.text)
     if current:
         batches.append("\n\n".join(current))
-    return batches[: settings.KG_MAX_CALLS_PER_DOC]
+
+    cap = max(1, int(settings.KG_MAX_CALLS_PER_DOC or 1))
+    used = batches[:cap]
+    total_chars = sum(len(chunk.text) for chunk in chunks)
+    covered_chars = sum(len(batch) for batch in used)
+    coverage = {
+        "total_chars": total_chars,
+        "covered_chars": covered_chars,
+        "batches_total": len(batches),
+        "batches_used": len(used),
+        "truncated": len(batches) > len(used),
+    }
+    return used, coverage
 
 
 def extract_course_structure(
     db, *, task_id: str, filename: str, markdown: str, config: dict,
     progress: Optional[Callable] = None,
     tenant_id: Optional[int] = None,
-) -> tuple[CourseExtraction, str]:
-    """LLM 抽取课程结构，返回（干净化结果, 模型名）。失败抛异常由上层兜底。"""
-    batches = _build_batches(markdown, config)
+) -> tuple[CourseExtraction, str, dict]:
+    """LLM 抽取课程结构，返回（干净化结果, 模型名, 覆盖范围）。失败抛异常由上层兜底。"""
+    batches, coverage = _build_batches(markdown, config)
     if not batches:
         raise RuntimeError("文档没有可抽取的正文")
 
@@ -361,7 +440,8 @@ def extract_course_structure(
     if not merged.node_count and failures == len(batches):
         raise RuntimeError(
             f"全部 {len(batches)} 个批次的图谱抽取都失败：{last_error}")
-    return merged, llm.model
+    _apply_limits(merged)
+    return merged, llm.model, coverage
 
 
 # ═══════════════════════ 写入（写锁规范 + 幂等） ══════════════════════════
@@ -421,9 +501,13 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
        {task}/graph`）是按 `n.task_id` 挑出本任务节点的，没有这个属性就一个节点都
        选不出来；按 provenance 的清理也依赖它回收孤立节点。
     """
-    # 幂等清理：只删本任务 provenance 的关系，孤立动态节点一并回收
+    # 幂等清理：只删本任务 provenance 的关系，孤立动态节点一并回收。
+    # 人工复核建的对标边（source='review'）不能删：队列记录跨任务存活，
+    # 一次重跑就把人确认过的结论抹掉，等于复核白做。
     graph.run(
-        "MATCH ()-[r {task_id: $t}]->() DELETE r WITH count(r) AS _ "
+        "MATCH ()-[r {task_id: $t}]->() "
+        "WHERE coalesce(r.source, '') <> 'review' DELETE r", t=task_id)
+    graph.run(
         "MATCH (n) WHERE n.task_id = $t AND NOT (n)--() DELETE n", t=task_id)
 
     # 专业（动态层 MERGE）
@@ -528,6 +612,25 @@ def _ingest_neo4j(graph: Neo4jGraph, tenant_id: int, kb_id: int, task_id: str,
 # ═══════════════════════ 流水线入口（导入后置任务） ═══════════════════════
 
 
+def _alignment_summary(alignments: list[AlignmentResult],
+                       pending_count: Optional[int]) -> dict:
+    """任务结果里的对齐摘要：优先让「降级」这件事可见。
+
+    `aligned` 只说明命中多少，说不清为什么少；`status=degraded` + `reason`
+    才是「向量服务挂了 / 概念库没灌」时的可操作信息。
+    """
+    reasons = sorted({
+        a.degrade_reason for a in alignments if a.degraded and a.degrade_reason
+    })
+    return {
+        "status": "degraded" if reasons else "ok",
+        "reason": "；".join(reasons)[:300],
+        "total": len(alignments),
+        "aligned": sum(1 for a in alignments if a.matched),
+        "pending_review": pending_count,
+    }
+
+
 def build_for_task(
     db, *, task, markdown: str, config: dict, tenant_id: int,
     progress: Optional[Callable] = None,
@@ -538,21 +641,28 @@ def build_for_task(
     （import_task_service）另有外层保险，双重保证不打断向量化主流程。
     """
     try:
-        extraction, model = extract_course_structure(
+        extraction, model, coverage = extract_course_structure(
             db, task_id=task.task_id, filename=task.filename,
             markdown=markdown, config=config, progress=progress,
             tenant_id=tenant_id)
         # 逐批抽取失败的原因：不能只躺在日志里，要跟着任务结果一起暴露
         errors: list[str] = list(extraction.errors)
+        warnings: list[str] = list(extraction.warnings)
+        if coverage.get("truncated"):
+            warnings.append(
+                f"图谱只覆盖了正文前 {coverage['covered_chars']} / "
+                f"{coverage['total_chars']} 字（达到单文档批数上限 "
+                f"{settings.KG_MAX_CALLS_PER_DOC}），后续内容未参与抽取"
+            )
 
         # 对齐桥梁：知识点文本 -> IndustrySkillConcept（>= 阈值命中）
         kp_texts = [kp["name"] for kp in extraction.knowledge_points]
         alignments = resolve_texts(kp_texts, tenant_id=tenant_id)
         # 回填每个对齐结果对应的图节点 id，供 ETL 建 RESOLVED_TO
         for kp, alignment in zip(extraction.knowledge_points, alignments):
-            alignment.kp_node_id = f"kb{task.kb_id}:kp:{kp['name']}"  # type: ignore[attr-defined]
+            alignment.kp_node_id = f"kb{task.kb_id}:kp:{kp['name']}"
 
-        # 没命中、但拿到了候选的知识点进「待人工复核」队列（以前直接丢弃）。
+        # 没命中的知识点（不管有没有候选）进「待人工复核」队列（以前直接丢弃）。
         # 入队失败不算图谱失败：它只是丢了复核线索，图本身是好的
         pending_count: Optional[int] = None
         try:
@@ -581,6 +691,11 @@ def build_for_task(
             "model": model,
             "store": get_graph().driver_name,
             "errors": errors,
+            "warnings": warnings,
+            "coverage": coverage,
+            # 对齐链路是否降级跑完：向量服务不可用 / 静态概念库为空时，
+            # `aligned` 会异常低，但任务本身仍然是 built —— 前端必须能看见原因。
+            "alignment": _alignment_summary(alignments, pending_count),
         }
         # 全局宏观图谱：与微观图谱**同一次触发**（同一趟 enable_kg），
         # 喂的是这次抽出来的课程结构（见 global_graph.importer 的说明）
@@ -600,7 +715,11 @@ def build_for_task(
 
 
 def cleanup_task(task_id: str) -> None:
-    """任务删除时清理它的图谱 provenance（失败只记日志）。"""
+    """任务删除时清理它的图谱 provenance（失败只记日志）。
+
+    与幂等重跑不同，这里连 source='review' 的对标边一起删：任务本身没了，
+    留着它的知识点节点和人工确认的边只会成为指向已删除文档的悬挂数据。
+    """
     try:
         get_graph().run(
             "MATCH ()-[r {task_id: $t}]->() DELETE r WITH count(r) AS _ "

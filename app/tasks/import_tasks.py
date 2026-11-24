@@ -27,7 +27,7 @@ from app.models.import_task import (
 )
 from app.models.knowledge import KnowledgeBase
 from app.models.url_source import UrlSource
-from app.services import import_task_service, url_crawler
+from app.services import document_map_service, import_task_service, url_crawler
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +63,53 @@ def run_import_task(self: Task, task_id: str) -> str:
     worker_id = f"{self.request.hostname or 'unknown'}:{os.getpid()}"
     outcome = import_task_service.process_task(task_id, worker_id=worker_id)
     log.info("导入任务执行结束：task_id=%s outcome=%s", task_id, outcome)
+    _maybe_schedule_topics(task_id)
     return outcome
+
+
+def _maybe_schedule_topics(task_id: str) -> None:
+    """批次全部终态后投递专题整理；失败只记日志，不影响导入结果。"""
+    db = SessionLocal()
+    try:
+        task = import_task_service.get_by_task_id(db, task_id)
+        if task is None or not task.batch_id or not task.kb_id:
+            return
+        if task.task_type in ("reindex", "url_source"):
+            return
+        batch = import_task_service.get_batch_summary(db, task.kb_id, task.batch_id)
+        if batch.get("pending_tasks") or batch.get("processing_tasks"):
+            return
+        if not batch.get("success_tasks"):
+            return
+        from app.services import knowledge_topic_service
+
+        knowledge_topic_service.enqueue_batch(task.kb_id, task.batch_id)
+    except Exception:  # noqa: BLE001 - 专题整理绝不能影响导入
+        log.warning("专题整理投递检查失败：task_id=%s", task_id, exc_info=True)
+    finally:
+        db.close()
+
+
+@celery_app.task(name="import_tasks.build_document_map", bind=True)
+def build_document_map_task(self: Task, task_id: str) -> str:
+    """为导入成功的文档生成知识地图（目录/章节摘要/表格目录/简报）。
+
+    独立任务：失败只写地图状态，绝不影响已经成功的导入与检索。
+    """
+    db = SessionLocal()
+    try:
+        task = import_task_service.get_by_task_id(db, task_id)
+        if task is None:
+            return "task_not_found"
+        try:
+            row = document_map_service.build_map(db, task)
+            log.info("文档地图生成完成：task_id=%s status=%s", task_id, row.status)
+            return row.status
+        except Exception:  # noqa: BLE001
+            log.exception("文档地图生成失败：task_id=%s", task_id)
+            return "failed"
+    finally:
+        db.close()
 
 
 @celery_app.task(name="import_tasks.run_reindex_task", bind=True)
@@ -199,6 +245,11 @@ def run_url_source(
                     source.last_sync_pages = result.pages_imported
                     source.last_sync_imported = result.pages_imported + result.attachments_imported
                     source.last_sync_failed = 0
+                if result.notes:
+                    # 页面数/总下载量触顶等说明要落到父任务上，用户能看到“为什么少了”
+                    parent.stage_message = "；".join(
+                        part for part in [parent.stage_message, *result.notes] if part
+                    )[:255]
                 parent.finished_at = None if result.task_ids else datetime.now()
                 if source.active_batch_id == batch_id and not result.task_ids:
                     source.active_batch_id = None

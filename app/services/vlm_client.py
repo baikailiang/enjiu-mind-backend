@@ -1,7 +1,7 @@
 """
 画面理解：把视频抽出的帧交给厂商的在线多模态模型，换成能被检索命中的中文描述。
 
-模型一律不在本地跑，走各家厂商的在线 API。当前支持的四家（通义千问 VL、智谱
+模型一律不在本地跑，走各家厂商的在线 API。当前支持的四家（阿里百炼 VL、智谱
 GLM-4V、火山豆包 vision、OpenAI）接口都兼容 OpenAI 的 chat/completions 多模态
 消息格式——content 里混排 text 与 image_url，图片用 base64 的 data URL 传，
 所以这里只有一套请求逻辑，厂商之间的差异收敛成「地址 + 模型 + 密钥」三项配置。
@@ -41,7 +41,7 @@ class Vendor:
 # 只列了前四家——那条路要在后端配 VLM_<厂商>_API_KEY，和模型中心不是同一套配置。
 VENDORS: dict[str, Vendor] = {
     "qwen": Vendor(
-        "qwen", "阿里通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        "qwen", "阿里百炼", "https://dashscope.aliyuncs.com/compatible-mode/v1"
     ),
     "zhipu": Vendor("zhipu", "智谱 GLM", "https://open.bigmodel.cn/api/paas/v4"),
     # label 是产品口径的显示名（厂商标识仍是 doubao，与 logo 文件名、目录键一致）

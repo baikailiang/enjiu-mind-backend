@@ -304,19 +304,19 @@ def chunk_pairs(pairs: list[QaPair]) -> list[text_chunker.TextChunk]:
         if len(text) <= QA_MAX_PAIR_CHARS:
             chunks.append(
                 text_chunker.TextChunk(
-                    index=len(chunks), text=text, section=pair.section
+                    index=len(chunks),
+                    text=text,
+                    section=pair.section,
+                    token_count=len(text),
                 )
             )
             continue
 
         head = f"Q: {pair.question}\n"
-        # 用定长切分来切超长的一组：它会优先在句末断开，且不会丢内容
-        options = text_chunker.ChunkOptions(
-            strategy=text_chunker.STRATEGY_FIXED,
-            segment_length=max(1, QA_MAX_PAIR_CHARS - len(head)),
-            overlap_chars=0,
+        # 超长的一组按句子切开；每片重复问题，单独看也知道在回答什么
+        pieces = text_chunker.split_text(
+            pair.answer, max(1, QA_MAX_PAIR_CHARS - len(head))
         )
-        pieces = text_chunker.chunk_markdown(pair.answer, options)
         if not pieces:
             continue
         log.info(
@@ -326,11 +326,13 @@ def chunk_pairs(pairs: list[QaPair]) -> list[text_chunker.TextChunk]:
             pair.question[:24],
         )
         for piece in pieces:
+            content = f"{head}{piece}"
             chunks.append(
                 text_chunker.TextChunk(
                     index=len(chunks),
-                    text=f"{head}{piece.text}",
+                    text=content,
                     section=pair.section,
+                    token_count=len(content),
                 )
             )
     return chunks

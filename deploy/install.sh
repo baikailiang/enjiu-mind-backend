@@ -173,10 +173,24 @@ while IFS= read -r key; do
 done < <(grep -E '^[A-Z0-9_]+=__GENERATE__$' "$ENV_FILE" | cut -d= -f1 || true)
 
 # 必填项检查
-if [ "$(get_env DEEPSEEK_API_KEY)" = "__REQUIRED__" ] || [ -z "$(get_env DEEPSEEK_API_KEY)" ]; then
-  die "请在 .env 中填写 DEEPSEEK_API_KEY（长期记忆抽取需要；也可改用其他厂商后改 deploy/mem0/config.yaml）"
+if [ "$(get_env LLM_API_KEY)" = "__REQUIRED__" ] || [ -z "$(get_env LLM_API_KEY)" ]; then
+  die "请在 .env 中填写 LLM_API_KEY（长期记忆抽取需要；也可改用其他厂商后改 deploy/mem0/config.yaml）"
 fi
 
+# 模型兜底只保留 LLM_MODEL 一个入口；记忆未单独指定时跟随它
+LLM_MODEL_VALUE="$(get_env LLM_MODEL)"
+if [ -z "$LLM_MODEL_VALUE" ]; then
+  LLM_MODEL_VALUE="deepseek-flash"
+  set_env LLM_MODEL "$LLM_MODEL_VALUE"
+fi
+if [ -z "$(get_env MEM0_LLM_MODEL)" ]; then
+  set_env MEM0_LLM_MODEL "$LLM_MODEL_VALUE"
+fi
+log "模型兜底：LLM_MODEL=$(get_env LLM_MODEL)，MEM0_LLM_MODEL=$(get_env MEM0_LLM_MODEL)"
+
+if [ "$(get_env DSH_REF)" = "main" ] || [ "$(get_env DSH_REF)" = "master" ]; then
+  warn "DSH_REF 指向会移动的分支；任务引擎使用 dsh 原生 subagent，建议固定到包含 @deepseek-ai/dsh-subagent 的 tag（默认 dsh-v0.2.2-rc.2）"
+fi
 
 HOST_IP="$(get_env OPENSANDBOX_HOST_IP)"
 if [ "$HOST_IP" = "__HOST_IP__" ] || [ -z "$HOST_IP" ]; then
@@ -208,24 +222,38 @@ fi
 
 # ── 3. 渲染配置 ───────────────────────────────────────────────────────────
 log "渲染 OpenSandbox / nginx 配置"
-sed "s/__SANDBOX_HOST_IP__/${HOST_IP}/g" \
+SANDBOX_EGRESS_IMAGE_LOCAL="$(get_env SANDBOX_EGRESS_IMAGE)"
+SANDBOX_EGRESS_IMAGE_LOCAL="${SANDBOX_EGRESS_IMAGE_LOCAL:-opensandbox/egress:v1.1.0}"
+SANDBOX_PUBLISH_HOST_LOCAL="$(get_env SANDBOX_PUBLISH_HOST)"
+SANDBOX_PUBLISH_HOST_LOCAL="${SANDBOX_PUBLISH_HOST_LOCAL:-172.17.0.1}"
+sed \
+  -e "s/__SANDBOX_HOST_IP__/${HOST_IP}/g" \
+  -e "s#__SANDBOX_EGRESS_IMAGE__#${SANDBOX_EGRESS_IMAGE_LOCAL}#g" \
+  -e "s/__SANDBOX_PUBLISH_HOST__/${SANDBOX_PUBLISH_HOST_LOCAL}/g" \
   sandbox/sandbox.toml.template > sandbox/sandbox.toml
 
 TLS_DIR_LOCAL="$(get_env TLS_DIR)"
 TLS_DIR_LOCAL="${TLS_DIR_LOCAL:-./nginx/certs}"
+# 运行面后端：默认与 api 相同（不拆分也能用）；拆分布署时设为 runtime-api:8000
+RUNTIME_UPSTREAM_LOCAL="$(get_env RUNTIME_UPSTREAM)"
+RUNTIME_UPSTREAM_LOCAL="${RUNTIME_UPSTREAM_LOCAL:-api:8000}"
 mkdir -p nginx "$TLS_DIR_LOCAL"
 if [ -f "${TLS_DIR_LOCAL}/fullchain.pem" ] && [ -f "${TLS_DIR_LOCAL}/privkey.pem" ]; then
-  sed "s/__DOMAIN__/${DOMAIN}/g" nginx/https.conf.template > nginx/default.conf
+  sed -e "s/__DOMAIN__/${DOMAIN}/g" \
+      -e "s/__RUNTIME_UPSTREAM__/${RUNTIME_UPSTREAM_LOCAL}/g" \
+      nginx/https.conf.template > nginx/default.conf
   set_env CORS_ORIGINS "https://${DOMAIN}"
   log "检测到证书，使用 HTTPS 配置"
 else
-  sed "s/__DOMAIN__/${DOMAIN}/g" nginx/http.conf.template > nginx/default.conf
+  sed -e "s/__DOMAIN__/${DOMAIN}/g" \
+      -e "s/__RUNTIME_UPSTREAM__/${RUNTIME_UPSTREAM_LOCAL}/g" \
+      nginx/http.conf.template > nginx/default.conf
   set_env CORS_ORIGINS "http://${DOMAIN}"
   warn "未检测到 ${TLS_DIR_LOCAL}/fullchain.pem 与 privkey.pem，本次使用 HTTP（可后续补证书并重启 nginx）"
 fi
 
 log "渲染 mem0 配置"
-render_file mem0/config.yaml.template mem0/config.yaml   "__DEEPSEEK_API_KEY__=$(get_env DEEPSEEK_API_KEY)"   "__MEM0_LLM_MODEL__=$(get_env MEM0_LLM_MODEL)"   "__MEM0_EMBED_MODEL__=$(get_env MEM0_EMBED_MODEL)"   "__MEM0_EMBED_BASE__=$(get_env MEM0_EMBED_BASE)"   "__MEM0_EMBED_API_KEY__=$(get_env MEM0_EMBED_API_KEY)"   "__MEM0_COLLECTION__=$(get_env MEM0_COLLECTION)"
+render_file mem0/config.yaml.template mem0/config.yaml   "__LLM_API_KEY__=$(get_env LLM_API_KEY)"   "__LLM_BASE_URL__=$(get_env LLM_BASE_URL)"   "__MEM0_LLM_MODEL__=$(get_env MEM0_LLM_MODEL)"   "__MEM0_EMBED_MODEL__=$(get_env MEM0_EMBED_MODEL)"   "__MEM0_EMBED_BASE__=$(get_env MEM0_EMBED_BASE)"   "__MEM0_EMBED_API_KEY__=$(get_env MEM0_EMBED_API_KEY)"   "__MEM0_COLLECTION__=$(get_env MEM0_COLLECTION)"
 
 # ── 4. 检查源码目录（仅本地构建需要；镜像仓库/离线模式不需要源码）──────
 if [ "$DO_BUILD" -eq 1 ] && [ -z "$OFFLINE_BUNDLE" ] && has_profile frontend; then
@@ -287,8 +315,9 @@ elif [ "$DO_BUILD" -eq 1 ]; then
     SANDBOX_TAG="${SANDBOX_TAG:-enjiu-sandbox-runtime:1}"
     log "构建沙箱运行时镜像 ${SANDBOX_TAG}"
     docker build -f sandbox/Dockerfile -t "$SANDBOX_TAG" sandbox
-    log "预拉取 OpenSandbox execd 镜像"
+    log "预拉取 OpenSandbox execd / egress 镜像"
     docker pull opensandbox/execd:v1.1.0 || warn "execd 镜像拉取失败，首次创建沙箱时会重试"
+    docker pull "${SANDBOX_EGRESS_IMAGE_LOCAL:-opensandbox/egress:v1.1.0}" || warn "egress 镜像拉取失败，带 networkPolicy 的沙箱创建会失败"
   fi
 
   log "构建后端镜像（API / worker / beat / 渠道共用）"
@@ -314,6 +343,7 @@ else
     SANDBOX_TAG="${SANDBOX_TAG:-enjiu-sandbox-runtime:1}"
     docker pull "$SANDBOX_TAG" || die "拉取沙箱运行时镜像失败：$SANDBOX_TAG"
     docker pull opensandbox/execd:v1.1.0 || warn "execd 镜像拉取失败，首次创建沙箱时会重试"
+    docker pull "${SANDBOX_EGRESS_IMAGE_LOCAL:-opensandbox/egress:v1.1.0}" || warn "egress 镜像拉取失败，带 networkPolicy 的沙箱创建会失败"
   fi
 fi
 

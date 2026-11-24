@@ -18,6 +18,7 @@
 比自己算 PTS 靠得住，长视频的内存占用也稳定。
 """
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
@@ -113,8 +114,10 @@ def options_from_config(config: dict) -> VideoOptions:
     if interval < 1:
         interval = settings.VIDEO_FRAME_INTERVAL
 
+    raw_mode = pick("videoMode")
     return VideoOptions(
-        mode=normalize_mode(pick("videoMode")),
+        # 未传按产品默认走深度模式；显式 fast 仍可降级
+        mode=normalize_mode(raw_mode) if raw_mode not in (None, "") else VIDEO_MODE_DEEP,
         frame_interval=interval,
         vlm_vendor=vlm_client.normalize_vendor(pick("vlmVendor")),
         vlm_model=vlm_client.normalize_model(pick("vlmModel")),
@@ -134,6 +137,21 @@ def probe(source_path: Path) -> VideoInfo:
             has_audio=bool(container.streams.audio),
             has_video=bool(container.streams.video),
         )
+
+
+def _effective_frame_interval(
+    duration_seconds: Optional[float], configured: int, max_frames: int
+) -> int:
+    """按总时长计算覆盖全片所需的最小抽帧间隔。
+
+    用户配置的间隔是“最小采样密度”：短视频保持原值；长视频在总帧数上限内
+    自动放宽，保证最后一段也有画面，而不是只覆盖前 N 分钟。
+    """
+    interval = max(1, int(configured))
+    if max_frames <= 0 or not duration_seconds or duration_seconds <= 0:
+        return interval
+    required = max(1, math.ceil(float(duration_seconds) / max_frames))
+    return max(interval, required)
 
 
 def _frame_filter(interval: int) -> str:
@@ -215,6 +233,60 @@ def _pick_frames(frames: list[Path], limit: int) -> list[Path]:
     return [frames[round(i * step)] for i in range(limit)]
 
 
+# 画面指纹 = (64 位感知哈希, 平均亮度)。只靠哈希无法区分纯黑和纯白画面，
+# 所以额外带上亮度档位；两者都接近才算“同一画面”。
+FrameSignature = tuple[int, int]
+
+
+def _frame_signature(path: Path) -> Optional[FrameSignature]:
+    """把画面缩成 8×8 灰度图，压成 64 位哈希 + 平均亮度档位。
+
+    不需要额外模型，几毫秒即可算完；用于识别“PPT 没翻页 / 白板没变化”的帧。
+    任何异常返回 None，调用方按“无法判断”处理，不影响正常画面理解。
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            small = image.convert("L").resize((8, 8))
+            pixels = list(small.getdata())
+        if not pixels:
+            return None
+        average = sum(pixels) / len(pixels)
+        signature = 0
+        for index, value in enumerate(pixels):
+            if value >= average:
+                signature |= 1 << index
+        return signature, int(round(average)) // 8
+    except Exception:  # noqa: BLE001 - 去重失败不能影响主流程
+        log.debug("画面指纹计算失败：%s", path, exc_info=True)
+        return None
+
+
+def _hamming_distance(left: FrameSignature, right: FrameSignature) -> int:
+    bits = bin(left[0] ^ right[0]).count("1")
+    # 亮度档位每差 1 档按 8 个距离计：默认阈值 5 时亮度必须落在同一档，
+    # 避免把“纯黑主题页”和“纯白主题页”当成同一画面。
+    return bits + abs(left[1] - right[1]) * 8
+
+
+def _unique_frames(frames: list[Path], threshold: int) -> list[Path]:
+    """窗口内去重：相邻帧几乎一样时只保留第一张，减少单次请求的图片数。"""
+    if len(frames) <= 1:
+        return frames
+    kept: list[Path] = []
+    last_signature: Optional[FrameSignature] = None
+    for frame in frames:
+        signature = _frame_signature(frame)
+        if signature is None:
+            kept.append(frame)
+            continue
+        if last_signature is None or _hamming_distance(signature, last_signature) > threshold:
+            kept.append(frame)
+            last_signature = signature
+    return kept or frames[:1]
+
+
 def understand_frames(
     frames: list[Path],
     *,
@@ -247,10 +319,14 @@ def understand_frames(
         groups.setdefault(start_ms // window_ms, []).append((start_ms, frame))
 
     max_calls = max(1, settings.VLM_MAX_CALLS_PER_VIDEO)
+    dedupe = bool(settings.VIDEO_FRAME_DEDUP_ENABLED)
+    similarity_threshold = max(0, int(settings.VIDEO_FRAME_SIMILARITY_THRESHOLD or 0))
     shots: list[VisualShot] = []
     notes: list[str] = []
     failures = 0
     calls = 0
+    skipped_static = 0
+    last_signature: Optional[FrameSignature] = None
 
     for _, items in sorted(groups.items()):
         if calls >= max_calls:
@@ -261,6 +337,19 @@ def understand_frames(
             break
 
         picked = _pick_frames([f for _, f in items], settings.VLM_MAX_FRAMES_PER_CALL)
+        signature: Optional[FrameSignature] = None
+        if dedupe:
+            picked = _unique_frames(picked, similarity_threshold)
+            signature = _frame_signature(picked[len(picked) // 2])
+            # 整个窗口和上一个已描述窗口几乎一样（PPT 没翻页）：不调视觉模型，
+            # 直接跳过。静态画面重复描述既费钱，又会在检索里制造重复内容。
+            if (
+                signature is not None
+                and last_signature is not None
+                and _hamming_distance(signature, last_signature) <= similarity_threshold
+            ):
+                skipped_static += 1
+                continue
         calls += 1
         try:
             text = vlm_client.describe_frames(picked, vendor=vendor, model=model, record=record)
@@ -286,7 +375,13 @@ def understand_frames(
                 frame_count=len(picked),
             )
         )
+        if dedupe and signature is not None:
+            last_signature = signature
 
+    if skipped_static:
+        notes.append(
+            f"有 {skipped_static} 个时间窗口画面无明显变化，已跳过重复的画面理解。"
+        )
     if failures and not shots:
         raise RuntimeError(
             f"画面理解全部失败（{failures} 个时间窗口），请检查多模态厂商的密钥、模型与网络"
@@ -295,10 +390,11 @@ def understand_frames(
         notes.append(f"有 {failures} 个时间窗口的画面理解失败，已跳过这些画面。")
 
     log.info(
-        "画面理解完成：窗口=%d 成功=%d 失败=%d 调用=%d 厂商=%s",
+        "画面理解完成：窗口=%d 成功=%d 失败=%d 跳过静态=%d 调用=%d 厂商=%s",
         len(groups),
         len(shots),
         failures,
+        skipped_static,
         calls,
         vendor,
     )
@@ -357,6 +453,22 @@ def process_video(
     else:
         notes.append("视频没有音轨，已跳过语音转写。")
 
+    # 抽帧间隔自适应：用户填的 2 秒是“最小采样密度”，但固定 2 秒 + 600 帧
+    # 只能覆盖前 20 分钟。视频更长时自动放宽间隔，保证全片都有画面，
+    # 而不是把后半段整段丢掉。
+    if opts.needs_frames:
+        max_frames = int(settings.VIDEO_FRAME_MAX_COUNT or 0)
+        total_seconds = info.duration or (asr_info.duration if asr_info else None)
+        effective_interval = _effective_frame_interval(
+            total_seconds, interval, max_frames
+        )
+        if effective_interval > interval:
+            notes.append(
+                f"视频较长，为保证全程覆盖，抽帧间隔由 {interval} 秒自动调整为 "
+                f"{effective_interval} 秒（单视频最多 {max_frames} 帧）。"
+            )
+        interval = effective_interval
+
     # 深度模式才抽帧：帧既是画面理解的输入，也是 Markdown 里的关键帧清单
     frames: list[Path] = []
     if opts.needs_frames:
@@ -364,10 +476,15 @@ def process_video(
             if progress:
                 progress("extracting_frames", 30, "正在提取视频帧")
             frames = extract_frames(source_path, output_dir / FRAME_DIR_NAME, interval)
-            if len(frames) >= settings.VIDEO_FRAME_MAX_COUNT:
+            covered_seconds = len(frames) * interval
+            if (
+                frames
+                and total_seconds
+                and total_seconds > covered_seconds
+            ):
                 notes.append(
-                    f"已达抽帧上限 {settings.VIDEO_FRAME_MAX_COUNT} 帧，"
-                    f"视频后半段未抽取；可调大 VIDEO_FRAME_MAX_COUNT 或放宽抽帧间隔。"
+                    f"已抽 {len(frames)} 帧，覆盖到约 {covered_seconds} 秒 / "
+                    f"全片 {int(total_seconds)} 秒；可调大 VIDEO_FRAME_MAX_COUNT。"
                 )
         else:
             notes.append("文件里没有视频流，已跳过抽帧。")
@@ -390,10 +507,23 @@ def process_video(
             )
         else:
             duration_ms = int(info.duration * 1000) if info.duration else None
+            # 画面理解窗口同样要覆盖全程：单视频最多 200 次调用，
+            # 2 小时视频按 30 秒窗口会有 240 个窗口，最后 20 分钟没有描述。
+            # 长视频自动放宽窗口，保证每个时间段都能轮到一次视觉理解。
+            visual_window = max(1, int(opts.window_sec))
+            max_calls = max(1, int(settings.VLM_MAX_CALLS_PER_VIDEO or 1))
+            if total_seconds and total_seconds > 0:
+                required_window = max(1, math.ceil(total_seconds / max_calls))
+                if required_window > visual_window:
+                    notes.append(
+                        f"视频较长，画面理解窗口由 {visual_window} 秒自动调整为 "
+                        f"{required_window} 秒，保证全程都有画面描述。"
+                    )
+                    visual_window = required_window
             shots, visual_notes = understand_frames(
                 frames,
                 interval=interval,
-                window_sec=opts.window_sec,
+                window_sec=visual_window,
                 vendor=opts.vlm_vendor,
                 model=opts.vlm_model,
                 duration_ms=duration_ms,

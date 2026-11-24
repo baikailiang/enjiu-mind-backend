@@ -548,17 +548,24 @@ def read_public_share(share_token: str, db: DbDep) -> dict[str, Any]:
 
 
 @router.post("/{token}/runs/{run_id}/stop", summary="停止本次运行")
-def stop_public_run(token: str, request: Request, run_id: int, db: DbDep) -> dict[str, Any]:
+async def stop_public_run(token: str, request: Request, run_id: int, db: DbDep) -> dict[str, Any]:
     app = app_service.get_app_by_token(db, token)
     access.ensure_access(app, request)
     run = db.get(WfWorkflowRun, int(run_id))
     if run is None or int(run.tenant_id) != int(app.tenant_id) or int(run.app_id or 0) != int(app.id):
         raise HTTPException(status_code=404, detail="运行记录不存在")
     handle = wf_runner.get_active_run(int(run_id))
-    if handle is None:
-        return {"stopped": False, "status": str(run.status or "")}
-    handle.stop()
-    return {"stopped": True, "status": "stopping"}
+    if handle is not None:
+        handle.stop()
+        return {"stopped": True, "status": "stopping"}
+    # 排队执行时任务在别的进程里：写一个取消标记，worker 在节点之间检查后停下
+    if (settings.RUN_DISPATCH or "inline").strip().lower() == "queue":
+        from app.runtime import queue as run_queue
+
+        if str(run.status or "") in {"queued", "running"}:
+            await run_queue.request_cancel(int(run_id))
+            return {"stopped": True, "status": "stopping"}
+    return {"stopped": False, "status": str(run.status or "")}
 
 
 @router.post(
@@ -627,7 +634,22 @@ async def invoke_public_app(token: str, request: Request, db: DbDep):
         replace_turn_id=replace_turn_id,
         client_key=client,
     )
-    handle = await app_service.start_invoke_run(plan)
+    # 执行分派：默认进程内跑；RUN_DISPATCH=queue 时只写排队记录 + 丢进待办表。
+    # Redis 不可用/入队失败自动回退到进程内，公开调用不受影响。
+    handle = None
+    if (settings.RUN_DISPATCH or "inline").strip().lower() == "queue":
+        from app.runtime import queue as run_queue
+
+        if await run_queue.ping():
+            try:
+                handle = await app_service.start_invoke_run_queued(plan)
+            except run_queue.QueueUnavailable:
+                log.warning("运行队列不可用，回退到进程内执行")
+                handle = None
+        else:
+            log.warning("Redis 不可用，回退到进程内执行")
+    if handle is None:
+        handle = await app_service.start_invoke_run(plan)
     record_task: Optional[asyncio.Task] = asyncio.create_task(
         _record_conversation_turn(plan, handle)
     )

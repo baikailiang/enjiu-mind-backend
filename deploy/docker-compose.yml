@@ -1,8 +1,8 @@
 # 恩久智脑 · 全功能 Docker 编排
 #
 # 全部服务：MySQL / Redis / MinIO / Milvus(+etcd) / TEI(bge-m3) / Neo4j /
-#          agent-engine + mem0 + pgvector / OpenSandbox / API / worker / beat /
-#          钉钉/飞书/企微渠道进程 / 前端 / nginx
+#          agent-engine（文档）+ agent-engine-task（任务）+ agent-engine-team（Team）+ agent-engine-memory + mem0 + pgvector /
+#          OpenSandbox / API / worker / beat / 钉钉/飞书/企微渠道进程 / 前端 / nginx
 #
 # 常用：
 #   docker compose up -d                         # 用 .env 里的 COMPOSE_PROFILES 启动
@@ -11,7 +11,7 @@
 #   docker compose logs -f api
 #
 # 可选组件用 profiles 控制（在 .env 的 COMPOSE_PROFILES 中列出）：
-#   storage=MinIO  vector=Milvus+TEI  graph=Neo4j  memory=agent-engine+mem0
+#   storage=MinIO  vector=Milvus+TEI  graph=Neo4j  memory=mem0（两个引擎常驻）
 #   sandbox=OpenSandbox  channels=钉钉/飞书/企微  frontend=Next 前端  proxy=nginx
 #
 # 安全提醒：OpenSandbox 需要挂载宿主 Docker socket，等同于宿主 root 权限，
@@ -25,8 +25,21 @@ x-logging: &default-logging
     max-size: "50m"
     max-file: "5"
 
+x-agent-engine: &agent-engine
+  image: ${AGENT_ENGINE_IMAGE:-enjiu/agent-engine}:${IMAGE_TAG:-latest}
+  networks:
+    - internal
+  # 本地大模型跑在宿主机时，可用 host.docker.internal 访问
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  logging: *default-logging
+  restart: unless-stopped
+
 x-backend: &backend
   image: ${BACKEND_IMAGE:-enjiu/mind-backend}:${IMAGE_TAG:-latest}
+  # 模型中心登记宿主机上的本地大模型时，api_base 可用 host.docker.internal
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
   build:
     context: ..
     dockerfile: deploy/Dockerfile
@@ -48,13 +61,40 @@ x-backend: &backend
     MILVUS_URI: http://milvus:19530
     NEO4J_URI: bolt://neo4j:7687
     LOCAL_EMBEDDING_API_BASE: http://tei:80/v1
+    # 文档智能体 / 工作流长期记忆
+    AGENT_ENGINE_ENABLED: ${AGENT_ENGINE_ENABLED:-true}
     AGENT_ENGINE_URL: http://agent-engine:9000
+    AGENT_ENGINE_TOKEN: ${AGENT_ENGINE_TOKEN:?请在 .env 设置 AGENT_ENGINE_TOKEN}
+    AGENT_ENGINE_AGENT_ID: ${AGENT_ENGINE_AGENT_ID:-document-analyst}
+    AGENT_ENGINE_TIMEOUT_SECONDS: ${AGENT_ENGINE_TIMEOUT_SECONDS:-180}
+    AGENT_TOOL_TOKEN: ${AGENT_TOOL_TOKEN:?请在 .env 设置 AGENT_TOOL_TOKEN}
+    # 通用任务智能体
+    AGENT_TASK_ENABLED: ${AGENT_TASK_ENABLED:-true}
+    AGENT_TASK_ENGINE_URL: http://agent-engine-task:9000
+    AGENT_TASK_ENGINE_TOKEN: ${AGENT_TASK_ENGINE_TOKEN:?请在 .env 设置 AGENT_TASK_ENGINE_TOKEN}
+    AGENT_TASK_AGENT_ID: ${AGENT_TASK_AGENT_ID:-task-agent}
+    AGENT_TASK_TIMEOUT_SECONDS: ${AGENT_TASK_TIMEOUT_SECONDS:-900}
+    AGENT_TASK_TOOL_TOKEN: ${AGENT_TASK_TOOL_TOKEN:?请在 .env 设置 AGENT_TASK_TOOL_TOKEN}
+    # 独立 Team 引擎；未配置时团队模式返回 503
+    AGENT_TEAM_ENGINE_URL: http://agent-engine-team:9000
+    AGENT_TEAM_ENGINE_TOKEN: ${AGENT_TEAM_ENGINE_TOKEN:?请在 .env 设置 AGENT_TEAM_ENGINE_TOKEN}
+    AGENT_TEAM_AGENT_ID: ${AGENT_TEAM_AGENT_ID:-team-agent}
+    AGENT_TEAM_MAX_ACTIVE_PER_USER: ${AGENT_TEAM_MAX_ACTIVE_PER_USER:-2}
+    AGENT_TEAM_MAX_ACTIVE_PER_TENANT: ${AGENT_TEAM_MAX_ACTIVE_PER_TENANT:-0}
+    AGENT_TEAM_PROVIDER_MAP: ${AGENT_TEAM_PROVIDER_MAP:-}
+    # 平台长期记忆：独立记忆服务，任务/工作流/文档共享同一命名空间
+    MEMORY_ENGINE_URL: http://agent-engine-memory:9000
+    MEMORY_ENGINE_TOKEN: ${MEMORY_ENGINE_TOKEN:?请在 .env 设置 MEMORY_ENGINE_TOKEN}
+    MEMORY_ENGINE_NAMESPACE: ${MEMORY_ENGINE_NAMESPACE:-enjiu-mind}
     OPENSANDBOX_DOMAIN: opensandbox-server:8090
     DOCLING_MODEL_ROOT_LINUX: /data/docling_models
     PICTURE_OCR_MODEL_DIR_LINUX: /data/docling_models/rapidocr
     FUNASR_MODEL_ROOT_LINUX: /data/funasr_models
     STORAGE_CACHE_DIR: /app/.cache/parsed
     GLOBAL_KGRAPH_WORKSPACE: /app/global_workspace
+    # 插件市场：自建审核索引（文件挂载见下方 volumes）
+    PLUGIN_MARKET_ENABLED: ${PLUGIN_MARKET_ENABLED:-true}
+    PLUGIN_INDEX_PATH: /app/plugin-index/index.json
     TZ: ${TZ:-Asia/Shanghai}
   volumes:
     - backend-cache:/app/.cache
@@ -62,6 +102,7 @@ x-backend: &backend
     - global-workspace:/app/global_workspace
     - docling-models:/data/docling_models
     - funasr-models:/data/funasr_models
+    - ./plugin-index:/app/plugin-index:ro
   networks:
     - internal
   logging: *default-logging
@@ -256,7 +297,7 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
-  # ── 长期记忆：mem0-server + pgvector + agent-engine ────────────────────
+  # ── 长期记忆后端：mem0-server + pgvector（两个 agent-engine 共用）──────
 
   mem0-postgres:
     image: ${MEM0_PG_IMAGE:-pgvector/pgvector:pg16}
@@ -281,14 +322,18 @@ services:
   mem0:
     image: ${MEM0_IMAGE:-mem0ai/mem0:latest}
     profiles: ["memory"]
+    # 本地大模型跑在宿主机时，LLM_BASE_URL 可用 host.docker.internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
-      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:?请在 .env 设置 DEEPSEEK_API_KEY}
+      LLM_API_KEY: ${LLM_API_KEY:?请在 .env 设置 LLM_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
       POSTGRES_HOST: mem0-postgres
       POSTGRES_PORT: "5432"
       POSTGRES_DB: mem0
       POSTGRES_USER: mem0
       POSTGRES_PASSWORD: ${MEM0_PG_PASSWORD}
-      MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-deepseek-chat}
+      MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-deepseek-flash}
       MEM0_EMBED_MODEL: ${MEM0_EMBED_MODEL:-bge-m3}
       MEM0_EMBED_BASE: ${MEM0_EMBED_BASE:-http://tei:80/v1}
       MEM0_EMBED_API_KEY: ${MEM0_EMBED_API_KEY:-tei}
@@ -304,32 +349,140 @@ services:
     logging: *default-logging
     restart: unless-stopped
 
+  # 文档智能体引擎（同时提供工作流长期记忆 /v1/memory）。
+  # DSH_HOME、工作区和 storage 与任务引擎完全隔离。
   agent-engine:
-    image: ${AGENT_ENGINE_IMAGE:-enjiu/agent-engine}:${IMAGE_TAG:-latest}
-    profiles: ["memory"]
+    <<: *agent-engine
     build:
       context: ${AGENT_ENGINE_CONTEXT:-../../agent-engine}
       dockerfile: deploy/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+        # dsh SDK 不在 PyPI；任务引擎使用原生 subagent，固定到包含原生包的 tag
+        DSH_REPO_URL: ${DSH_REPO_URL:-https://github.com/deepseek-ai/deepseek-harness.git}
+        DSH_REF: ${DSH_REF:-dsh-v0.2.2-rc.2}
+        DSH_NPM_VERSION: ${DSH_NPM_VERSION:-0.2.2-rc.2}
     environment:
       ENGINE_TOKEN: ${AGENT_ENGINE_TOKEN:?请在 .env 设置 AGENT_ENGINE_TOKEN}
-      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-deepseek-flash}
+      DSH_HOME: /app/data/dsh-home-document
+      ENGINE_CONFIG: /app/config.yaml
+      ENGINE_PORT: "9000"
+      AGENT_TOOL_TOKEN: ${AGENT_TOOL_TOKEN:?请在 .env 设置 AGENT_TOOL_TOKEN}
+      ENJIU_TOOL_BASE_URL: http://api:8000
+      OPENSANDBOX_ENABLED: ${OPENSANDBOX_ENABLED:-false}
+      OPENSANDBOX_DOMAIN: http://opensandbox-server:8090
+      OPENSANDBOX_PROTOCOL: http
+      OPENSANDBOX_API_KEY: ${OPENSANDBOX_API_KEY:-}
+      OPENSANDBOX_USE_SERVER_PROXY: "true"
+      OPENSANDBOX_IMAGE: ${OPENSANDBOX_IMAGE:-enjiu-sandbox-runtime:1}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - engine-data:/app/data
       - ./agent-engine/config.yaml:/app/config.yaml:ro
-    depends_on:
-      mem0:
-        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9000/healthz')"]
       interval: 30s
       timeout: 5s
-      retries: 5
-      start_period: 30s
-    networks:
-      - internal
-    logging: *default-logging
-    restart: unless-stopped
+      retries: 8
+      start_period: 180s
+
+  # 通用任务智能体引擎：dsh workspace-write；与文档引擎分开。
+  agent-engine-task:
+    <<: *agent-engine
+    environment:
+      ENGINE_TOKEN: ${AGENT_TASK_ENGINE_TOKEN:?请在 .env 设置 AGENT_TASK_ENGINE_TOKEN}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-deepseek-flash}
+      DSH_HOME: /app/data/dsh-home-task
+      ENGINE_CONFIG: /app/config.task.yaml
+      ENGINE_PORT: "9000"
+      AGENT_TASK_TOOL_TOKEN: ${AGENT_TASK_TOOL_TOKEN:?请在 .env 设置 AGENT_TASK_TOOL_TOKEN}
+      ENJIU_TASK_TOOL_BASE_URL: http://api:8000
+      # 记忆只读写独立服务，任务引擎本地不落任何记忆。
+      MEMORY_ENGINE_TOKEN: ${MEMORY_ENGINE_TOKEN:?请在 .env 设置 MEMORY_ENGINE_TOKEN}
+      TASK_MEMORY_REMOTE_URL: http://agent-engine-memory:9000
+      TASK_MEMORY_REMOTE_TOKEN: ${MEMORY_ENGINE_TOKEN:?请在 .env 设置 MEMORY_ENGINE_TOKEN}
+      OPENSANDBOX_ENABLED: ${OPENSANDBOX_ENABLED:-false}
+      OPENSANDBOX_DOMAIN: http://opensandbox-server:8090
+      OPENSANDBOX_PROTOCOL: http
+      OPENSANDBOX_API_KEY: ${OPENSANDBOX_API_KEY:-}
+      OPENSANDBOX_USE_SERVER_PROXY: "true"
+      OPENSANDBOX_IMAGE: ${OPENSANDBOX_IMAGE:-enjiu-sandbox-runtime:1}
+      DSH_SANDBOX_BACKEND: ${DSH_SANDBOX_BACKEND:-local}
+      # 插件安装源：离线部署填内网 registry 并置 PLUGIN_OFFLINE=true
+      PLUGIN_NPM_REGISTRY: ${PLUGIN_NPM_REGISTRY:-}
+      PLUGIN_OFFLINE: ${PLUGIN_OFFLINE:-false}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - engine-task-data:/app/data
+      - ./agent-engine/task.yaml:/app/config.task.yaml:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 8
+      start_period: 180s
+
+  # Team 智能体引擎：独立 profile / DSH_HOME / 工作区，普通任务引擎不受影响。
+  agent-engine-team:
+    <<: *agent-engine
+    environment:
+      ENGINE_TOKEN: ${AGENT_TEAM_ENGINE_TOKEN:?请在 .env 设置 AGENT_TEAM_ENGINE_TOKEN}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      DSH_HOME: /app/data/dsh-home-team
+      ENGINE_CONFIG: /app/config.team.yaml
+      ENGINE_PORT: "9000"
+      AGENT_TASK_TOOL_TOKEN: ${AGENT_TASK_TOOL_TOKEN:?请在 .env 设置 AGENT_TASK_TOOL_TOKEN}
+      ENJIU_TASK_TOOL_BASE_URL: http://api:8000
+      OPENSANDBOX_ENABLED: ${OPENSANDBOX_ENABLED:-false}
+      OPENSANDBOX_DOMAIN: http://opensandbox-server:8090
+      OPENSANDBOX_PROTOCOL: http
+      OPENSANDBOX_API_KEY: ${OPENSANDBOX_API_KEY:-}
+      OPENSANDBOX_USE_SERVER_PROXY: "true"
+      OPENSANDBOX_IMAGE: ${OPENSANDBOX_IMAGE:-enjiu-sandbox-runtime:1}
+      DSH_SANDBOX_BACKEND: ${DSH_SANDBOX_BACKEND:-local}
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - engine-team-data:/app/data
+      - ./agent-engine/team.yaml:/app/config.team.yaml:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 8
+      start_period: 120s
+
+  # 平台级长期记忆服务：独立进程/独立卷，任务引擎和后端都只通过 HTTP 访问。
+  agent-engine-memory:
+    <<: *agent-engine
+    environment:
+      ENGINE_TOKEN: ${MEMORY_ENGINE_TOKEN:?请在 .env 设置 MEMORY_ENGINE_TOKEN}
+      LLM_API_KEY: ${LLM_API_KEY}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      MEM0_LLM_MODEL: ${MEM0_LLM_MODEL:-deepseek-flash}
+      MEMORY_BACKEND: ${MEMORY_BACKEND:-mem0-server}
+      MEMORY_BASE_URL: http://mem0:8888
+      ENGINE_CONFIG: /app/config.memory.yaml
+      ENGINE_PORT: "9000"
+      MEMORY_WORKSPACE: /app/data/ws-memory
+      TZ: ${TZ:-Asia/Shanghai}
+    volumes:
+      - engine-memory-data:/app/data
+      - ./agent-engine/memory.yaml:/app/config.memory.yaml:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9000/healthz')"]
+      interval: 30s
+      timeout: 5s
+      retries: 8
+      start_period: 60s
 
   # ── 代码沙箱：OpenSandbox server（需要宿主 Docker）──────────────────────
 
@@ -338,7 +491,8 @@ services:
     profiles: ["sandbox"]
     environment:
       SANDBOX_CONFIG_PATH: /etc/opensandbox/config.toml
-      OPENSANDBOX_INSECURE_SERVER: "YES"
+      # 强制 API Key；不要使用 OPENSANDBOX_INSECURE_SERVER=YES。
+      OPENSANDBOX_SERVER_API_KEY: ${OPENSANDBOX_API_KEY:?请在 .env 设置 OPENSANDBOX_API_KEY}
       TZ: ${TZ:-Asia/Shanghai}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
@@ -372,6 +526,50 @@ services:
       timeout: 5s
       retries: 5
       start_period: 60s
+
+  # 拆分部署（profile=split）：api 之外再起两个只挂对应路由的进程。
+  # 默认不启动，`--profile split` 时才生效；nginx 的 RUNTIME_UPSTREAM 指向 runtime-api。
+  admin-api:
+    <<: *backend
+    profiles: ["split"]
+    command: ["admin-api"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  runtime-api:
+    <<: *backend
+    profiles: ["split"]
+    command: ["runtime-api"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  runtime-worker:
+    <<: *backend
+    profiles: ["split"]
+    command: ["runtime-worker"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   worker:
     <<: *backend
@@ -491,6 +689,9 @@ volumes:
   neo4j-data:
   mem0-pg:
   engine-data:
+  engine-task-data:
+  engine-team-data:
+  engine-memory-data:
   backend-cache:
   backend-parsed:
   global-workspace:

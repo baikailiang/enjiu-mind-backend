@@ -144,18 +144,21 @@ def _apply_ocr_model_dir(pipeline_options: Any) -> None:
     log.info("docling 的 OCR 引擎已指向 RapidOCR，模型目录=%s", model_dir)
 
 
-def _build_converter() -> DocumentConverter:
+def _build_converter(*, ocr: bool) -> DocumentConverter:
     pipeline_options = PdfPipelineOptions()
-    # 扫描件 PDF 和纯图片靠 OCR
-    _set_option(pipeline_options, ("do_ocr",), True)
+    # 扫描件 PDF 和纯图片靠 OCR；带文本层的电子版 PDF 不需要再跑一遍
+    _set_option(pipeline_options, ("do_ocr",), ocr)
     _set_option(pipeline_options, ("do_table_structure",), True)
     _set_option(
-        pipeline_options, ("do_formula_enrichment", "do_formula_detection"), True
+        pipeline_options,
+        ("do_formula_enrichment", "do_formula_detection"),
+        settings.DOCUMENT_FORMULA_ENRICHMENT,
     )
     _set_option(pipeline_options, ("generate_picture_images",), True)
     _set_option(pipeline_options, ("generate_table_images",), True)
     _set_option(pipeline_options, ("images_scale",), 2.0)
-    # OCR 模型目录与插图 OCR 共用一份，避免同一套模型下两遍
+    # OCR 模型目录与插图 OCR 共用一份，避免同一套模型下两遍。
+    # 即使本转换器不开 OCR，docling 的 IMAGE 分支仍需要该目录。
     _apply_ocr_model_dir(pipeline_options)
 
     formats = _enabled_formats()
@@ -169,19 +172,65 @@ def _build_converter() -> DocumentConverter:
             pipeline_options=pipeline_options
         )
 
-    log.info("docling 转换器已启用格式：%s", [f.name for f in formats])
+    log.info(
+        "docling 转换器已启用格式：%s（OCR=%s，公式=%s）",
+        [f.name for f in formats],
+        ocr,
+        settings.DOCUMENT_FORMULA_ENRICHMENT,
+    )
     return DocumentConverter(allowed_formats=formats, format_options=format_options)
 
 
-_converter: Optional[DocumentConverter] = None
+# 转换器按是否 OCR 各缓存一份：构造时会加载版面/表格模型，不能每篇重建。
+_converters: dict[bool, DocumentConverter] = {}
 
 
-def _get_converter() -> DocumentConverter:
-    """转换器要复用：构造时会加载版面/表格模型，每篇文档重建一次非常慢。"""
-    global _converter
-    if _converter is None:
-        _converter = _build_converter()
-    return _converter
+def _get_converter(*, ocr: bool) -> DocumentConverter:
+    converter = _converters.get(ocr)
+    if converter is None:
+        converter = _build_converter(ocr=ocr)
+        _converters[ocr] = converter
+    return converter
+
+
+def _pdf_pages_without_text(path: Path) -> tuple[int, list[int]]:
+    """逐页检测 PDF 文本层，返回 (总页数, 缺文字页的页码列表)。
+
+    每一页都看，而不是抽样：混合型 PDF（前面电子版、后面扫描件）必须逐页
+    判断，否则“前几页有字”会让后面的扫描页被整页跳过。缺文字页只表示
+    “这一页需要 OCR”，不表示整份文档都要重新 OCR；docling 在 OCR 开启时
+    仍会优先使用已有文本层，只对缺文字的页/区域做识别。
+
+    探测失败按“需要 OCR”处理，宁可多做 OCR，也不要漏掉扫描件里的正文。
+    """
+    try:
+        import pypdfium2 as pdfium
+
+        document = pdfium.PdfDocument(str(path))
+        try:
+            total_pages = len(document)
+            if total_pages <= 0:
+                return 0, [0]
+            minimum = max(1, int(settings.PDF_PAGE_TEXT_MIN_CHARS or 1))
+            missing: list[int] = []
+            for index in range(total_pages):
+                page = document[index]
+                text_page = page.get_textpage()
+                text = text_page.get_text_range().strip()
+                if len(text) < minimum:
+                    # 完全空白的页不触发 OCR；有图/有对象的缺字页才视为扫描页
+                    try:
+                        has_objects = bool(list(page.get_objects()))
+                    except Exception:  # noqa: BLE001 - 对象枚举失败按扫描页处理
+                        has_objects = True
+                    if has_objects:
+                        missing.append(index + 1)
+            return total_pages, missing
+        finally:
+            document.close()
+    except Exception:  # noqa: BLE001 - 探测失败不阻断解析
+        log.warning("PDF 逐页文本层检测失败，按扫描件处理：%s", path, exc_info=True)
+        return 0, [0]
 
 
 # 纯文本按这个顺序试解码。国内的 .txt 相当一部分是 GBK 系编码，
@@ -250,6 +299,68 @@ def _picture_texts(
             log.info("配图理解提示：%s", note)
 
     return {name: "\n>\n".join(lines) for name, lines in blocks.items()}
+
+
+def _inject_picture_texts(
+    markdown: str,
+    image_names: list[str],
+    picture_texts: dict[str, str],
+) -> str:
+    """把 `<!-- image -->` 换成图片链接，并在合适的位置附上配图文字。
+
+    **表格单元格里的图片不能把引用块塞进行内**：GFM 遇到空行就认为表格结束，
+    直接插入 `\\n\\n> **图中文字**：…` 会把行尾的 `|` 甩到引用块后面，后续
+    所有行都脱离表格。这类文字先收集，等整张表结束后再以
+    `[//]: # (picture: xxx.png)` 标注来源输出 —— 这是 Markdown 的链接引用
+    定义，渲染时不可见，但文字仍留在正文里参与分块与检索。
+
+    表格外的图片保持原行为：图片链接后紧跟配图文字，落在所属章节里。
+    """
+    remaining = iter(image_names)
+    out: list[str] = []
+    deferred: list[str] = []
+    prev_in_table = False
+
+    def flush_deferred() -> None:
+        if not deferred:
+            return
+        out.append("")
+        # 块与块之间留空行：否则后一条引用定义会被当成上一段引用块的懒续行，
+        # 标记和文字都会露进渲染结果
+        out.append("\n\n".join(deferred))
+        out.append("")
+        deferred.clear()
+
+    # 用 split("\\n") 而不是 splitlines()：后者会吃掉末尾换行，也会在 \u2028
+    # 之类的字符上切行，导致写回的 Markdown 与原文不一致。
+    for line in markdown.split("\n"):
+        in_table = line.lstrip().startswith("|")
+        if prev_in_table and not in_table:
+            flush_deferred()
+
+        if "<!-- image -->" not in line:
+            out.append(line)
+            prev_in_table = in_table
+            continue
+
+        def replace(_match: re.Match) -> str:
+            name = next(remaining, None)
+            if name is None:
+                return ""
+            block = f"![{Path(name).stem}]({name})"
+            extra = picture_texts.get(name)
+            if not extra:
+                return block
+            if in_table:
+                deferred.append(f"[//]: # (picture: {name})\n{extra}")
+                return block
+            return f"{block}\n\n{extra}"
+
+        out.append(re.sub(r"<!-- image -->", replace, line))
+        prev_in_table = in_table
+
+    flush_deferred()
+    return "\n".join(out)
 
 
 def _markdown_result(
@@ -396,17 +507,40 @@ def parse_document(
 
     if progress:
         progress("parsing", 15, "正在解析文档正文")
-    result = _get_converter().convert(str(source_path))
+    # 电子版 PDF 逐页判断：只要存在缺文字页就开启 OCR（docling 对有文本层的页
+    # 继续用文本层），全部页都有文本层时才完全关闭 OCR。
+    use_ocr = True
+    if source_path.suffix.lower() == ".pdf":
+        total_pages, pages_without_text = _pdf_pages_without_text(source_path)
+        use_ocr = bool(pages_without_text)
+        preview = "、".join(str(page) for page in pages_without_text[:20])
+        log.info(
+            "PDF 逐页文本层检测：共 %s 页，%s 页缺文字%s → OCR=%s：%s",
+            total_pages,
+            len(pages_without_text),
+            f"（页码 {preview}{'…' if len(pages_without_text) > 20 else ''}）"
+            if pages_without_text
+            else "",
+            "开启" if use_ocr else "关闭",
+            source_path.name,
+        )
+    result = _get_converter(ocr=use_ocr).convert(str(source_path))
     doc = result.document
     if progress:
         progress("parsing", 35, "文档正文解析完成")
     if progress and is_image(source_path.name):
         progress("ocr", 38, "图片文字识别完成")
 
-    # 只有真正落盘成功的图片才进列表，后面的占位符替换按这个顺序消费
+    # 只有真正落盘成功的图片才进列表，后面的占位符替换按这个顺序消费。
+    # 张数上限在“提取”阶段就生效，避免几百页图片型 PDF 先落满磁盘再只处理一部分。
     image_names: list[str] = []
     image_paths: list[Path] = []
+    max_pictures = max(0, int(settings.DOCUMENT_MAX_PICTURES or 0))
+    pictures_truncated = False
     for index, item in enumerate(doc.pictures):
+        if max_pictures and len(image_paths) >= max_pictures:
+            pictures_truncated = True
+            break
         image = getattr(item, "image", None)
         pil_image = getattr(image, "pil_image", None) if image else None
         if pil_image is None:
@@ -435,21 +569,15 @@ def parse_document(
         progress("ocr", 43, "配图文字识别完成")
 
     # 逐个把 <!-- image --> 换成真实文件名，并把这张图认出 / 理解出的文字
-    # 紧跟在图片后面。放在原位而不是文末，是为了让它落在正确的章节里——
-    # 分块时会带上所属标题，检索命中后能定位到「文档的哪一节有这张图」。
+    # 跟在合适的位置。表格外的图片就地追加，落在所属章节里；表格内的图片
+    # 不能这么做（会截断表格），文字改到整张表结束后输出，见 _inject_picture_texts。
     # 不能按占位符序号直接拼 picture_N.png：有些 picture 没有位图（上面被 continue
     # 掉了），那样会生成指向不存在文件的链接。占位符多于已存图片时直接去掉。
-    remaining = iter(image_names)
-
-    def replace_image_placeholder(_match: re.Match) -> str:
-        name = next(remaining, None)
-        if name is None:
-            return ""
-        block = f"![{Path(name).stem}]({name})"
-        extra = picture_texts.get(name)
-        return f"{block}\n\n{extra}" if extra else block
-
-    final_md = re.sub(r"<!-- image -->", replace_image_placeholder, md_content)
+    final_md = _inject_picture_texts(md_content, image_names, picture_texts)
+    if pictures_truncated and max_pictures:
+        final_md += (
+            f"\n\n> 文档配图较多，仅提取前 {max_pictures} 张参与检索。"
+        )
 
     md_file_path = output_dir / "content.md"
     md_file_path.write_text(final_md, encoding="utf-8")

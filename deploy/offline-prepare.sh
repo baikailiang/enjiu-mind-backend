@@ -113,9 +113,22 @@ fi
 while IFS= read -r key; do
   set_env "$key" "$(gen_secret)"
 done < <(grep -E '^[A-Z0-9_]+=__GENERATE__$' "$ENV_FILE" | cut -d= -f1 || true)
-if [ "$(get_env DEEPSEEK_API_KEY)" = "__REQUIRED__" ] || [ -z "$(get_env DEEPSEEK_API_KEY)" ]; then
+if [ "$(get_env LLM_API_KEY)" = "__REQUIRED__" ] || [ -z "$(get_env LLM_API_KEY)" ]; then
   # 制作离线包不需要真实模型 Key；仅用于让 compose 通过必填校验
-  set_env DEEPSEEK_API_KEY "offline-prep-not-used"
+  set_env LLM_API_KEY "offline-prep-not-used"
+fi
+
+# 模型兜底只保留 LLM_MODEL 一个入口；记忆未单独指定时跟随它
+LLM_MODEL_VALUE="$(get_env LLM_MODEL)"
+if [ -z "$LLM_MODEL_VALUE" ]; then
+  LLM_MODEL_VALUE="deepseek-flash"
+  set_env LLM_MODEL "$LLM_MODEL_VALUE"
+fi
+if [ -z "$(get_env MEM0_LLM_MODEL)" ]; then
+  set_env MEM0_LLM_MODEL "$LLM_MODEL_VALUE"
+fi
+if [ "$(get_env DSH_REF)" = "main" ] || [ "$(get_env DSH_REF)" = "master" ]; then
+  warn "DSH_REF 指向会移动的分支；任务引擎使用 dsh 原生 subagent，建议固定到包含 @deepseek-ai/dsh-subagent 的 tag（默认 dsh-v0.2.2-rc.2）"
 fi
 DOMAIN="$(get_env DOMAIN)"
 case "$DOMAIN" in
@@ -132,7 +145,8 @@ fi
 sed "s/__SANDBOX_HOST_IP__/${HOST_IP}/g" \
   sandbox/sandbox.toml.template > sandbox/sandbox.toml
 render_file mem0/config.yaml.template mem0/config.yaml \
-  "__DEEPSEEK_API_KEY__=$(get_env DEEPSEEK_API_KEY)" \
+  "__LLM_API_KEY__=$(get_env LLM_API_KEY)" \
+  "__LLM_BASE_URL__=$(get_env LLM_BASE_URL)" \
   "__MEM0_LLM_MODEL__=$(get_env MEM0_LLM_MODEL)" \
   "__MEM0_EMBED_MODEL__=$(get_env MEM0_EMBED_MODEL)" \
   "__MEM0_EMBED_BASE__=$(get_env MEM0_EMBED_BASE)" \
@@ -160,13 +174,16 @@ docker compose pull --ignore-buildable \
 log "构建沙箱运行时镜像"
 SANDBOX_TAG="$(get_env SANDBOX_RUNTIME_IMAGE)"
 SANDBOX_TAG="${SANDBOX_TAG:-enjiu-sandbox-runtime:1}"
+SANDBOX_EGRESS_TAG="$(get_env SANDBOX_EGRESS_IMAGE)"
+SANDBOX_EGRESS_TAG="${SANDBOX_EGRESS_TAG:-opensandbox/egress:v1.1.0}"
 docker build -f sandbox/Dockerfile -t "$SANDBOX_TAG" sandbox
 
 log "构建后端 / 前端 / agent-engine 镜像"
 docker compose build
 
-log "预拉取 OpenSandbox execd"
+log "预拉取 OpenSandbox execd / egress"
 docker pull opensandbox/execd:v1.1.0 || warn "execd 拉取失败，离线包将缺少该镜像"
+docker pull "$SANDBOX_EGRESS_TAG" || warn "egress 拉取失败，离线包将缺少该镜像"
 
 # ── 3. 下载模型并写入命名卷 ──────────────────────────────────────────────
 PROJECT="$(get_env COMPOSE_PROJECT_NAME)"
@@ -229,6 +246,7 @@ IMAGES_FILE="${BUNDLE}/images.txt"
   docker compose config --images
   echo "$SANDBOX_TAG"
   echo "opensandbox/execd:v1.1.0"
+  echo "$SANDBOX_EGRESS_TAG"
 } | sort -u > "$IMAGES_FILE"
 
 missing=0

@@ -23,6 +23,24 @@ def test_extract_picture_texts_associates_with_image_link():
     ]
 
 
+def test_extract_picture_texts_uses_picture_marker():
+    # 表格内图片的配图文字被移到表后，靠引用定义建立归属（渲染时不可见）
+    markdown = (
+        "| 姓名 | 签名 |\n"
+        "| --- | --- |\n"
+        "| 张三 | ![picture_4](picture_4.png) |\n\n"
+        "[//]: # (picture: picture_4.png)\n"
+        "> **图中文字**：张 三\n\n"
+        "[//]: # (picture: picture_5.png)\n"
+        "> **图中文字**：李 四\n"
+    )
+    items = import_task_service.extract_picture_texts(markdown)
+    assert items == [
+        {"image": "picture_4.png", "label": "图中文字", "text": "张 三"},
+        {"image": "picture_5.png", "label": "图中文字", "text": "李 四"},
+    ]
+
+
 def test_extract_picture_texts_ignores_plain_quotes_and_empty():
     # 原文自带的普通引用块（没有「**标签**：」形态）不会被当成配图文字
     assert import_task_service.extract_picture_texts("> 普通引用\n\n正文") == []
@@ -84,6 +102,25 @@ def test_build_result_json_with_document_outcome():
         {"purpose": "版面解析", "model": "docling"},
         {"purpose": "文本向量化", "model": "bge-m3"},
     ]
+
+
+def test_build_result_json_includes_chunk_quality():
+    parse_result = SimpleNamespace(models_used=[])
+    doc_outcome = SimpleNamespace(
+        chunk_count=5,
+        quality={"resolved_strategy": "structure", "table_chunks": 2},
+    )
+    payload = json.loads(
+        import_task_service._build_result_json(
+            parse_result,
+            doc_outcome=doc_outcome,
+            audio_outcome=None,
+            video_outcome=None,
+            embedding_model_name="bge-m3",
+        )
+    )
+    assert payload["chunk_quality"]["resolved_strategy"] == "structure"
+    assert payload["chunk_quality"]["table_chunks"] == 2
 
 
 def test_build_result_json_with_video_outcome():

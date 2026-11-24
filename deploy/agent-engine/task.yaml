@@ -1,0 +1,96 @@
+# 通用任务智能体引擎（Docker）。
+#
+# 关键边界：
+# - dsh workspace-write：任务 shell 只能在 /app/data/ws-task 和临时目录内写；
+# - shell/editor 开启；与文档引擎使用不同的 DSH_HOME/workspace/storage；
+# - web_search/web_fetch/mcp_* 走 enjiu 后端任务工具网关。
+server:
+  host: 0.0.0.0
+  port: 9000
+  token: "${ENGINE_TOKEN}"
+
+storage:
+  url: "sqlite+aiosqlite:///./data/engine-task.db"
+
+runtime:
+  type: dsh
+  dsh:
+    home: "${DSH_HOME:/app/data/dsh-home-task}"
+    profile: sdk-minimal
+    provider: deepseek-official
+    model: "${LLM_MODEL:deepseek-flash}"
+    max_tokens: 49152
+    request_timeout_s: 900
+    initialize_timeout_s: 120
+    workers: 2
+    api_key_env: LLM_API_KEY
+    base_url_env: LLM_BASE_URL
+    keep_alive_s: 600
+    include_tool_bridge: true
+    include_editor_tool: true
+    # 使用 dsh 原生 subagent（子代理）与 send_message 控制工具
+    native_subagents: true
+    native_subagent_max_depth: 1
+    disable_shell_tools: false
+    sandbox_backend: "${DSH_SANDBOX_BACKEND:local}"
+    system_prompt_env: DSH_SYSTEM_PROMPT
+    sandbox:
+      mode: workspace-write
+      additional_writable_roots: []
+    prewarm:
+      enabled: true
+      agents: ["task-agent"]
+      keep_seconds: 600
+      ready_timeout_s: 120
+
+opensandbox:
+  enabled: "${OPENSANDBOX_ENABLED:false}"
+  domain: "${OPENSANDBOX_DOMAIN:http://opensandbox-server:8090}"
+  protocol: "${OPENSANDBOX_PROTOCOL:http}"
+  api_key_env: OPENSANDBOX_API_KEY
+  use_server_proxy: "${OPENSANDBOX_USE_SERVER_PROXY:false}"
+  request_timeout_s: 60
+  ready_timeout_s: 60
+  image: "${OPENSANDBOX_IMAGE:enjiu-sandbox-runtime:1}"
+  cpu: "${OPENSANDBOX_CPU:0.5}"
+  memory: "${OPENSANDBOX_MEMORY:384Mi}"
+  ttl_s: 600
+  default_timeout_s: 60
+  max_output_bytes: 1048576
+  network: deny
+  max_sessions: 64
+
+models:
+  providers: {}
+
+workspace:
+  root: /app/data/ws-task
+  retention_s: 86400
+
+limits_defaults:
+  timeout_s: 900
+  max_turns: 60
+  max_tokens_budget: 500000
+
+tools:
+  # 任务工具由 tools_task 自动加载
+  dirs: [./tools_builtin, ./tools_task]
+  execute_remote_in_mock: false
+
+# task-agent 使用 dsh 原生 subagent（子代理）完成独立子任务
+agents_dir: ./agents
+skills_dir: ./skills
+mcp_servers: {}
+
+memory:
+  # 任务引擎只执行、不保存记忆：recall/capture 全部转发到独立记忆服务。
+  enabled: true
+  mode: remote
+  remote_url: "http://agent-engine-memory:9000"
+  remote_token_env: MEMORY_ENGINE_TOKEN
+  default_user_id: anonymous
+  capture_on_completion: true
+  capture_max_chars: 12000
+
+deployment:
+  mode: local

@@ -106,14 +106,17 @@ def options_from_config(config: dict) -> AsrOptions:
     """从向导传下来的 config 里取出（精度档位，是否做说话人识别）。
 
     前端把整份表单 JSON 化后塞进 config，这两项挂在 advanced 下；
-    这里也认平铺写法，两处都取不到就用默认值：标准档 + 不做说话人识别。
+    这里也认平铺写法。两处都没传时按产品默认值：高级档 + 开启说话人识别。
     """
     raw_advanced = config.get("advanced")
     advanced = raw_advanced if isinstance(raw_advanced, dict) else {}
 
     tier = advanced.get("asrModel", config.get("asrModel"))
     speaker_id = advanced.get("speakerId", config.get("speakerId"))
-    return AsrOptions(tier=normalize_tier(tier), speaker_id=bool(speaker_id))
+    return AsrOptions(
+        tier=normalize_tier(tier) if tier else ASR_TIER_ADVANCED,
+        speaker_id=True if speaker_id is None else bool(speaker_id),
+    )
 
 
 def resolve_asr_model(tier: str) -> str:

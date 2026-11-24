@@ -30,7 +30,6 @@ from app.core.config import settings
 from app.haystack.documents import document_to_row, row_to_document, to_document
 from app.services import (
     document_formats,
-    embedding_client,
     embedding_router,
     milvus_client,
     text_chunker,
@@ -217,8 +216,8 @@ class MediaChunker:
 class BgeM3DocumentEmbedder:
     """给待入库的 Document 批量补向量。
 
-    调 `embedding_client.embed_texts`：走 OpenAI 兼容的 /embeddings 接口，
-    分批、按 index 还原顺序、校验维度都在那边做好了，这里只负责把向量装回 Document。
+    调 `embedding_router.embed_texts`：按模型来源路由，带缓存、重试与批量自适应；
+    分批、按 index 还原顺序、校验维度都在底层客户端做好，这里只负责把向量装回 Document。
 
     embedding_config 是入库用的向量模型配置（知识库解析出的那一份），与
     BgeM3TextEmbedder 同一约定：库里的向量和查询向量必须出自同一个模型。
@@ -233,7 +232,7 @@ class BgeM3DocumentEmbedder:
             return {"documents": []}
 
         texts = [doc.content or "" for doc in documents]
-        vectors = embedding_client.embed_texts(texts, self.embedding_config)
+        vectors = embedding_router.embed_texts(texts, self.embedding_config)
         if len(vectors) != len(documents):
             raise RuntimeError(
                 f"向量条数与分块数不一致：分块 {len(documents)}，向量 {len(vectors)}"

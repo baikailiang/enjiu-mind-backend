@@ -192,12 +192,14 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 文档解析等耗时任务由 Celery worker 执行，**API 进程和 worker 进程都要起**，否则导入任务会一直停在「导入中」。前置依赖是 Redis（见 `.env` 的 `REDIS_*`）。
 
 ```bash
-# Linux / macOS
-celery -A app.core.celery_app.celery_app worker -l info -Q celery --concurrency=2
+# Linux / macOS：本地开发可以一个 worker 同时消费两个队列
+celery -A app.core.celery_app.celery_app worker -l info -Q imports,maintenance --concurrency=2
 
 # Windows：prefork 池在 Windows 上不可用，必须指定 solo 或 threads 池
-celery -A app.core.celery_app.celery_app worker -l info -P solo
+celery -A app.core.celery_app.celery_app worker -l info -Q imports,maintenance -P solo
 ```
+
+生产部署使用 `deploy/entrypoint.sh worker`：它会按 `CELERY_IMPORT_QUEUE`（默认 `imports`）和 `CELERY_MAINTENANCE_QUEUE`（默认 `maintenance`）分别启动两个 worker，长导入不会阻塞 URL 同步、清理等维护任务。
 
 要点：
 

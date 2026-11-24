@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import re
@@ -141,7 +142,22 @@ def create_app(
         )
     )
     if existing is not None:
-        raise HTTPException(status_code=409, detail="该工作流已创建过智能体，不能重复创建")
+        # 发布即上线后，应用通常在发布时就自动建好了；这里做幂等：把调用方显式
+        # 传入的名称/说明/图标应用上去，然后返回同一条记录（不会再建第二条）。
+        changed = False
+        if name:
+            existing.name = str(name).strip()[:128] or existing.name
+            changed = True
+        if description is not None:
+            existing.description = str(description)[:2000]
+            changed = True
+        if icon:
+            existing.icon = str(icon)[:32]
+            changed = True
+        if changed:
+            db.commit()
+            db.refresh(existing)
+        return existing
     app = WfWorkflowApp(
         tenant_id=int(tenant_id),
         workflow_id=int(workflow_id),
@@ -165,6 +181,78 @@ def list_apps(db, tenant_id: int, *, include_disabled: bool = False) -> list[WfW
     if not include_disabled:
         stmt = stmt.where(WfWorkflowApp.is_enabled.is_(True))
     return list(db.scalars(stmt.order_by(WfWorkflowApp.created_at.desc())).all())
+
+
+def ensure_app_for_workflow(
+    db, *, tenant_id: int, workflow_id: int, user_id: int
+) -> WfWorkflowApp:
+    """发布即上线：把工作流对应的应用推进到刚发布的那一版。
+
+    工作流与应用是 1:1（建表时有唯一约束兜底），所以这里不再区分「创建智能体」和
+    「同步最新版本」两个动作：没有记录就建一条，有就只改版本号，分享链接、访问口令、
+    外观、配额这些配置一律不动。应用被停用时也不会因为发布而被重新启用 —— 停用是
+    管理员的显式决定。
+    """
+    wf = svc.get_workflow(db, tenant_id, workflow_id)
+    version = db.scalar(
+        select(WfWorkflowVersion).where(
+            WfWorkflowVersion.tenant_id == int(tenant_id),
+            WfWorkflowVersion.workflow_id == int(workflow_id),
+            WfWorkflowVersion.version == int(wf.version),
+        )
+    )
+    if version is None:
+        raise HTTPException(status_code=409, detail="已发布版本快照不存在，请重新发布")
+
+    app = db.scalar(
+        select(WfWorkflowApp).where(
+            WfWorkflowApp.tenant_id == int(tenant_id),
+            WfWorkflowApp.workflow_id == int(workflow_id),
+        )
+    )
+    if app is None:
+        app = WfWorkflowApp(
+            tenant_id=int(tenant_id),
+            workflow_id=int(workflow_id),
+            version_id=int(version.id),
+            version=int(version.version),
+            name=str(wf.name or "工作流应用").strip()[:128],
+            slug=_new_slug(db),
+            description=str(wf.description or "")[:2000],
+            icon=str(wf.icon or "🧩")[:32],
+            run_as_user_id=int(user_id),
+            created_by=int(user_id),
+        )
+        db.add(app)
+    else:
+        app.version_id = int(version.id)
+        app.version = int(version.version)
+    db.commit()
+    db.refresh(app)
+    return app
+
+
+def app_briefs(db, tenant_id: int, workflow_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """列表用：一次查完这批工作流的应用摘要，避免每条工作流单独查一次。"""
+    ids = {int(item) for item in workflow_ids}
+    if not ids:
+        return {}
+    rows = db.scalars(
+        select(WfWorkflowApp).where(
+            WfWorkflowApp.tenant_id == int(tenant_id),
+            WfWorkflowApp.workflow_id.in_(ids),
+        )
+    ).all()
+    return {
+        int(app.workflow_id): {
+            "id": int(app.id),
+            "slug": app.slug,
+            "version": int(app.version),
+            "is_enabled": bool(app.is_enabled),
+            "has_token": bool(app.access_token_hash),
+        }
+        for app in rows
+    }
 
 
 def get_app(db, tenant_id: int, app_id: int) -> WfWorkflowApp:
@@ -1086,6 +1174,53 @@ async def start_invoke_run(plan: InvokePlan) -> wf_runner.ActiveRun:
         raise HTTPException(status_code=429, detail=str(exc)) from exc
     except wf_runner.AppDailyRunLimitError as exc:
         raise HTTPException(status_code=429, detail=_daily_quota_message(exc.limit)) from exc
+
+
+async def start_invoke_run_queued(plan: InvokePlan):
+    """把公开调用挂到待办表，返回一个「读 Redis 事件」的句柄。
+
+    与 `start_invoke_run` 的区别：这里只建一条 queued 记录并入队，**不执行**。
+    长期记忆召回、引擎启动、结果落库都搬到 runtime-worker 里，API 进程只负责
+    接收请求和转发事件，所以不会被长任务占住。
+    """
+    from app.runtime import queue as run_queue
+    from app.runtime.handle import RemoteRunHandle
+
+    try:
+        run_id = await wf_runner.create_queued_run(
+            graph_dsl=plan.graph_dsl,
+            inputs=plan.inputs,
+            tenant_id=plan.tenant_id,
+            user_id=plan.user_id,
+            workflow_id=plan.workflow_id,
+            source="published",
+            trigger=plan.trigger,
+            workflow_version_id=plan.version_id,
+            app_id=plan.app_id,
+            conversation_id=plan.conversation_id,
+            daily_run_limit=plan.daily_run_limit,
+            client_key=plan.client_key,
+        )
+    except WorkflowDSLError as exc:
+        raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
+    except wf_runner.WorkflowRunLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    except wf_runner.AppDailyRunLimitError as exc:
+        raise HTTPException(status_code=429, detail=_daily_quota_message(exc.limit)) from exc
+    try:
+        await run_queue.enqueue(
+            run_id=run_id,
+            plan=dataclasses.asdict(plan),
+            tenant_id=plan.tenant_id,
+            app_id=plan.app_id,
+        )
+    except run_queue.QueueUnavailable:
+        wf_runner.mark_run_failed(
+            run_id, "RUNTIME_QUEUE_UNAVAILABLE", "运行队列不可用，请稍后重试"
+        )
+        raise
+    return RemoteRunHandle(run_id)
+
 
 
 def load_run_payload(

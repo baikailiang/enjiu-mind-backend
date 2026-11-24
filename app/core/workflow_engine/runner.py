@@ -13,7 +13,7 @@ import json
 import logging
 import time
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -63,13 +63,34 @@ class AppDailyRunLimitError(RuntimeError):
 
 
 class ActiveRun:
-    """一次运行的事件订阅句柄。"""
+    """一次运行的事件订阅句柄。
 
-    def __init__(self, run_id: int) -> None:
+    `queue` 是进程内的订阅（编辑器试运行、进程内执行都用它）；
+    `sink` 是可选的外部出口：排队执行时由 worker 注入一个「写 Redis 运行日志」
+    的回调，这样 API 进程和 worker 之间不需要共享内存。
+    """
+
+    def __init__(self, run_id: int, sink: Optional[Callable[[WorkflowEvent], None]] = None) -> None:
         self.run_id = run_id
         self.queue: asyncio.Queue[WorkflowEvent | None] = asyncio.Queue()
         self.engine: Optional[GraphEngine] = None
         self.finished = asyncio.Event()
+        self.sink = sink
+
+    def emit(self, event: WorkflowEvent) -> None:
+        """事件统一从这里出去。
+
+        有外部出口（worker 写 Redis）时**不再**往本地队列放 —— 本地队列没有
+        消费者，流式运行会把每个 delta 都堆在内存里。进程内执行（sink 为空）
+        仍然走原来的 asyncio 队列，行为不变。
+        """
+        if self.sink is None:
+            self.queue.put_nowait(event)
+            return
+        try:
+            self.sink(event)
+        except Exception:  # noqa: BLE001 - 外部出口异常不能影响运行
+            log.exception("运行事件外发失败：run_id=%s", self.run_id)
 
     def stop(self) -> None:
         if self.engine is not None:
@@ -137,6 +158,7 @@ def _db_create_run(
     conversation_id: Optional[int] = None,
     daily_run_limit: Optional[int] = None,
     client_key: Optional[str] = None,
+    status: str = "running",
 ) -> int:
     with SessionLocal() as db:  # type: ignore[call-arg]
         # 应用日限额的权威判定：计数与建 run 行落在同一个会话里，且整个函数
@@ -156,7 +178,7 @@ def _db_create_run(
             workflow_version_id=workflow_version_id,
             source=source,
             trigger=trigger,
-            status="running",
+            status=status,
             inputs=inputs,
             payload_scope_json=payload_scope,
             node_count=node_count,
@@ -165,6 +187,35 @@ def _db_create_run(
         db.add(run)
         db.commit()
         return run.id
+
+
+def _db_mark_running(run_id: int) -> None:
+    """排队中的运行被 worker 领走后，把状态推进到 running。"""
+    with SessionLocal() as db:  # type: ignore[call-arg]
+        run = db.get(WfWorkflowRun, int(run_id))
+        if run is None:
+            return
+        if str(run.status or "") in {"queued", "running"}:
+            run.status = "running"
+            db.commit()
+
+
+def mark_run_failed(run_id: int, error_code: str, error_message: str) -> None:
+    """把一次运行直接收口成失败。用于 worker 崩溃/看门狗兜底。
+
+    已经是终态的记录不再改动，避免把 completed 覆盖成 failed。
+    """
+    with SessionLocal() as db:  # type: ignore[call-arg]
+        run = db.get(WfWorkflowRun, int(run_id))
+        if run is None:
+            return
+        if str(run.status or "") in {"completed", "failed", "stopped"}:
+            return
+        run.status = "failed"
+        run.error_code = str(error_code or "RUNTIME_ERROR")[:64]
+        run.error_message = str(error_message or "")[:2000]
+        run.finished_at = datetime.now()
+        db.commit()
 
 
 def _db_upsert_node_event(event: WorkflowEvent) -> None:
@@ -323,7 +374,7 @@ async def _drive_run(
         # 给持久化事件补 tenant_id（node 事件里没有）
         if event.type.startswith("node."):
             event.payload.setdefault("tenant_id", tenant_id)
-        handle.queue.put_nowait(event)
+        handle.emit(event)
         if event.type != "node.delta":
             persist_queue.put_nowait(event)
         if event.type in ("workflow.completed", "workflow.failed", "workflow.stopped"):
@@ -408,6 +459,39 @@ def _dispatch_persist(event: WorkflowEvent) -> None:
         _db_finish_run(event)
 
 
+async def create_queued_run(
+    *,
+    graph_dsl: dict[str, Any],
+    inputs: dict[str, Any],
+    tenant_id: int,
+    user_id: int,
+    workflow_id: int,
+    source: str,
+    trigger: str,
+    workflow_version_id: Optional[int] = None,
+    app_id: Optional[int] = None,
+    conversation_id: Optional[int] = None,
+    daily_run_limit: Optional[int] = None,
+    client_key: Optional[str] = None,
+) -> int:
+    """只建一条「排队中」的运行记录，不启动引擎。
+
+    真正执行由 runtime-worker 领单后调用 `start_run(existing_run_id=...)`。
+    这样 API 进程可以在几十毫秒内返回/开始转发事件，不被长任务占住。
+    """
+    graph = parse_graph(graph_dsl)
+    from app.services.workflow_run_access import collect_payload_scope
+
+    payload_scope = collect_payload_scope(graph_dsl, inputs)
+    async with _START_LOCK:
+        return await asyncio.to_thread(
+            _db_create_run,
+            tenant_id, workflow_id, user_id, source, trigger,
+            inputs, len(graph.nodes), workflow_version_id, payload_scope, app_id,
+            conversation_id, daily_run_limit, client_key, "queued",
+        )
+
+
 async def start_run(
     *,
     graph_dsl: dict[str, Any],
@@ -425,6 +509,10 @@ async def start_run(
     long_memory: Optional[list[str]] = None,
     daily_run_limit: Optional[int] = None,
     client_key: Optional[str] = None,
+    # 排队执行：run 行已由 create_queued_run 建好，这里只负责执行
+    existing_run_id: Optional[int] = None,
+    # 事件外发口：worker 注入「写 Redis 运行日志」的回调
+    event_sink: Optional[Callable[[WorkflowEvent], None]] = None,
 ) -> ActiveRun:
     """创建运行记录并启动后台引擎。抛出 WorkflowDSLError 交给调用方转 400。
 
@@ -449,30 +537,36 @@ async def start_run(
             raise WorkflowRunLimitError(
                 f"同时进行的运行数已达上限（{limit}），请等现有运行结束后再试"
             )
-        run_id = await asyncio.to_thread(
-            _db_create_run,
-            tenant_id, workflow_id, user_id, source, trigger,
-            inputs, len(graph.nodes), workflow_version_id, payload_scope, app_id,
-            conversation_id, daily_run_limit, client_key,
-        )
-        handle = ActiveRun(run_id)
-        # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退
-        engine_cls = LangGraphEngine if settings.WORKFLOW_ENGINE == "langgraph" else GraphEngine
-        engine = engine_cls(
-            graph,
-            inputs,
-            run_id=str(run_id),
-            tenant_id=tenant_id,
-            # 发起人：节点要按「调用方」做数据权限过滤时用它（知识检索节点必须）
-            user_id=user_id,
-            # 上传资产按 tenant + workflow 复核，不能只信运行输入里的 id
-            workflow_id=workflow_id,
-            stream=stream,
-            conversation_history=conversation_history,
-            long_memory=long_memory,
-        )
-        handle.engine = engine
+        if existing_run_id is None:
+            run_id = await asyncio.to_thread(
+                _db_create_run,
+                tenant_id, workflow_id, user_id, source, trigger,
+                inputs, len(graph.nodes), workflow_version_id, payload_scope, app_id,
+                conversation_id, daily_run_limit, client_key, "running",
+            )
+        else:
+            # 排队执行：行已经在 create_queued_run 建好，这里只把状态推进到 running
+            run_id = int(existing_run_id)
+            await asyncio.to_thread(_db_mark_running, run_id)
+        handle = ActiveRun(run_id, sink=event_sink)
         _ACTIVE_RUNS[run_id] = handle
+
+    # 执行引擎：默认 LangGraph（settings.WORKFLOW_ENGINE），native 用于灰度/回退
+    engine_cls = LangGraphEngine if settings.WORKFLOW_ENGINE == "langgraph" else GraphEngine
+    engine = engine_cls(
+        graph,
+        inputs,
+        run_id=str(run_id),
+        tenant_id=tenant_id,
+        # 发起人：节点要按「调用方」做数据权限过滤时用它（知识检索节点必须）
+        user_id=user_id,
+        # 上传资产按 tenant + workflow 复核，不能只信运行输入里的 id
+        workflow_id=workflow_id,
+        stream=stream,
+        conversation_history=conversation_history,
+        long_memory=long_memory,
+    )
+    handle.engine = engine
     task = asyncio.create_task(_drive_run(handle, engine, tenant_id))
     _DRIVE_TASKS.add(task)
     task.add_done_callback(_on_drive_done)

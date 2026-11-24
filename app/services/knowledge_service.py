@@ -75,12 +75,21 @@ def list_knowledge_bases(
     db: Session,
     *,
     keyword: Optional[str] = None,
+    category: Optional[str] = None,
+    category_ids: Optional[list[int]] = None,
+    uncategorized: bool = False,
     page: int = 1,
     page_size: int = 20,
+    sort: str = "updated",
     extra_conditions: Optional[list] = None,
 ) -> tuple[list[KnowledgeBase], int]:
     """extra_conditions 是权限过滤条件（permission_context.kb_read_conditions）；
-    None 时不过滤（内部维护场景），保持旧调用兼容。"""
+    None 时不过滤（内部维护场景），保持旧调用兼容。
+
+    sort 支持 updated（默认，最近更新）/ name（名称）/ docs（文档数倒序）。
+    文档数必须按「已成功入库的导入任务」现算：knowledge_bases.doc_count 列恒为 0，
+    不能拿它排序。
+    """
     stmt = select(KnowledgeBase).where(KnowledgeBase.is_deleted == False)
     for condition in extra_conditions or []:
         stmt = stmt.where(condition)
@@ -89,11 +98,37 @@ def list_knowledge_bases(
         stmt = stmt.where(
             KnowledgeBase.name.ilike(pattern) | KnowledgeBase.description.ilike(pattern)
         )
+    if category and category.strip():
+        stmt = stmt.where(KnowledgeBase.category == category.strip())
+    if uncategorized:
+        stmt = stmt.where(KnowledgeBase.category_id.is_(None))
+    elif category_ids:
+        stmt = stmt.where(KnowledgeBase.category_id.in_(category_ids))
     total: int = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
+
+    if sort == "name":
+        stmt = stmt.order_by(KnowledgeBase.name.asc(), KnowledgeBase.id.asc())
+    elif sort == "docs":
+        doc_count_sq = (
+            select(func.count())
+            .select_from(KnowledgeImportTask)
+            .where(
+                KnowledgeImportTask.kb_id == KnowledgeBase.id,
+                KnowledgeImportTask.status == IMPORT_STATUS_SUCCESS,
+                or_(
+                    KnowledgeImportTask.url_source_id.is_(None),
+                    KnowledgeImportTask.file_size > 0,
+                ),
+            )
+            .correlate(KnowledgeBase)
+            .scalar_subquery()
+        )
+        stmt = stmt.order_by(doc_count_sq.desc(), KnowledgeBase.updated_at.desc())
+    else:
+        stmt = stmt.order_by(KnowledgeBase.updated_at.desc())
+
     items = db.scalars(
-        stmt.order_by(KnowledgeBase.updated_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
+        stmt.offset((page - 1) * page_size).limit(page_size)
     ).all()
     return list(items), total
 
@@ -127,6 +162,7 @@ class KnowledgeStats(NamedTuple):
     kb_total: int
     doc_total: int
     doc_today: int
+    total_size: int
     last_updated_at: Optional[datetime]
     doc_trend: list[tuple[str, int]]
 
@@ -184,6 +220,19 @@ def get_stats(
         last_updated_stmt = last_updated_stmt.where(*extra_conditions)
     last_updated_at: Optional[datetime] = db.scalar(last_updated_stmt)
 
+    # 上传/导入文档也是知识库的实际变更：知识库行只在建库/改名/改配置时刷新
+    # updated_at，如果不把导入任务算进来，今天刚上传过文档的知识库仍会显示
+    # 「昨天 / 几天前」。只取未删除知识库下的任务，避免已删库的残留任务影响。
+    last_task_updated = db.scalar(
+        select(func.max(KnowledgeImportTask.updated_at)).where(
+            KnowledgeImportTask.kb_id.in_(live_kb_ids)
+        )
+    )
+    if last_task_updated is not None and (
+        last_updated_at is None or last_task_updated > last_updated_at
+    ):
+        last_updated_at = last_task_updated
+
     # 已删除知识库下的文档不该出现在概览里
     document_task = or_(
         KnowledgeImportTask.url_source_id.is_(None),
@@ -197,6 +246,11 @@ def get_stats(
     doc_count = select(func.count()).select_from(KnowledgeImportTask)
 
     doc_total: int = db.scalar(doc_count.where(*doc_filters)) or 0
+    total_size: int = db.scalar(
+        select(func.coalesce(func.sum(KnowledgeImportTask.file_size), 0)).where(
+            *doc_filters
+        )
+    ) or 0
 
     today = date.today()
     today_start = datetime.combine(today, time.min)
@@ -214,6 +268,7 @@ def get_stats(
         kb_total=kb_total,
         doc_total=doc_total,
         doc_today=doc_today,
+        total_size=total_size,
         last_updated_at=last_updated_at,
         doc_trend=doc_trend,
     )
@@ -339,6 +394,7 @@ def create(
     kb = KnowledgeBase(
         name=kb_in.name,
         description=kb_in.description,
+        category=(kb_in.category or "").strip() or None,
         scene=kb_in.scene or "general",
         icon=kb_in.icon,
         embedding_model_id=kb_in.embedding_model_id,
@@ -364,6 +420,7 @@ def update(db: Session, db_kb: KnowledgeBase, kb_in: KnowledgeBaseUpdate) -> Kno
     )
     db_kb.name = kb_in.name
     db_kb.description = kb_in.description
+    db_kb.category = (kb_in.category or "").strip() or None
     db_kb.icon = kb_in.icon
     if "embedding_model_id" in kb_in.model_fields_set:
         db_kb.embedding_model_id = kb_in.embedding_model_id

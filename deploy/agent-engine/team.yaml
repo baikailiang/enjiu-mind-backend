@@ -1,0 +1,132 @@
+# Team 智能体引擎（Docker）：独立 profile / DSH_HOME / 工作区，普通任务引擎不受影响。
+#
+# 关键边界：
+# - dsh workspace-write：任务 shell 只能在 /app/data/ws-team 和临时目录内写；
+# - shell/editor 开启；与文档引擎使用不同的 DSH_HOME/workspace/storage；
+# - web_search/web_fetch/mcp_* 走 enjiu 后端任务工具网关。
+server:
+  host: 0.0.0.0
+  port: 9000
+  token: "${ENGINE_TOKEN}"
+
+storage:
+  url: "sqlite+aiosqlite:///./data/engine-team.db"
+
+runtime:
+  type: dsh
+  dsh:
+    home: "${DSH_HOME:/app/data/dsh-home-team}"
+    profile: sdk-minimal
+    provider: deepseek-official
+    model: "${LLM_MODEL:deepseek-flash}"
+    max_tokens: 49152
+    request_timeout_s: 900
+    initialize_timeout_s: 120
+    workers: 2
+    api_key_env: LLM_API_KEY
+    base_url_env: LLM_BASE_URL
+    keep_alive_s: 600
+    include_tool_bridge: true
+    include_editor_tool: true
+    # 使用 dsh 原生 subagent（子代理）与 send_message 控制工具
+    native_subagents: true
+    native_subagent_max_depth: 1
+    disable_shell_tools: false
+    sandbox_backend: "${DSH_SANDBOX_BACKEND:local}"
+    system_prompt_env: DSH_SYSTEM_PROMPT
+    sandbox:
+      mode: workspace-write
+      additional_writable_roots: []
+    prewarm:
+      enabled: true
+      agents: ["team-agent"]
+      keep_seconds: 600
+      ready_timeout_s: 120
+
+opensandbox:
+  enabled: "${OPENSANDBOX_ENABLED:false}"
+  domain: "${OPENSANDBOX_DOMAIN:http://opensandbox-server:8090}"
+  protocol: "${OPENSANDBOX_PROTOCOL:http}"
+  api_key_env: OPENSANDBOX_API_KEY
+  use_server_proxy: "${OPENSANDBOX_USE_SERVER_PROXY:false}"
+  request_timeout_s: 60
+  ready_timeout_s: 60
+  image: "${OPENSANDBOX_IMAGE:enjiu-sandbox-runtime:1}"
+  cpu: "${OPENSANDBOX_CPU:0.5}"
+  memory: "${OPENSANDBOX_MEMORY:384Mi}"
+  ttl_s: 600
+  default_timeout_s: 60
+  max_output_bytes: 1048576
+  network: deny
+  max_sessions: 64
+
+models:
+  # 非 DeepSeek 成员的 per-agent 模型：在这里登记 provider 路由，
+  # 并在后端 .env 用 AGENT_TEAM_PROVIDER_MAP=qwen=<provider名> 映射。
+  providers: {}
+
+workspace:
+  root: /app/data/ws-team
+  retention_s: 86400
+
+limits_defaults:
+  timeout_s: 900
+  max_turns: 60
+  max_tokens_budget: 500000
+
+tools:
+  # 任务工具由 tools_task 自动加载
+  dirs: [./tools_builtin, ./tools_task]
+  execute_remote_in_mock: false
+
+# task-agent 使用 dsh 原生 subagent（子代理）完成独立子任务
+agents_dir: ./agents
+skills_dir: ./skills
+mcp_servers: {}
+
+memory:
+  # Team P1 先关闭记忆，避免 Team preset/事件与记忆层耦合；P3 再单独接入。
+  enabled: false
+
+team:
+  enabled: true
+  default_enabled: true
+  lead_id: team-lead
+  lead_name: Team Lead
+  lead_description: 拆分任务、协调成员、汇总交付。
+  lead_persona: |
+    你是团队负责人。使用共享任务板协调工作，用 subagent 从允许的 preset 中创建成员，
+    把可并行的专业工作分派出去，检查结果并完成最终交付。不要维护第二套计划清单。
+  max_tasks: 256
+  max_tokens_budget: 400000
+  members:
+    - id: industry-analyst
+      name: 产业分析 Agent
+      description: 跟踪产业政策、技术趋势和人才需求，为专业建设提供研究依据。
+      tools: [kb_search, web_search, web_fetch, str_replace_editor]
+      write_scopes: [research/]
+      persona: |
+        你是产业研究分析师。先明确研究范围和来源，再分析政策、技术和人才需求；
+        结论要标注证据、时间和不确定性，不把单一报告当成行业共识。
+        只处理分配给自己的团队任务，不要再次委派。
+    - id: program-builder
+      name: 专业建设 Agent
+      description: 对照专业标准、产业需求和就业质量，辅助专业诊断和建设报告。
+      tools: [kb_search, web_search, web_fetch, str_replace_editor]
+      write_scopes: [report/]
+      persona: |
+        你是专业建设顾问。先读取专业标准、培养方案和就业数据，再做差距分析；
+        每条建议要对应到课程、师资、实践或评价环节。引用标准时注明版本。
+        只处理分配给自己的团队任务，不要再次委派。
+    - id: student-growth
+      name: 学生成长 Agent
+      description: 结合学业表现和培养方案，生成阶段性学习建议与成长路径。
+      tools: [kb_search, str_replace_editor]
+      write_scopes: []
+      persona: |
+        你是学生成长顾问。先读取学生画像与培养方案，再分析当前学业表现；
+        建议必须具体、可执行，并区分事实、推断和建议。不要给学生贴标签，
+        不要再次委派。
+
+deployment:
+  mode: local

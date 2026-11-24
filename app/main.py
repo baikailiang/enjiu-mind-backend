@@ -1,6 +1,7 @@
 """
 FastAPI 应用入口。
 """
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -8,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import __version__
-from app.api.v1.router import api_router
+from app.api.v1.router import admin_router, runtime_router
 from app.api.v1.endpoints import maxkb_compat
 from app.core.config import settings
 from app.core.errors import install_error_handling
@@ -31,9 +32,32 @@ if not logging.getLogger().handlers:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 启动逻辑（如需预热可在此添加）
+    task_service = None
+    reconcile_task: asyncio.Task | None = None
+    watchdog_task: asyncio.Task | None = None
+    if settings.AGENT_TASK_ENABLED:
+        from app.services import agent_task_service
+
+        task_service = agent_task_service
+        # 启动时全量对账一次：收掉引擎已结束但 DB 还停在 running 的任务
+        reconcile_task = asyncio.create_task(
+            agent_task_service.reconcile_running_tasks()
+        )
+        # 运行期周期回收过期租约：某个 worker 崩溃后由其他 worker 接管
+        watchdog_task = asyncio.create_task(
+            agent_task_service.reclaim_stale_tasks_loop()
+        )
     yield
-    # 关闭逻辑
+    for task in (watchdog_task, reconcile_task):
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+    if task_service is not None:
+        # 下线时主动释放租约，让其他 worker 立即接管在跑任务
+        await task_service.shutdown_watchers()
 
 
 app = FastAPI(
@@ -80,11 +104,20 @@ def root() -> dict:
 
 @app.get("/health", tags=["健康检查"], summary="健康检查")
 def health() -> dict:
-    return {"status": "ok"}
+    return {"status": "ok", "role": (settings.APP_ROLE or "all").strip().lower()}
 
 
-# 注册 v1 路由
-app.include_router(api_router, prefix=settings.APP_API_PREFIX)
+# 注册 v1 路由：按进程角色只挂自己那一组（默认 all = 全挂，等价于改造前）
+_APP_ROLE = (settings.APP_ROLE or "all").strip().lower()
+if _APP_ROLE not in {"all", "admin", "runtime"}:
+    raise RuntimeError(
+        f"APP_ROLE 只能是 all / admin / runtime，当前是 {settings.APP_ROLE!r}"
+    )
+if _APP_ROLE in {"all", "admin"}:
+    app.include_router(admin_router, prefix=settings.APP_API_PREFIX)
+if _APP_ROLE in {"all", "runtime"}:
+    app.include_router(runtime_router, prefix=settings.APP_API_PREFIX)
 
-# MaxKB 兼容适配层（独立根路径 /chat/api，方便原 MaxKB 调用方只换域名/Key）
-app.include_router(maxkb_compat.router)
+# MaxKB 兼容适配层（独立根路径 /chat/api）：对外调用入口，归运行面
+if _APP_ROLE in {"all", "runtime"}:
+    app.include_router(maxkb_compat.router)

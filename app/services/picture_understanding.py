@@ -113,8 +113,11 @@ def options_from_config(config: dict) -> tuple[list[str], str, str]:
     def pick(name: str) -> object:
         return advanced.get(name, config.get(name))
 
+    raw_modes = pick("imageParse")
+    # 未传按产品默认开启两种深度理解；显式空数组表示只做 OCR
+    modes = normalize_modes(raw_modes) if raw_modes is not None else list(MODES)
     return (
-        normalize_modes(pick("imageParse")),
+        modes,
         vlm_client.normalize_vendor(pick("vlmVendor")),
         vlm_client.normalize_model(pick("vlmModel")),
     )

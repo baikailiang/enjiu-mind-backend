@@ -75,10 +75,16 @@ class SourceReference:
     doc_name: str
     doc_type: str  # 'text' | 'pdf' | 'audio' | 'video'
     score: float
+    # 前端引用面板展示的预览（表格按行边界截断，不是完整正文）
     snippet: str
+    # 完整正文 / 父块：只用于拼大模型资料块，不进入前端引用 payload
+    full_content: str = ""
+    parent_content: str = ""
     # 文本 / 文档特有（page_number 现有分块没有，恒为 None，前端降级用 section）
     page_number: Optional[int] = None
     paragraph_index: Optional[int] = None
+    # 切片序号：前端按需拉完整切片时使用
+    chunk_index: Optional[int] = None
     section: str = ""
     # 音视频特有
     media_url: Optional[str] = None
@@ -89,6 +95,10 @@ class SourceReference:
     content_kind: str = ""
     speakers: str = ""
     kb_id: Optional[int] = None
+    # 预览是否被截断 / 完整正文长度 / 表格数据行数（非表格为 None）
+    snippet_truncated: bool = False
+    total_chars: int = 0
+    table_rows: Optional[int] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -100,6 +110,7 @@ class SourceReference:
             "snippet": self.snippet,
             "page_number": self.page_number,
             "paragraph_index": self.paragraph_index,
+            "chunk_index": self.chunk_index,
             "section": self.section,
             "media_url": self.media_url,
             "start_time": self.start_time,
@@ -108,6 +119,9 @@ class SourceReference:
             "content_kind": self.content_kind,
             "speakers": self.speakers,
             "kb_id": self.kb_id,
+            "snippet_truncated": self.snippet_truncated,
+            "total_chars": self.total_chars,
+            "table_rows": self.table_rows,
         }
 
 
@@ -160,6 +174,142 @@ def _as_float(value: Any) -> Optional[float]:
         return None
 
 
+# Markdown 表格分隔行：| --- | :---: |
+_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
+
+
+def _table_block(
+    text: str,
+) -> Optional[tuple[list[str], list[str], list[str]]]:
+    """找到第一段 Markdown 表格。
+
+    返回（表格前文本行、表格行（表头+分隔+数据行）、表格后文本行）。
+    表格前允许有标题 / 表名 / 说明文字。
+    """
+    lines = text.splitlines()
+    for index in range(len(lines) - 1):
+        if not lines[index].lstrip().startswith("|"):
+            continue
+        if not _TABLE_SEPARATOR_RE.match(lines[index + 1]):
+            continue
+        end = index + 2
+        while end < len(lines) and lines[end].lstrip().startswith("|"):
+            end += 1
+        return lines[:index], lines[index:end], lines[end:]
+    return None
+
+
+def _table_prefix(prefix_lines: list[str], limit: int = 300) -> tuple[str, bool]:
+    """表格前的标题/说明：太长时保留离表格最近的一段，不从行中间截。"""
+    text = "\n".join(prefix_lines).strip()
+    if not text:
+        return "", False
+    if len(text) <= limit:
+        return text, False
+    tail = text[-limit:]
+    newline = tail.find("\n")
+    if newline >= 0:
+        tail = tail[newline + 1 :]
+    return "…" + tail, True
+
+
+def build_table_preview(
+    text: str,
+    *,
+    max_rows: int,
+    max_chars: int,
+) -> Optional[tuple[str, int, bool]]:
+    """表格切片预览：保留标题/表头，数据行按整行截断。
+
+    返回（预览文本、数据行总数、是否截断）；不是表格时返回 None。
+    max_rows=0 表示不限行数，只受 max_chars 约束（给模型上下文用）。
+    """
+    block = _table_block(text)
+    if block is None:
+        return None
+    prefix_lines, table_lines, suffix_lines = block
+    if len(table_lines) < 2:
+        return None
+
+    prefix, prefix_truncated = _table_prefix(prefix_lines)
+    header, separator, rows = table_lines[0], table_lines[1], table_lines[2:]
+
+    selected: list[str] = []
+    size = len(header) + len(separator) + 2
+    for row in rows:
+        if max_rows > 0 and len(selected) >= max_rows:
+            break
+        cost = len(row) + 1
+        if selected and size + cost > max_chars:
+            break
+        selected.append(row)
+        size += cost
+    # 表头很宽时也要至少保留一行数据，否则又会退化成「只有表头」
+    if rows and not selected:
+        selected.append(rows[0])
+        size += len(rows[0]) + 1
+
+    total_rows = len(rows)
+    shown_rows = len(selected)
+    truncated = (
+        prefix_truncated
+        or shown_rows < total_rows
+        or bool("\n".join(suffix_lines).strip())
+    )
+    parts = [prefix] if prefix else []
+    parts.extend([header, separator, *selected])
+    body = "\n".join(parts)
+    if truncated:
+        body += f"\n（表格共 {total_rows} 行，已展示前 {shown_rows} 行）"
+    return body, total_rows, truncated
+
+
+def _truncate_text(text: str, limit: int) -> tuple[str, bool]:
+    """普通文本按段落 / 句子边界截断；实在找不到边界才硬截。"""
+    if len(text) <= limit:
+        return text, False
+    cut = text[:limit]
+    for separator in ("\n\n", "\n", "。", "！", "？", "；", ". ", "，"):
+        index = cut.rfind(separator)
+        if index >= int(limit * 0.6):
+            cut = cut[: index + len(separator)]
+            break
+    return cut.rstrip() + "…", True
+
+
+def build_source_preview(text: str) -> tuple[str, Optional[int], bool]:
+    """引用源预览：表格按行边界，普通文本按段落/句子边界。
+
+    返回（预览、表格数据行数、是否截断）。表格行数为 None 表示不是表格。
+    """
+    table = build_table_preview(
+        text,
+        max_rows=max(1, settings.RAG_CHAT_TABLE_PREVIEW_ROWS),
+        max_chars=max(200, settings.RAG_CHAT_TABLE_PREVIEW_CHARS),
+    )
+    if table is not None:
+        return table
+    preview, truncated = _truncate_text(
+        text, max(100, settings.RAG_CHAT_SNIPPET_CHARS)
+    )
+    return preview, None, truncated
+
+
+def build_evidence_text(source: SourceReference, budget: int) -> tuple[str, bool]:
+    """拼给模型的单条资料正文：表格按行边界，普通文本带上所属小节。"""
+    limit = max(200, int(budget))
+    text = source.full_content or source.snippet
+    table = build_table_preview(text, max_rows=0, max_chars=limit)
+    if table is not None:
+        return table[0], table[2]
+
+    body = text
+    parent = (source.parent_content or "").strip()
+    if parent and parent not in body:
+        body = f"{body}\n\n所属上下文：{parent}"
+    return _truncate_text(body, limit)
+
+
 def hit_to_source(hit: dict[str, Any]) -> SourceReference:
     """Milvus 命中行 -> 标准 SourceReference。
 
@@ -183,10 +333,11 @@ def hit_to_source(hit: dict[str, Any]) -> SourceReference:
         start_time, end_time = None, None
 
     media_url = f"{MEDIA_URL_PREFIX}/{task_id}" if (is_media and task_id) else None
-    snippet = str(hit.get("text") or "")
-    snippet_chars = max(100, settings.RAG_CHAT_SNIPPET_CHARS)
-    if len(snippet) > snippet_chars:
-        snippet = snippet[:snippet_chars] + "…"
+    full_text = str(hit.get("text") or "")
+    parent_text = str(hit.get("parent_text") or "")
+    # 前端只拿预览：表格按行边界截断（避免宽表只剩表头），普通文本按段落/句子边界。
+    # 完整正文与父块留在 SourceReference 内部，只用于拼大模型资料块。
+    snippet, table_rows, snippet_truncated = build_source_preview(full_text)
 
     start_label = format_timecode(start_time)
     end_label = format_timecode(end_time)
@@ -203,9 +354,12 @@ def hit_to_source(hit: dict[str, Any]) -> SourceReference:
         doc_type=doc_type_of(media_type, filename),
         score=round(_as_float(hit.get("score")) or 0.0, 4),
         snippet=snippet,
+        full_content=full_text,
+        parent_content=parent_text,
         # 现有分块没有页码（docling 只给标题路径），显式给 None 让前端走降级展示
         page_number=None,
         paragraph_index=int(chunk_index) if isinstance(chunk_index, (int, float)) else None,
+        chunk_index=int(chunk_index) if isinstance(chunk_index, (int, float)) else None,
         section=str(hit.get("section") or ""),
         media_url=media_url,
         start_time=start_time if is_media else None,
@@ -214,7 +368,44 @@ def hit_to_source(hit: dict[str, Any]) -> SourceReference:
         content_kind=str(hit.get("content_kind") or ""),
         speakers=str(hit.get("speakers") or ""),
         kb_id=hit.get("kb_id"),
+        snippet_truncated=snippet_truncated,
+        total_chars=len(full_text),
+        table_rows=table_rows,
     )
+
+
+def attach_parent_context(db: Any, hits: list[dict[str, Any]]) -> None:
+    """给文档 / 图片命中补父块正文（MySQL 里随子块保存）。
+
+    音视频没有父块；老数据 parent_content 为空时保持子块，不影响检索。
+    """
+    from sqlalchemy import select
+
+    from app.models.knowledge_chunk import KnowledgeChunk
+
+    cache: dict[tuple[str, int], str] = {}
+    for hit in hits:
+        media_type = str(hit.get("media_type") or "document").strip().lower()
+        if media_type not in ("document", "image"):
+            continue
+        task_id = str(hit.get("task_id") or "")
+        chunk_index = hit.get("chunk_index")
+        if not task_id or not isinstance(chunk_index, (int, float)):
+            continue
+        key = (task_id, int(chunk_index))
+        if key not in cache:
+            cache[key] = (
+                db.scalar(
+                    select(KnowledgeChunk.parent_content)
+                    .where(
+                        KnowledgeChunk.task_id == task_id,
+                        KnowledgeChunk.chunk_index == int(chunk_index),
+                    )
+                    .limit(1)
+                )
+                or ""
+            )
+        hit["parent_text"] = cache[key]
 
 
 _TRANSCRIPT_MEDIA_TYPES = frozenset({"audio", "video"})
@@ -842,8 +1033,17 @@ _QUERY_REWRITE_SYSTEM_PROMPT = """你是检索查询改写器。请根据最近�
 5. 不超过 200 字。"""
 
 
-def build_context_block(sources: list[SourceReference]) -> str:
-    """把引用源编号拼成资料块。编号即角标序号，两端协议的唯一约定。"""
+def build_context_block(
+    sources: list[SourceReference],
+    *,
+    per_source_chars: Optional[int] = None,
+) -> str:
+    """把引用源编号拼成资料块。编号即角标序号，两端协议的唯一约定。
+
+    每条资料按 `per_source_chars` 截断；表格走行边界截断并标注未展示的行数，
+    不会出现「表格只剩表头」或截在行中间的情况。
+    """
+    budget = max(200, int(per_source_chars or settings.RAG_CHAT_SOURCE_CHARS))
     lines: list[str] = []
     for index, source in enumerate(sources, start=1):
         if source.doc_type in _MEDIA_DOC_TYPES:
@@ -856,10 +1056,33 @@ def build_context_block(sources: list[SourceReference]) -> str:
         else:
             origin = "文档"
         speaker = f"（说话人：{source.speakers}）" if source.speakers else ""
+        body, _ = build_evidence_text(source, budget)
         lines.append(
-            f"[{index}] 来源：{source.doc_name}（{origin}）{speaker}\n内容：{source.snippet}"
+            f"[{index}] 来源：{source.doc_name}（{origin}）{speaker}\n内容：{body}"
         )
     return "\n\n".join(lines)
+
+
+def _per_source_budget(sources: list[SourceReference], query: str) -> int:
+    """总 prompt 预算内给每条参考资料分多少字。
+
+    固定预留 2000 字给 system / 问题 / 历史，剩余按来源数量均分；
+    单条不超过 RAG_CHAT_SOURCE_CHARS，低于 600 字时按 600 兜底。
+    """
+    if not sources:
+        return max(200, settings.RAG_CHAT_SOURCE_CHARS)
+    reserve = 2000
+    available = max(
+        1000,
+        settings.RAG_CHAT_PROMPT_MAX_CHARS
+        - len(SYSTEM_PROMPT)
+        - len(query)
+        - reserve,
+    )
+    return max(
+        600,
+        min(settings.RAG_CHAT_SOURCE_CHARS, available // len(sources)),
+    )
 
 
 def strip_history_citations(content: str, cited_indices: list[int]) -> str:
@@ -911,8 +1134,9 @@ def build_llm_messages(
     先保证 system + 本轮资料 + 本轮问题，剩余字符预算从最新历史往旧填；
     历史只放完整的问答对，当前轮资料永远不会被裁掉。
     """
+    per_source = _per_source_budget(sources, query)
     current_block = (
-        f"参考资料：\n{build_context_block(sources)}\n\n"
+        f"参考资料：\n{build_context_block(sources, per_source_chars=per_source)}\n\n"
         f"问题：{query}\n请依据参考资料回答，并按规则标注引用序号。"
     )
     budget = max(

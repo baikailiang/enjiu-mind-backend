@@ -39,6 +39,7 @@ from app.schemas.workflow import (
     VariableSource,
     WorkflowCreate,
     WorkflowDetail,
+    WorkflowAppBrief,
     WorkflowSummary,
     WorkflowUpdate,
     WorkflowVersionDetailOut,
@@ -46,6 +47,7 @@ from app.schemas.workflow import (
 )
 from app.services import maxkb_fetch_service as maxkb_fetch
 from app.services import maxkb_migration_service as maxkb_service
+from app.services import workflow_app_service as app_service
 from app.services import workflow_run_access as run_access
 from app.services import workflow_service as svc
 from app.services.workflow_service import TenantContext
@@ -272,8 +274,17 @@ def list_workflows(
     page_size: int = Query(default=20, ge=1, le=100),
 ) -> Page[WorkflowSummary]:
     items, total = svc.list_workflows(db, ctx.tenant_id, keyword, page, page_size)
+    # 发布即上线：列表一次补齐每条的「应用」摘要，前端不用为了一个入口再拉一次 /apps
+    briefs = app_service.app_briefs(db, ctx.tenant_id, [w.id for w in items])
+    rows: list[WorkflowSummary] = []
+    for wf in items:
+        summary = WorkflowSummary.model_validate(wf)
+        brief = briefs.get(int(wf.id))
+        if brief:
+            summary = summary.model_copy(update={"app": WorkflowAppBrief(**brief)})
+        rows.append(summary)
     return Page[WorkflowSummary](
-        items=[WorkflowSummary.model_validate(w) for w in items],
+        items=rows,
         total=total, page=page, size=page_size,
     )
 
@@ -290,7 +301,11 @@ def create_workflow(db: DbDep, ctx: TenantDep, user: UserDep, body: WorkflowCrea
 @router.get("/{workflow_id}", summary="工作流详情（含草稿图）")
 def get_workflow(db: DbDep, ctx: TenantDep, workflow_id: int) -> WorkflowDetail:
     wf = svc.get_workflow(db, ctx.tenant_id, workflow_id)
-    return WorkflowDetail.model_validate(wf)
+    detail = WorkflowDetail.model_validate(wf)
+    brief = app_service.app_briefs(db, ctx.tenant_id, [wf.id]).get(int(wf.id))
+    if brief:
+        detail = detail.model_copy(update={"app": WorkflowAppBrief(**brief)})
+    return detail
 
 
 @router.patch("/{workflow_id}", summary="更新工作流（保存草稿）")
@@ -318,7 +333,7 @@ def delete_workflow(db: DbDep, ctx: TenantDep, workflow_id: int) -> dict:
 # ============================================================
 # 版本与发布
 # ============================================================
-@router.post("/{workflow_id}/publish", summary="发布草图为新版本")
+@router.post("/{workflow_id}/publish", summary="发布草图为新版本（发布即上线）")
 def publish(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, body: PublishRequest) -> dict:
     _require_manage(ctx)
     try:
@@ -329,7 +344,24 @@ def publish(db: DbDep, ctx: TenantDep, user: UserDep, workflow_id: int, body: Pu
         )
     except WorkflowDSLError as exc:
         raise HTTPException(status_code=400, detail=f"图 DSL 校验失败：{exc}") from exc
-    return {"version": version}
+    # 发布即上线：应用（分享/运行入口）跟着这次发布一起推进到新版本，
+    # 不再需要用户再去「应用列表」里手动点一次「同步最新版本」。
+    app = app_service.ensure_app_for_workflow(
+        db,
+        tenant_id=ctx.tenant_id,
+        workflow_id=workflow_id,
+        user_id=user.id,
+    )
+    return {
+        "version": version,
+        "app": {
+            "id": int(app.id),
+            "slug": app.slug,
+            "version": int(app.version),
+            "is_enabled": bool(app.is_enabled),
+            "has_token": bool(app.access_token_hash),
+        },
+    }
 
 
 @router.get("/{workflow_id}/versions", summary="版本历史")

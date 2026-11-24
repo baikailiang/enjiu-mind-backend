@@ -1,0 +1,62 @@
+# 平台级长期记忆服务（Docker）。
+#
+# 独立进程、独立存储：任务引擎、工作流和平台记忆中心都只通过 /v1/memory/* 访问。
+# 记忆正文存 mem0-server（profile: memory），本服务只保留槽位/冲突账本。
+server:
+  host: 0.0.0.0
+  port: 9000
+  token: "${ENGINE_TOKEN}"
+
+storage:
+  url: "sqlite+aiosqlite:///./data/memory-engine.db"
+
+runtime:
+  type: mock
+
+workspace:
+  root: "${MEMORY_WORKSPACE:/app/data/ws-memory}"
+  retention_s: 3600
+
+limits_defaults:
+  timeout_s: 60
+  max_turns: 1
+  max_tokens_budget: 10000
+
+tools:
+  dirs: [./tools_builtin]
+
+agents_dir: ./agents
+skills_dir: ./skills
+
+mcp_servers: {}
+
+memory:
+  enabled: true
+  mode: local
+  backend: "${MEMORY_BACKEND:-mem0-server}"
+  base_url: "${MEMORY_BASE_URL:-http://mem0:8888}"
+  api_key_env: ""
+  api_key_header: X-API-Key
+  timeout_s: 30
+  extraction:
+    enabled: true
+    raw_fallback: false
+    timeout_s: 20
+    max_items: 5
+  llm:
+    provider: deepseek
+    model: "${MEM0_LLM_MODEL:-deepseek-flash}"
+    api_key_env: "${MEMORY_LLM_KEY_ENV:-LLM_API_KEY}"
+    base_url: "${LLM_BASE_URL:-https://api.deepseek.com/v1}"
+    max_tokens: 2000
+  inject:
+    top_k: 5
+    min_score: 0.0
+    min_confidence: 0.5
+    max_chars: 4000
+  capture_on_completion: false
+  capture_max_chars: 12000
+  default_user_id: anonymous
+
+deployment:
+  mode: local

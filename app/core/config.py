@@ -36,6 +36,12 @@ class Settings(BaseSettings):
     APP_PORT: int = 8000
     APP_API_PREFIX: str = "/api/v1"
 
+    # 进程角色：同一个镜像可以起成不同角色，互不加载对方的接口。
+    # - all      : 管理 + 运行都挂（默认，等价于改造前，本地开发和单进程部署用它）
+    # - admin    : 只挂管理接口（编辑、发布、权限、知识库、模型…）
+    # - runtime  : 只挂对外接口（分享页调用、公开素材、渠道回调）
+    APP_ROLE: str = "all"
+
     # 安全 / JWT
     SECRET_KEY: str = _DEFAULT_SECRET_KEY
     JWT_ALGORITHM: str = "HS256"
@@ -68,10 +74,21 @@ class Settings(BaseSettings):
     UPLOAD_DIR: str = "uploads"
     PARSED_DIR: str = "parsed"
 
+    # 知识库上传的服务端硬限制（不能只依赖前端和 nginx）：
+    # 单文件上限与前端视频上限保持一致（1GB）并留 multipart 余量；
+    # 单批文件数兜住文件夹批量上传；每分钟提交次数按 (租户, 用户) 限流。
+    KNOWLEDGE_UPLOAD_MAX_FILE_BYTES: int = 1200 * 1024 * 1024
+    KNOWLEDGE_UPLOAD_MAX_FILES: int = 200
+    KNOWLEDGE_UPLOAD_RATE_LIMIT_PER_MINUTE: int = 30
+
     # 同一个 URL 来源的抓取超时和最大响应体大小
     URL_CRAWL_TIMEOUT: float = 30.0
     URL_MAX_HTML_BYTES: int = 10 * 1024 * 1024
     URL_MAX_ATTACHMENT_BYTES: int = 100 * 1024 * 1024
+    # 单次同步的硬上限：页面数（不管向导填多少）与总下载字节。
+    # 防止一个资源站把磁盘、带宽和解析队列一次性占满。
+    URL_MAX_PAGES_HARD_LIMIT: int = 2000
+    URL_MAX_TOTAL_BYTES: int = 2 * 1024 * 1024 * 1024
     # 是否允许访问私网地址；生产环境必须保持 False
     URL_ALLOW_PRIVATE_HOSTS: bool = False
 
@@ -117,6 +134,24 @@ class Settings(BaseSettings):
     # 注意这是**进程内**计数（与 _ACTIVE_RUNS 同一套前提）：多 worker 部署时
     # 实际上限 = 该值 × worker 数；跨进程的全局配额需要外部存储，属基础设施范畴。
     WORKFLOW_MAX_CONCURRENT_RUNS: int = 8
+
+    # ── 运行分派（公开应用调用） ───────────────────────────────────────────
+    # inline: 收到请求的进程自己执行（默认，等价于改造前）
+    # queue : 只写一条「排队中」的运行记录 + 丢进 Redis 待办表，由 runtime-worker 执行
+    # 任何 Redis/队列异常都会**自动回退到 inline**，不会让调用失败。
+    RUN_DISPATCH: str = "inline"
+    # 待办表（Redis Stream）与消费者组
+    RUN_QUEUE_KEY: str = "wf:run:queue"
+    RUN_QUEUE_GROUP: str = "wf-workers"
+    RUN_QUEUE_CONSUMER_PREFIX: str = "worker"
+    # 一次运行的事件日志（Redis Stream）：保留 2 小时 / 最多 2 万条
+    RUN_EVENT_TTL_SECONDS: int = 7200
+    RUN_EVENT_MAXLEN: int = 20000
+    # 全局限额（跨副本）：同时执行的运行数，按租户计。0 = 跟随 WORKFLOW_MAX_CONCURRENT_RUNS
+    RUN_ACTIVE_LIMIT: int = 0
+    # worker 心跳：每 RUN_HEARTBEAT_INTERVAL 秒续一次，TTL 到期说明进程没了
+    RUN_HEARTBEAT_INTERVAL: int = 20
+    RUN_HEARTBEAT_TTL_SECONDS: int = 90
 
     # 工作流请求的**请求体大小上限**（字节，DoS 防护，审计 #11）。
     # 图的 DSL 整份来自请求体，一份几百 MB 的 JSON 在 parse_graph 之前就能把
@@ -236,6 +271,14 @@ class Settings(BaseSettings):
     # 抽取/分类/槽位归一化由 agent-engine 通用记忆内核负责，enjiu-mind 不再配置抽取模型。
     # Mem0 的 agent_id 命名空间：全项目统一一份长期记忆。
     WORKFLOW_LONG_MEMORY_NAMESPACE: str = "enjiu-mind"
+    # 独立平台记忆服务（agent-engine-memory）：任务/工作流/文档共用。
+    # 空则回退 WORKFLOW_LONG_MEMORY_ENGINE_URL / AGENT_ENGINE_URL（旧部署兼容）。
+    MEMORY_ENGINE_URL: str = ""
+    MEMORY_ENGINE_TOKEN: str = ""
+    MEMORY_ENGINE_NAMESPACE: str = "enjiu-mind"
+    # 旧字段保留给未迁移的部署；新部署只需配置 MEMORY_ENGINE_*。
+    WORKFLOW_LONG_MEMORY_ENGINE_URL: str = ""
+    WORKFLOW_LONG_MEMORY_ENGINE_TOKEN: str = ""
 
     REDIS_HOST: str = "127.0.0.1"
     REDIS_PORT: int = 6379
@@ -255,10 +298,23 @@ class Settings(BaseSettings):
     CELERY_VISIBILITY_TIMEOUT: int = 3600
     # 同一个导入任务最多被投递执行几次（worker 被杀后由 broker 重投，用它兜住崩溃循环）
     IMPORT_TASK_MAX_ATTEMPTS: int = 3
+    # Celery 队列拆分：导入任务与维护任务分开，长导入不再堵住 URL 同步/清理。
+    # 部署时按队列各起一个 worker（见 deploy/entrypoint.sh）。
+    CELERY_IMPORT_QUEUE: str = "imports"
+    CELERY_MAINTENANCE_QUEUE: str = "maintenance"
+    CELERY_IMPORT_CONCURRENCY: int = 2
+    CELERY_MAINTENANCE_CONCURRENCY: int = 1
 
     # 文档解析模型（docling 经 HuggingFace Hub 下载）
     # 镜像站地址，留空则走官方 huggingface.co
     HF_ENDPOINT: str = ""
+    # 公式识别默认关闭：多数课程文档不需要公式，开启会明显增加解析时间；
+    # 需要公式的部署可通过环境变量打开。
+    DOCUMENT_FORMULA_ENRICHMENT: bool = False
+    # PDF 逐页文本层检测：每一页都看，某页可提取字符少于该阈值就视为
+    # “需要 OCR 的页”。只要存在这种页，就开启 OCR；docling 会在有文本层的
+    # 页继续使用文本层，只对缺文字的页/区域做 OCR。
+    PDF_PAGE_TEXT_MIN_CHARS: int = 20
     # 模型缓存根目录，按操作系统二选一。留空则用 HF 默认的 ~/.cache/huggingface
     DOCLING_MODEL_ROOT_WIN: str = ""
     DOCLING_MODEL_ROOT_LINUX: str = ""
@@ -334,6 +390,15 @@ class Settings(BaseSettings):
     # 用本地模型时要把它压到 4 以内（见 .env）
     EMBEDDING_BATCH_SIZE: int = 16
     EMBEDDING_TIMEOUT: int = 60
+    # 单批失败后的重试次数与退避基数（秒）。网络抖动 / 5xx 重试；
+    # 422/413 这类“批量太大”的错误会自动把批次对半拆开重发。
+    EMBEDDING_MAX_RETRIES: int = 2
+    EMBEDDING_RETRY_BACKOFF_SECONDS: float = 1.0
+    # 本地 TEI 默认 max-client-batch-size=4；命中本地地址时自动压到安全批量。
+    EMBEDDING_LOCAL_BATCH_SIZE: int = 4
+    # 进程内向量缓存条数（按模型 + 文本哈希）。0 表示关闭。
+    # 重复导入 / 语义切分重复遇到同一段文字时不再重复调用向量服务。
+    EMBEDDING_CACHE_MAX_ITEMS: int = 1024
 
     # 向量库（Milvus）。留空则跳过向量化
     MILVUS_URI: str = ""
@@ -364,6 +429,10 @@ class Settings(BaseSettings):
     # 单个视频最多做多少次画面理解调用，兜住长视频把账单打爆。
     # 超出后剩余窗口不再做画面理解，只保留文案（会在 Markdown 里留一条提示）
     VLM_MAX_CALLS_PER_VIDEO: int = 200
+    # 画面去重：相邻时间窗口的画面几乎没变化时跳过视觉调用（静态 PPT / 白板）。
+    # 阈值是 64 位感知哈希的汉明距离，越小越严格；0 表示完全相同才算重复。
+    VIDEO_FRAME_DEDUP_ENABLED: bool = True
+    VIDEO_FRAME_SIMILARITY_THRESHOLD: int = 5
     # 单次请求超时（秒）、单次回答的 token 上限
     VLM_TIMEOUT: int = 120
     VLM_MAX_TOKENS: int = 2048
@@ -406,10 +475,21 @@ class Settings(BaseSettings):
     # 总开关。关掉则文档只解析成 Markdown，不写向量库
     DOCUMENT_INDEX_ENABLED: bool = True
     # 向导没传时的默认分块参数：
-    # 语义切分的单块最大字数 / 固定长度切分的分段长度与重叠字数
+    # 正文块最大字数 / 表格块最大字数。
     DOCUMENT_CHUNK_MAX_CHARS: int = 512
-    DOCUMENT_CHUNK_SEGMENT_LENGTH: int = 512
-    DOCUMENT_CHUNK_OVERLAP_CHARS: int = 50
+    # 表格子块预算：表格优先整表一块（表头 + 全部行），超过这个预算才按行切。
+    # 4000 是检索粒度和模型上下文的折中：中等表格通常能整块放下，大表按行切
+    # 后用父子检索展开整表父块。
+    DOCUMENT_TABLE_CHUNK_MAX_CHARS: int = 4000
+    # 同时按 UTF-8 字节数限制表格子块。Milvus 的 VARCHAR 上限是 8192 字节，
+    # 中文约 3 字节/字，只按 4000 字符切会让纯中文表格在入库前被截断。
+    # 与字符上限同时生效，两者谁先到就用谁。
+    DOCUMENT_TABLE_CHUNK_MAX_BYTES: int = 8192
+    # auto 策略的判定口径：表格字占比达到该值、且正文比表格少时，
+    # 优先走结构/表格切分，不额外做语义向量分析
+    AUTO_STRATEGY_TABLE_RATIO: float = 0.7
+    # 正文少于这个字数时，语义切分收益不足以抵消多一轮向量化的成本
+    AUTO_STRATEGY_MIN_PROSE_CHARS: int = 3000
     # 短于这个字数的块并进相邻块，而不是丢掉——短不等于噪声，按字数丢会连
     # 「## 术语 / API：应用接口」这种短小节和文档结尾一起丢掉。只有「只剩标题、
     # 没有正文」的块才真的丢（那是结构性判断，见 text_chunker）
@@ -427,6 +507,10 @@ class Settings(BaseSettings):
     # 语义切分允许的最小块长：切开后两侧都不短于此值。
     # 没有这道闸门时，高灵敏度会把文档切成一堆百字碎片，检索反而更差
     SEMANTIC_CHUNK_MIN_CHUNK_CHARS: int = 120
+    # 语义边界分析最多处理多少个单元。超长文档的单元数是几千级，
+    # 每个单元都要算一次向量；超过上限时直接回落结构切分，避免导入被拖成
+    # 几百次向量请求。0 表示不限制。
+    SEMANTIC_CHUNK_MAX_UNITS: int = 1200
 
     # 文档配图的文字提取。docling 只在「整个文件就是一张图」时才 OCR，
     # 文档内部插的图（PDF 里嵌的图、Word/PPT 里贴的截图）里的字它不会放进正文，
@@ -444,6 +528,9 @@ class Settings(BaseSettings):
     PICTURE_OCR_MIN_PIXELS: int = 80
     # 单篇文档最多认多少张图，兜住几百页 PDF 把解析时间拖爆
     PICTURE_OCR_MAX_IMAGES: int = 200
+    # 单篇文档最多提取并保存多少张配图。0 表示不限制；默认与 OCR 上限一致，
+    # 避免图片型 PDF 把存储和上传时间撑大。
+    DOCUMENT_MAX_PICTURES: int = 200
 
     # 配图深度理解：在 OCR 取字之外，再调多模态厂商 API 理解图片内容。
     # 由导入向导开启才做（解析策略 -> 视觉 -> 启用深度识图，可多选方式）：
@@ -528,6 +615,67 @@ class Settings(BaseSettings):
     RAG_QUERY_REWRITE_MODEL_ID: int = 0
     # 引用源 snippet 的展示截断长度（字符）
     RAG_CHAT_SNIPPET_CHARS: int = 500
+    # 引用源表格预览：保留表头 + 前 N 行，按整行边界截断（不截在行中间）
+    RAG_CHAT_TABLE_PREVIEW_ROWS: int = 5
+    RAG_CHAT_TABLE_PREVIEW_CHARS: int = 1200
+    # 送给模型的单条参考资料预算；多条来源时在总 prompt 预算内动态均分。
+    # 表格按行边界截断，并在资料块里标注未展示的行数
+    RAG_CHAT_SOURCE_CHARS: int = 3000
+    # ── 文档智能体（agent-engine）────────────────────────────────────────────
+    # 关闭时文档问 AI 继续走现有 RAG；开启后先尝试智能体，失败自动降级。
+    AGENT_ENGINE_ENABLED: bool = False
+    AGENT_ENGINE_URL: str = ""          # 例如 http://127.0.0.1:9000
+    AGENT_ENGINE_TOKEN: str = ""        # agent-engine 的 X-Engine-Token
+    AGENT_ENGINE_AGENT_ID: str = "document-analyst"
+    AGENT_ENGINE_TIMEOUT_SECONDS: float = 180.0
+    # ── 通用任务智能体（与文档智能体分开）─────────────────────────────────────
+    # 通用任务需要 shell/文件工具，不能复用 disable_shell_tools=true 的文档引擎。
+    # 优先使用独立任务引擎；未配置时回落到租户引擎，但该引擎必须自带 task-agent。
+    AGENT_TASK_ENABLED: bool = False
+    AGENT_TASK_ENGINE_URL: str = ""      # 例如 http://127.0.0.1:9002
+    AGENT_TASK_ENGINE_TOKEN: str = ""
+    AGENT_TASK_AGENT_ID: str = "task-agent"
+    # 独立 Team 引擎（与普通任务引擎隔离）；未配置时团队模式不可用。
+    AGENT_TEAM_ENGINE_URL: str = ""      # 例如 http://127.0.0.1:9004
+    AGENT_TEAM_ENGINE_TOKEN: str = ""
+    AGENT_TEAM_AGENT_ID: str = "team-agent"
+    # Team 任务并发上限；0=不限。
+    AGENT_TEAM_MAX_ACTIVE_PER_USER: int = 2
+    AGENT_TEAM_MAX_ACTIVE_PER_TENANT: int = 0
+    #: 非 DeepSeek 成员的 provider 映射，格式 vendor=provider,vendor2=provider2。
+    #: provider 必须是 Team 引擎 models.providers 里已配置的路由。
+    AGENT_TEAM_PROVIDER_MAP: str = ""
+    #: 未手动选成员时，是否根据任务内容自动判断并组队。
+    AGENT_TEAM_AUTO_ENABLED: bool = True
+    AGENT_TEAM_AUTO_TIMEOUT_S: float = 60.0
+    AGENT_TASK_TIMEOUT_SECONDS: float = 900.0
+    # 过期租约回收：进程崩溃后由其他 worker 周期接管，避免任务永久停在 running
+    AGENT_TASK_WATCHDOG_INTERVAL_SECONDS: float = 30.0
+    AGENT_TASK_WATCHDOG_BATCH_SIZE: int = 50
+    # 任务配额默认值（0=不限）；可在 agent_task_quota_policies 按租户/用户覆盖
+    AGENT_TASK_QUOTA_ENABLED: bool = True
+    AGENT_TASK_QUOTA_MAX_CONCURRENT_RUNS: int = 0
+    AGENT_TASK_QUOTA_RUNS_PER_DAY: int = 0
+    AGENT_TASK_QUOTA_TOKENS_PER_DAY: int = 0
+    AGENT_TASK_QUOTA_CREATES_PER_MINUTE: int = 0
+    # 任务操作审计（创建/停止/审批/工具调用/产物下载）
+    AGENT_TASK_AUDIT_ENABLED: bool = True
+    # 任务智能体的网页搜索/读取能力（Key 只放后端，引擎通过工具网关回调）
+    AGENT_WEB_SEARCH_PROVIDER: str = ""      # tavily | serper；空=未配置
+    AGENT_WEB_SEARCH_API_KEY: str = ""
+    AGENT_WEB_SEARCH_ENDPOINT: str = ""
+    AGENT_WEB_SEARCH_TIMEOUT_SECONDS: float = 15.0
+    AGENT_WEB_SEARCH_CACHE_TTL_SECONDS: int = 300
+    AGENT_WEB_FETCH_TIMEOUT_SECONDS: float = 15.0
+    AGENT_WEB_FETCH_MAX_BYTES: int = 2 * 1024 * 1024
+    AGENT_WEB_FETCH_ALLOW_PRIVATE_HOSTS: bool = False
+    # MCP 工具调用超时（经由任务工具网关调用已注册的 MCP Server）
+    AGENT_MCP_CALL_TIMEOUT_SECONDS: float = 60.0
+    # agent-engine 调用后端文档工具时携带的令牌；为空时只允许本机调用
+    AGENT_TOOL_TOKEN: str = ""
+    # agent-engine 任务引擎调用后端任务工具（kb_search 等）时携带的令牌；
+    # 与文档工具分开，避免任务引擎拿到文档工具的调用权
+    AGENT_TASK_TOOL_TOKEN: str = ""
     # SSE 心跳间隔（秒）：LLM 首字延迟较久时保住中间代理不掐连接
     CHAT_SSE_HEARTBEAT_SECONDS: int = 15
     # 媒体端点 query token 的有效时长（秒）。独立于登录 JWT：播放地址会出现在
@@ -544,6 +692,26 @@ class Settings(BaseSettings):
     # 单次调用超时（秒）与失败重试次数
     SUMMARY_TIMEOUT: int = 180
 
+    # ── 浏览器插件安装与连接 ─────────────────────────────────────────────────
+    # 商店上架后填固定扩展 ID（本地开发可在 chrome://extensions 查看）
+    BROWSER_EXTENSION_ID: str = ""
+    BROWSER_EXTENSION_CHROME_STORE_URL: str = ""
+    BROWSER_EXTENSION_EDGE_STORE_URL: str = ""
+
+    # ── 智能专题（自动归纳）────────────────────────────────────────────────
+    # 导入批次结束后按文档画像自动聚类；失败/未启用只影响专题视图，不影响导入。
+    TOPIC_ENABLED: bool = True
+    #: 至少多少篇文档才形成一个专题；不足的进入「未归类」
+    TOPIC_MIN_DOCS: int = 2
+    #: 文档与专题中心的余弦相似度阈值；越低越容易归入现有专题
+    TOPIC_SIMILARITY_THRESHOLD: float = 0.78
+    #: 一个知识库最多保留的自动专题数；超出后小的簇归入未归类
+    TOPIC_MAX_TOPICS: int = 30
+    #: 送去向量化的文档画像最大字符数
+    TOPIC_PROFILE_MAX_CHARS: int = 1600
+    #: 批次完成后延迟多久整理（秒），给概览/地图留出落地时间
+    TOPIC_JOB_DELAY_SECONDS: int = 20
+
     # 调用大模型时是否沿用系统代理（HTTP_PROXY / HTTPS_PROXY / NO_PROXY 等）。
     #
     # **默认关闭**，这是踩坑换来的：httpx 默认会读环境里的代理变量，
@@ -555,8 +723,9 @@ class Settings(BaseSettings):
     # 需要经代理访问境外模型（OpenAI 等）时把这项打开。
     LLM_TRUST_ENV: bool = False
     SUMMARY_MAX_RETRIES: int = 1
-    # 知识点数量上限（防模型罗列过多，超出截断）
-    SUMMARY_MAX_KEY_POINTS: int = 15
+    # 知识点数量上限（防模型罗列过多，超出截断）。必须与提示词里的
+    # “3-6 条、最多 N 条”同一口径；调大只影响截断上限，不强制模型多写。
+    SUMMARY_MAX_KEY_POINTS: int = 8
 
     # 知识图谱（KG）构建：导入向导勾选「构建知识图谱」后，解析与向量化完成的
     # 文档正文会再交给大模型抽产教融合实体与关系，写进图存储。整条链路是
@@ -579,6 +748,12 @@ class Settings(BaseSettings):
     # 标定脚本 D:\python_workspace\_enjiu-verify\align_threshold_calibration.py，
     # 换向量模型或换语料后重跑一遍再定。
     KGRAPH_ALIGN_THRESHOLD: float = 0.70
+
+    # 概念向量索引：对齐时不再「每条文本 × 每个概念」硬算余弦，而是把全部概念
+    # 向量归一化成一个矩阵缓存起来，一次矩阵乘出 top-k。词表发布 / 晋升后显式
+    # 失效；跨进程靠 TTL 兜底（秒）。
+    KGRAPH_VECTOR_INDEX_TTL: float = 60.0
+    KGRAPH_VECTOR_INDEX_TOP_K: int = 3
     # ── 全局宏观洞察图谱引擎（Global GraphRAG，app/services/global_graph，
     # 与微观 kgraph 完全独立并存）──
     # 工作目录：centroids.npy / 簇文件全部落在这里
@@ -709,6 +884,14 @@ class Settings(BaseSettings):
     def CORS_ORIGINS_LIST(self) -> List[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 
+    @property
+    def PLUGIN_INDEX_FILE(self) -> str:
+        if self.PLUGIN_INDEX_PATH:
+            return self.PLUGIN_INDEX_PATH
+        return str(
+            Path(__file__).resolve().parents[2] / "deploy" / "plugin-index" / "index.json"
+        )
+
     # ── 技能包（Skill Packs）────────────────────────────────────────────
     # 技能包本体存对象存储（复用上面的 STORAGE_* 配置，生产为 MinIO）；这里只管
     # 策略与限额。脚本执行分两层（见 docs/skill-pack-design.md 第 11 节）：
@@ -736,6 +919,31 @@ class Settings(BaseSettings):
     #: 「从示例 / 录音反推技能包」用的大模型 id（模型中心的深度思考模型）；
     #: 留 0 表示用模型中心的默认记录。
     SKILL_DRAFT_MODEL_ID: int = 0
+
+    # ── 插件市场（DSH bundle）────────────────────────────────────────────
+    # 插件是 npm/git 包，安装会改任务引擎的 profile；因此只允许管理员操作，
+    # 目录只来自自建审核索引（format 1 JSON），不开放用户自定义索引源。
+    #: 总开关；关闭后接口只返回空目录。
+    PLUGIN_MARKET_ENABLED: bool = True
+    #: 审核索引文件路径；留空 = <仓库>/deploy/plugin-index/index.json。
+    PLUGIN_INDEX_PATH: str = ""
+    #: 索引文件缓存秒数（按 mtime 自动失效，这里只是最小刷新间隔）。
+    PLUGIN_INDEX_REFRESH_S: int = 60
+    #: 单次安装/卸载任务在引擎侧的超时（秒）。
+    PLUGIN_JOB_TIMEOUT_S: int = 1800
+    #: 查询引擎安装进度的轮询间隔（秒）。
+    PLUGIN_JOB_POLL_S: float = 1.0
+
+    # ── AI 安全策略（P1）────────────────────────────────────────────────
+    #: 总开关；关闭后不下发运行策略，引擎只按自己的平台基线执行。
+    SECURITY_ENFORCE: bool = True
+    #: 平台基线（JSON）；租户只能在此基础上收紧。
+    SECURITY_BASELINE_JSON: str = "{}"
+
+    #: 内部路径标记（逗号分隔）：任务对外输出时，命中这些标记的绝对路径会被
+    #: 替换成「工作区/文件名」，避免把服务器部署目录暴露给前端。
+    #: 留空使用 `app/core/path_redaction.py` 里的内置默认值；换部署目录时可在此追加。
+    INTERNAL_PATH_MARKERS: str = ""
 
 
 @lru_cache

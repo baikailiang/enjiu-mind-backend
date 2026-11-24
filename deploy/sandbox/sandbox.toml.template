@@ -15,7 +15,25 @@ port = 8090
 type = "docker"
 execd_image = "opensandbox/execd:v1.1.0"
 
+[egress]
+# 由 install.sh 渲染：SANDBOX_EGRESS_IMAGE，默认 opensandbox/egress:v1.1.0
+image = "__SANDBOX_EGRESS_IMAGE__"
+# dns+nft 才会阻断直连 IP；只用 dns 时只能过滤 DNS。
+mode = "dns+nft"
+readiness_timeout_seconds = 60.0
+
 [docker]
 host_ip = "__SANDBOX_HOST_IP__"
 network_mode = "bridge"
+# 不把沙箱端口发布到 0.0.0.0；默认使用 Docker bridge 网关。
+publish_host = "__SANDBOX_PUBLISH_HOST__"
 pull_policy = "IfNotPresent"
+# Server 级全局宿主挂载必须为空；单次请求的 host volume 还受 [storage] 白名单约束。
+sandbox_binds = []
+drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+no_new_privileges = true
+pids_limit = 256
+
+[storage]
+# 空数组 = 拒绝所有宿主 bind mount；需要时只加最小目录前缀。
+allowed_host_paths = []

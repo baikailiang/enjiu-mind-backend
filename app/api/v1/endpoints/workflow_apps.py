@@ -487,6 +487,15 @@ async def resolve_app_memory(
     return {"msg": "ok"}
 
 
+@router.get(
+    "/{slug}/workflow-link",
+    summary="应用对应的来源工作流（旧的 /apps/<slug> 地址跳转用）",
+)
+def app_workflow_link(slug: str, db: DbDep, ctx: TenantDep) -> dict:
+    app = app_service.get_app_by_slug(db, ctx.tenant_id, slug)
+    return {"workflow_id": int(app.workflow_id)}
+
+
 @router.get("/{slug}", response_model=WorkflowAppOut, summary="应用详情与输入表单")
 def get_app(
     slug: str,

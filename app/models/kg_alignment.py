@@ -14,7 +14,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, Index, Integer, String, Text, func
+from sqlalchemy import Boolean, DateTime, Index, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base_class import Base
@@ -48,11 +48,26 @@ class KgAlignmentCandidate(Base):
     task_id: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     # 没能对齐上的知识点原文
     text: Mapped[str] = mapped_column(Text, nullable=False)
+    # 该知识点在图里的节点 id（复核通过/晋升时补 RESOLVED_TO 用）
+    kp_node_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="")
     # 候选概念（JSON 文本，见类文档）
     candidates: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    # 为什么没对齐上：向量服务不可用 / 最高相似度未达阈值 / 概念库为空
+    degrade_reason: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="")
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default=ALIGNMENT_STATUS_PENDING)
     remark: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+    # 复核结论：关联到的概念 id；晋升时是新概念的 id
+    resolved_concept_id: Mapped[Optional[str]] = mapped_column(
+        String(255), nullable=True)
+    # 是否由「晋升」新建概念（否则是通过已有候选）
+    promoted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False)
+    reviewer_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    reviewed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now())
     updated_at: Mapped[Optional[datetime]] = mapped_column(

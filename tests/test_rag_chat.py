@@ -129,6 +129,61 @@ def test_hit_to_source_truncates_long_snippet(monkeypatch):
     assert source.snippet.endswith("…")
 
 
+def _table_hit(rows: int = 8):
+    header = "| **序号** | **课程名称** | **A1** | **A2** |"
+    separator = "| --- | --- | --- | --- |"
+    body = "\n".join(
+        f"| {index} | 课程{index} | H | M |" for index in range(rows)
+    )
+    text = f"表：课程矩阵\n\n{header}\n{separator}\n{body}"
+    return _video_hit(
+        task_id="task-table",
+        filename="培养方案.docx",
+        media_type="document",
+        content_kind="text",
+        text=text,
+        parent_text=text,
+        section="课程设置",
+        start_time=0,
+        end_time=0,
+        speakers="",
+    )
+
+
+def test_hit_to_source_table_preview_keeps_header_and_rows(monkeypatch):
+    monkeypatch.setattr(settings, "RAG_CHAT_TABLE_PREVIEW_ROWS", 3)
+    source = rag_chat_service.hit_to_source(_table_hit(rows=8))
+
+    assert source.table_rows == 8
+    assert source.snippet_truncated is True
+    assert source.total_chars > len(source.snippet)
+    # 不再只剩表头：预览里能看到数据行，并明确标注截断
+    assert "课程0" in source.snippet
+    assert "课程2" in source.snippet
+    assert "课程3" not in source.snippet
+    assert "表格共 8 行，已展示前 3 行" in source.snippet
+    payload = source.to_dict()
+    assert payload["table_rows"] == 8
+    assert payload["snippet_truncated"] is True
+    assert payload["chunk_index"] == 3
+
+
+def test_build_context_block_table_truncates_at_row_boundary():
+    source = rag_chat_service.hit_to_source(_table_hit(rows=30))
+    block = rag_chat_service.build_context_block(
+        [source], per_source_chars=260
+    )
+
+    assert "表格共 30 行" in block
+    assert "课程29" not in block
+    # 预览里的数据行必须是完整行，不能截在行中间
+    table_lines = [
+        line for line in block.splitlines() if line.strip().startswith("|")
+    ]
+    assert len(table_lines) >= 2
+    assert all(line.rstrip().endswith("|") for line in table_lines)
+
+
 # ════════════════════════ 句级定位：字面 + 语义 ════════════════════════
 
 

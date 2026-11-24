@@ -43,7 +43,7 @@ URL_CONFIG_OPTIONS: tuple[dict[str, Any], ...] = (
         "status": "implemented",
         "value_type": "integer",
         "default": 500,
-        "description": "单次同步最多处理的页面数。",
+        "description": "单次同步最多处理的页面数；服务端另有硬上限（默认 2000 页）。",
     },
     {
         "key": "requestInterval",

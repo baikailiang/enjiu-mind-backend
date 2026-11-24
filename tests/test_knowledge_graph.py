@@ -6,15 +6,54 @@ import asyncio
 import json
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.db.base_class import Base
+from app.models.kg_ontology import (
+    KgConceptStandardLink,
+    KgIndustryStandard,
+    KgJobRole,
+    KgMajorCategory,
+    KgOntologyRelease,
+    KgRequiredSkill,
+    KgSkillConcept,
+    KgSkillConceptLink,
+    KgSkillRoleLink,
+)
 from app.services.knowledge_graph import (
     ingestion,
     ontology,
+    ontology_store,
     reasoning,
     schema as kg_schema,
     seed_data,
 )
+
+_ONTOLOGY_TABLES = [
+    KgIndustryStandard.__table__, KgJobRole.__table__,
+    KgRequiredSkill.__table__, KgSkillConcept.__table__,
+    KgSkillRoleLink.__table__, KgConceptStandardLink.__table__,
+    KgSkillConceptLink.__table__,
+    KgMajorCategory.__table__, KgOntologyRelease.__table__,
+]
+
+
+def _ontology_session() -> Session:
+    """内存 SQLite + 本体 9 张表（测试只碰词表，不碰业务库）。"""
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine, tables=_ONTOLOGY_TABLES)
+    return Session(engine)
+
+
+@pytest.fixture
+def ontology_db():
+    db = _ontology_session()
+    try:
+        yield db
+    finally:
+        db.close()
 
 
 # ═══════════════ 真机 Neo4j 夹具（这些用例原来跑在 SQLite 假存储上） ═══════════════
@@ -99,7 +138,7 @@ class TestSchema:
         assert set(kg_schema.RELATIONSHIP_TYPES) == {
             "CURRENT_COMPETENCY", "HAS_ENROLLMENT", "HAS_COURSE", "CONTAINS",
             "PRACTICED_BY", "USES", "RESOLVED_TO", "ALIGNS_WITH",
-            "MANDATES", "QUALIFIES", "PREREQUISITE_OF",
+            "MANDATES", "QUALIFIES", "PREREQUISITE_OF", "REQUIRES_CONCEPT",
         }
 
     def test_invented_types_rejected(self):
@@ -150,14 +189,15 @@ class TestOntologySeeding:
             labels=list(self.STATIC_LABELS))
         return rows[0]["c"] if rows else 0
 
-    def test_seed_creates_static_network(self, graph, monkeypatch):
+    def test_seed_creates_static_network(self, graph, ontology_db, monkeypatch):
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-        counts = ontology.seed_ontology(tenant_id=TEST_TENANT)
+        counts = ontology.seed_ontology(ontology_db)
         assert counts["standards"] == len(seed_data.STANDARDS)
         assert counts["job_roles"] == len(seed_data.JOB_ROLES)
         assert counts["skills"] == len(seed_data.REQUIRED_SKILLS)
         assert counts["concepts"] == len(seed_data.SKILL_CONCEPTS)
-        assert counts["rels"] > 0
+        assert counts["skill_role_links"] > 0
+        assert counts["release_id"] > 0
         # 静态因果链可遍历：标准 -> 必备技能 -> 岗位（静态层全局共享，不按租户过滤）
         rows = graph.run(
             "MATCH (r:RequiredSkill {id: $id})"
@@ -165,10 +205,13 @@ class TestOntologySeeding:
             id="req-springboot")
         assert any(r["name"] == "Java 后端开发工程师" for r in rows)
 
-    def test_seed_idempotent(self, graph, monkeypatch):
+    def test_seed_idempotent(self, graph, ontology_db, monkeypatch):
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-        first = ontology.seed_ontology(tenant_id=TEST_TENANT)
-        second = ontology.seed_ontology(tenant_id=TEST_TENANT)
+        first = ontology.seed_ontology(ontology_db)
+        second = ontology.seed_ontology(ontology_db)
+        # 发布记录每次都是新的，比较词表计数即可
+        first.pop("release_id")
+        second.pop("release_id")
         assert first == second
         # 只数静态层四类：动态层节点不属于本用例，别把它们算进来
         assert self._static_count(graph) == (
@@ -176,58 +219,94 @@ class TestOntologySeeding:
             + len(seed_data.REQUIRED_SKILLS) + len(seed_data.SKILL_CONCEPTS)
         )
 
-    def test_multi_tenant_seed_and_load_concept_embeddings(self, graph, monkeypatch):
-        """方案 B 核心验证：非 1 租户（如 tenant 998）灌本体幂等成功，且能读出全量共享概念。"""
+    def test_seed_projects_skill_concept_mapping(self, graph, ontology_db,
+                                                monkeypatch):
+        """技能→概念直接映射投影成 REQUIRES_CONCEPT，差距分析才能按技能取概念。"""
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-        other_tenant = 998
-        # 换租户灌本体：不报 ConstraintValidationFailed，各计数正常
-        counts = ontology.seed_ontology(tenant_id=other_tenant)
+        ontology.seed_ontology(ontology_db)
+
+        rows = graph.run(
+            "MATCH (s:RequiredSkill {id: $id})"
+            "-[:REQUIRES_CONCEPT]->(c:IndustrySkillConcept) "
+            "RETURN c.id AS id",
+            id="req-debug-test")
+        assert {row["id"] for row in rows} == {
+            "concept-debugging", "concept-unit-testing"}
+        # 每条种子技能都被映射到至少一个概念
+        rows = graph.run(
+            "MATCH (s:RequiredSkill) WHERE s.id STARTS WITH 'req-' "
+            "AND NOT (s)-[:REQUIRES_CONCEPT]->(:IndustrySkillConcept) "
+            "RETURN count(s) AS c")
+        assert rows[0]["c"] == 0
+
+
+    def test_multi_tenant_seed_and_load_concept_embeddings(
+            self, graph, ontology_db, monkeypatch):
+        """平台词表播种一次，任何租户都能读到共享概念。"""
+        monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
+        counts = ontology.seed_ontology(ontology_db)
         assert counts["standards"] == len(seed_data.STANDARDS)
         assert counts["concepts"] == len(seed_data.SKILL_CONCEPTS)
 
-        # 换租户读取概念向量：不按租户过滤，返回全量共享标准概念
-        concepts = ontology.load_concept_embeddings(other_tenant)
+        # 租户 998 读取概念：平台级（tenant_id=0）对本租户可见
+        concepts = ontology.load_concept_embeddings(998)
         assert len(concepts) >= len(seed_data.SKILL_CONCEPTS)
         assert any(c["id"] == "concept-springboot" for c in concepts)
 
-        # 不传 tenant_id 读取：同样返回全量共享标准概念
+        # 不传 tenant_id 读取：同样返回全量共享标准概念（平台体检口径）
         global_concepts = ontology.load_concept_embeddings()
         assert len(global_concepts) == len(concepts)
 
-    def test_force_recomputes_concept_embeddings(self):
-        """概念向量：默认只在缺失时补（coalesce）、force 且有新向量时才覆盖。
+    def test_force_recomputes_concept_embeddings(self, ontology_db, monkeypatch):
+        """概念向量：默认缺失才补、force 用当前模型重算；服务不可用绝不抹掉旧值。
 
-        换了本地向量模型以后，旧概念向量与新的查询向量不在同一个空间，必须能整体
-        刷一遍；而刷的时候如果向量服务正好不可用，绝不能把已有向量写成 null。
-
-        这里用「记录 Cypher 的替身」验证**生成的语句**，不写真库 —— 往 tenant 1 的
-        真实概念上写测试向量再还原，一旦中途失败就会把线上对齐弄坏。真机端到端验证
-        见 `_enjiu-verify/ontology_force_check.py`（塞哨兵 -> 不带 force 保留 ->
-        带 force 重算）。
+        用记录 Cypher 的替身验证 DB → 图投影，不往真库写测试向量。
         """
-        seen: list[str] = []
+        seen: list[tuple[str, dict]] = []
 
         class RecordingGraph:
             driver_name = "recorder"
 
             def run(self, cypher, **params):
-                seen.append(cypher)
+                seen.append((cypher, params))
                 return []
 
-        def concept_clause(embeddings, force) -> str:
-            seen.clear()
-            ontology._seed_neo4j(RecordingGraph(), TEST_TENANT, embeddings, force)
-            return next(c for c in seen if "n.embedding=" in c)
+        recorder = RecordingGraph()
+        monkeypatch.setattr(ontology, "get_graph", lambda: recorder)
+        monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
 
-        vectors = [[1.0, 0.0]] * len(seed_data.SKILL_CONCEPTS)
+        ontology_store.import_seed(ontology_db)
+        # 向量服务不可用：宽松发布，结构先上，概念向量留空
+        ontology_store.publish(
+            ontology_db, force=False, strict_vectors=False)
+        rows = ontology_db.query(KgSkillConcept).all()
+        assert all(r.embedding is None for r in rows)
+        # 图里存量向量不能被抹成 null（投影用 coalesce 保留）
+        concept_cypher = next(
+            c for c, _p in seen if "IndustrySkillConcept" in c and "n.embedding" in c)
+        assert "coalesce(n.embedding, $embedding)" in concept_cypher
 
-        # 不 force：只在缺失时补 —— 已有向量原样保留
-        assert "coalesce(n.embedding, $embedding)" in concept_clause(vectors, False)
-        # force 且有新向量：整体覆盖
-        assert "n.embedding=$embedding" in concept_clause(vectors, True)
-        # 拿不到向量（服务不可用）：两种模式都不覆盖，别把已有向量抹成 null
-        assert "coalesce(n.embedding, $embedding)" in concept_clause(None, True)
-        assert "coalesce(n.embedding, $embedding)" in concept_clause(None, False)
+        # 服务恢复后 force 重算：DB 与图投影都拿到新向量
+        def fake_embed(texts):
+            return [[1.0, 0.0, 0.0] for _ in texts]
+
+        monkeypatch.setattr(ontology, "_embed_texts", fake_embed)
+        monkeypatch.setattr(ontology_store, "_model_name", lambda: "test-model")
+        seen.clear()
+        release = ontology_store.publish(
+            ontology_db, force=True, strict_vectors=True)
+
+        assert release["status"] == "projected"
+        assert release["vector_status"] == "ok"
+        ready = ontology_db.query(KgSkillConcept).filter(
+            KgSkillConcept.embedding_state == "ready").all()
+        assert len(ready) == len(seed_data.SKILL_CONCEPTS)
+        assert all(r.embedding_model == "test-model" for r in ready)
+        concept_calls = [
+            p for c, p in seen
+            if "IndustrySkillConcept" in c and "n.embedding=$embedding" in c]
+        assert concept_calls
+        assert concept_calls[0]["embedding"] == [1.0, 0.0, 0.0]
 
 
 # ═══════════════════════════ 模块 3：向量对齐 ═══════════════════════════
@@ -264,7 +343,37 @@ class TestAlignment:
         # 模糊但不等值的文本不命中（宁缺毋滥）
         weak = ontology.resolve_texts(["Spring全家桶快速上手"], tenant_id=TEST_TENANT)
         assert not weak[0].matched
-        assert ontology.pending_candidates(weak)
+        # 降级必须可见：以前这条链路完全静默，任务结果里看不出对齐已经退化
+        assert weak[0].degraded
+        assert "向量服务不可用" in weak[0].degrade_reason
+        pending = ontology.pending_candidates(weak)
+        assert pending and "向量服务不可用" in pending[0]["degrade_reason"]
+
+    def test_empty_concept_layer_is_visible_as_degraded(self, monkeypatch):
+        """静态概念库为空：整批标记降级，而不是静默返回「零命中」。"""
+        monkeypatch.setattr(ontology, "load_concept_embeddings",
+                            lambda tenant_id=None: [])
+        results = ontology.resolve_texts(["任意知识点"], tenant_id=TEST_TENANT)
+        assert not results[0].matched and results[0].degraded
+        assert "概念库为空" in results[0].degrade_reason
+
+    def test_concepts_without_vectors_are_degraded(self, monkeypatch):
+        """概念在、向量不在：similarity 恒为 0，必须说清原因而不是报「未达阈值」。"""
+        monkeypatch.setattr(
+            ontology, "load_concept_embeddings",
+            lambda tenant_id=None: [
+                {"id": "c-x", "name": "概念X", "category": "x", "embedding": None}])
+        called = {"n": 0}
+
+        def fake_embed(texts):
+            called["n"] += 1
+            return [[1.0]]
+
+        monkeypatch.setattr(ontology, "_embed_texts", fake_embed)
+        results = ontology.resolve_texts(["任意知识点"], tenant_id=TEST_TENANT)
+        assert results[0].degraded
+        assert "没有向量" in results[0].degrade_reason
+        assert called["n"] == 0, "概念没有向量时不该白打一次向量服务"
 
     def test_cosine_threshold(self):
         assert ontology.cosine([1, 0], [1, 0]) == pytest.approx(1.0)
@@ -309,6 +418,10 @@ class TestAlignment:
         assert results[1].matched
         assert results[1].similarity >= settings.KGRAPH_ALIGN_THRESHOLD
         assert not results[2].matched
+        # 未达阈值是正常结果（不算降级），但原因要能解释命中率为什么低
+        assert not results[2].degraded
+        assert "未达阈值" in results[2].degrade_reason
+        assert results[2].candidates
 
 
 # ══════════════ 模块 3.5：概念向量自检（静默失效的可观测化） ══════════════
@@ -463,10 +576,10 @@ class TestIngestion:
         # 静态层必须能出现在 MATCH 里（对齐建链的前提）
         assert "MATCH (c:IndustrySkillConcept" in source
 
-    def test_etl_builds_dynamic_graph(self, graph, monkeypatch):
+    def test_etl_builds_dynamic_graph(self, graph, ontology_db, monkeypatch):
         """ETL 写进真图库后，用**应用侧读路径**（all_nodes / all_rels）验链路。"""
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-        ontology.seed_ontology(tenant_id=TEST_TENANT)
+        ontology.seed_ontology(ontology_db)
         counts = ingestion.ingest_extraction(
             tenant_id=TEST_TENANT, kb_id=TEST_KB_ID, task_id=TEST_TASK_ID,
             kb_name="软件技术专业",
@@ -495,10 +608,10 @@ class TestIngestion:
         mine = [n for n in nodes if n.get("task_id") == TEST_TASK_ID]
         assert len(mine) == counts["nodes"]
 
-    def test_etl_idempotent_rerun(self, graph, monkeypatch):
+    def test_etl_idempotent_rerun(self, graph, ontology_db, monkeypatch):
         """同任务重跑：计数不变（provenance 清理 + MERGE 幂等）。"""
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-        ontology.seed_ontology(tenant_id=TEST_TENANT)
+        ontology.seed_ontology(ontology_db)
         args = dict(tenant_id=TEST_TENANT, kb_id=TEST_KB_ID,
                     task_id=TEST_TASK_ID, kb_name="软件技术专业",
                     extraction=_sample_extraction(), alignments=_aligned_points())
@@ -591,9 +704,10 @@ class TestIngestion:
 
 
 def _seeded_graph(graph, monkeypatch):
-    """造一次完整场景：静态本体（tenant 1 已有）+ 本任务动态层 + 学生基线。"""
+    """造一次完整场景：静态本体（平台词表）+ 本任务动态层 + 学生基线。"""
     monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-    ontology.seed_ontology(tenant_id=TEST_TENANT)
+    with _ontology_session() as db:
+        ontology.seed_ontology(db)
     ingestion.ingest_extraction(
         tenant_id=TEST_TENANT, kb_id=TEST_KB_ID, task_id=TEST_TASK_ID,
         kb_name="软件技术专业",
@@ -621,6 +735,19 @@ def _seeded_graph(graph, monkeypatch):
 
 
 class TestReasoning:
+    def test_ontology_coverage_missing_is_explicit(self):
+        """空 gap 的两种含义必须能区分：真的都覆盖 / 岗位根本没收录。"""
+        assert reasoning.ontology_coverage_missing([])
+        assert reasoning.ontology_coverage_missing([{"required": []}])
+        # 岗位收录了技能，但技能没对齐到概念 → 同样无法做差距计算
+        assert reasoning.ontology_coverage_missing(
+            [{"required": [{"skill": "Java", "concept": None}]}])
+        assert not reasoning.ontology_coverage_missing(
+            [{"required": [{"skill": "Java", "concept": "Java编程"}]}])
+        gap = reasoning.compute_gap([{"required": []}], [])
+        assert gap["gap_concepts"] == []
+        assert gap["no_ontology_coverage"] is True
+
     def test_defensive_chain_no_practicum_no_align(self, graph, monkeypatch):
         """缺实训、缺对齐、无该学生的场景：证据链不断裂，缺失项为空不抛。"""
         _seeded_graph(graph, monkeypatch)
@@ -631,11 +758,14 @@ class TestReasoning:
         coverage = result["evidence"]["course_coverage"]
         assert coverage[0]["found"] and coverage[0]["practicums"]  # 有实训
         assert coverage[1]["found"] is False  # 不存在的课：不炸、标记未找到
-        # 面向不存在的岗位：证据为空列表，仍正常返回
+        # 面向不存在的岗位：证据为空列表，仍正常返回，并明确标记「岗位未收录」
         result2 = asyncio.run(reasoning.gap_analysis(
             None, tenant_id=TEST_TENANT, question="x", course_names=[],
             target_job_role="厨师", kb_ids=[TEST_KB_ID]))
         assert result2["evidence"]["role_evidence"] == []
+        assert result2["no_ontology_coverage"] is True
+        assert result2["evidence"]["gap_analysis"]["no_ontology_coverage"] is True
+        assert result2["evidence"]["gap_analysis"]["gap_concepts"] == []
 
     def test_kb_visibility_scopes_course_coverage(self, graph, monkeypatch):
         """**不可见的知识库，其课程一条都不返回**（本次修复的核心）。
@@ -680,6 +810,8 @@ class TestReasoning:
         assert "Linux操作系统" not in gap_names
         # 岗位确有硬技能差距（如 Vue 前端）
         assert gap_names, "应存在差距项"
+        assert gap["no_ontology_coverage"] is False
+        assert result["no_ontology_coverage"] is False
         # 基线信息进入了证据链
         baseline = result["evidence"]["role_evidence"][0]["baseline"]
         assert baseline and baseline["tir_score"] == 0.62
@@ -722,6 +854,80 @@ class TestReasoning:
         assert not result["degraded"]
         assert "技能差距" in result["answer"]
         assert result["model"] == "glm-4"
+
+    def test_direct_skill_concept_mapping_has_precedence(self, graph,
+                                                        monkeypatch):
+        """有直接映射的技能按技能取概念，不再把整个标准的概念都算成要求。"""
+        _seeded_graph(graph, monkeypatch)
+        result = asyncio.run(reasoning.gap_analysis(
+            None, tenant_id=TEST_TENANT, question="差距分析",
+            course_names=[], target_job_role="Java 后端", kb_ids=[]))
+        required = result["evidence"]["role_evidence"][0]["required"]
+        by_skill: dict[str, set[str]] = {}
+        for item in required:
+            by_skill.setdefault(item["skill"], set()).add(item["concept"])
+
+        # 直接映射的两个概念都进证据
+        assert by_skill["程序调试与单元测试"] == {"程序调试", "单元测试"}
+        # 标准级回退会带回 JavaWeb 标准的全部概念，这里必须只有直接映射的那条
+        assert by_skill["Spring Boot 后端框架应用开发"] == {"SpringBoot框架开发"}
+
+    def test_evidence_cypher_skips_deprecated_standard(self, graph):
+        """标准状态非 published 时整条跳过；改回 published 后恢复参与。"""
+        tenant = 998
+        prefix = "t998:depcheck:"
+
+        def seed(status: str) -> None:
+            graph.run("MATCH (n) WHERE n.id STARTS WITH $p DETACH DELETE n",
+                      p=prefix)
+            graph.run(
+                "MERGE (r:JobRole {id: $id, tenant_id: $t}) "
+                "SET r.name=$name, r.level='L2'",
+                id=f"{prefix}role", t=tenant, name="废弃标准验证岗位")
+            graph.run(
+                "MERGE (s:RequiredSkill {id: $id, tenant_id: $t}) "
+                "SET s.name=$name, s.competency_level='L2'",
+                id=f"{prefix}skill", t=tenant, name="废弃标准验证技能")
+            graph.run(
+                "MERGE (st:IndustryStandard {id: $id, tenant_id: $t}) "
+                "SET st.name=$name, st.status=$status",
+                id=f"{prefix}std", t=tenant, name="废弃标准验证标准",
+                status=status)
+            graph.run(
+                "MERGE (c:IndustrySkillConcept {id: $id, tenant_id: $t}) "
+                "SET c.name=$name",
+                id=f"{prefix}concept", t=tenant, name="废弃标准验证概念")
+            graph.run(
+                "MATCH (s:RequiredSkill {id: $sid}), (r:JobRole {id: $rid}) "
+                "MERGE (s)-[q:QUALIFIES]->(r) SET q.tenant_id=$t",
+                sid=f"{prefix}skill", rid=f"{prefix}role", t=tenant)
+            graph.run(
+                "MATCH (st:IndustryStandard {id: $stid}), "
+                "(s:RequiredSkill {id: $sid}) "
+                "MERGE (st)-[m:MANDATES]->(s) SET m.tenant_id=$t",
+                stid=f"{prefix}std", sid=f"{prefix}skill", t=tenant)
+            graph.run(
+                "MATCH (c:IndustrySkillConcept {id: $cid}), "
+                "(st:IndustryStandard {id: $stid}) "
+                "MERGE (c)-[a:ALIGNS_WITH]->(st) SET a.tenant_id=$t",
+                cid=f"{prefix}concept", stid=f"{prefix}std", t=tenant)
+
+        def required(role: str) -> list[dict]:
+            result = asyncio.run(reasoning.gap_analysis(
+                None, tenant_id=tenant, question="x", course_names=[],
+                target_job_role=role, kb_ids=[]))
+            return result["evidence"]["role_evidence"][0]["required"]
+
+        try:
+            seed("deprecated")
+            assert required("废弃标准验证岗位") == []
+
+            seed("published")
+            items = required("废弃标准验证岗位")
+            assert {item["concept"] for item in items} == {"废弃标准验证概念"}
+        finally:
+            graph.run("MATCH (n) WHERE n.id STARTS WITH $p DETACH DELETE n",
+                      p=prefix)
 
     def test_multi_tenant_gap_analysis(self, graph, monkeypatch):
         """方案 B 核心验证：非 1 租户执行差距分析，能正常召回全局共享的目标岗位标准技能。"""
@@ -819,6 +1025,12 @@ class TestRealNeo4jReadPaths:
                 "MATCH (n {tenant_id: $t}) DETACH DELETE n", t=self.TENANT)
             graph.close()
 
+    def _seed_static(self, graph, monkeypatch):
+        """把平台词表投影到本夹具的 Neo4j（DB 权威源 + publish 投影）。"""
+        monkeypatch.setattr(ontology, "get_graph", lambda: graph)
+        with _ontology_session() as db:
+            return ontology.seed_ontology(db)
+
     def _ingest(self, graph, *, tenant_id=None, alignments=None,
                 task_id="kg-readpath-test"):
         tenant_id = self.TENANT if tenant_id is None else tenant_id
@@ -862,15 +1074,16 @@ class TestRealNeo4jReadPaths:
             "节点缺 task_id：任务级图谱接口（GET .../import-tasks/{task}/graph）"
             "会返回空图")
 
-    def test_shared_static_layer_is_visible_to_every_tenant(self, neo4j_graph):
+    def test_shared_static_layer_is_visible_to_every_tenant(
+        self, neo4j_graph, monkeypatch
+    ):
         """方案 B 正向断言：本租户从没灌过本体，读路径也要能看到全平台共享的静态层。
 
         这是「租户 2 起整条推理链第一跳就断」的直接回归防线：以前静态层按
         `n.tenant_id` 过滤，本体只灌在第一个租户上，别的租户一个概念都读不到。
         """
-        # 静态本体是幂等 MERGE（只增不改存量），先确保共享层在（本租户并非它的作者）
-        ontology._seed_neo4j(neo4j_graph, self.ONTOLOGY_TENANT,
-                             embeddings=None, force=False)
+        # 平台词表（tenant_id=0）先投影一次，本租户并非它的作者
+        self._seed_static(neo4j_graph, monkeypatch)
         self._ingest(neo4j_graph)
 
         nodes = neo4j_graph.all_nodes(tenant_id=self.TENANT, limit=2000)
@@ -881,15 +1094,10 @@ class TestRealNeo4jReadPaths:
         assert {r["type"] for r in rels} >= set(kg_schema.STATIC_RELATIONSHIPS), (
             "本租户读不到共享静态层的关系：标准因果链（标准->技能->岗位）遍历不出来")
 
-    def test_ontology_relations_carry_tenant_id(self, neo4j_graph):
-        """本体关系必须带 tenant_id，否则带租户过滤的读取一条都看不到。
-
-        重跑一次 seed 是幂等的（MERGE + SET），既验证写入语句，也把存量关系补上。
-        不做清理：本体是正常 setup 数据，本来就应该留在图里。
-        """
-        counts = ontology._seed_neo4j(
-            neo4j_graph, self.ONTOLOGY_TENANT, embeddings=None, force=False)
-        assert counts["rels"] > 0
+    def test_ontology_relations_carry_tenant_id(self, neo4j_graph, monkeypatch):
+        """本体关系必须带 tenant_id，否则带租户过滤的读取一条都看不到。"""
+        counts = self._seed_static(neo4j_graph, monkeypatch)
+        assert counts["skill_role_links"] > 0
 
         # 只查本体这三类关系：图里可能还有别的任务留下的内容关系，
         # 它们由 test_ingested_nodes_and_edges_... 用独立租户自己覆盖
@@ -904,10 +1112,9 @@ class TestRealNeo4jReadPaths:
         rels = neo4j_graph.all_rels(tenant_id=self.ONTOLOGY_TENANT, limit=100000)
         assert {"MANDATES", "QUALIFIES", "ALIGNS_WITH"} <= {r["type"] for r in rels}
 
-    def test_resolved_to_bridge_is_readable(self, neo4j_graph):
+    def test_resolved_to_bridge_is_readable(self, neo4j_graph, monkeypatch):
         """对齐桥梁（RESOLVED_TO）指向静态概念，也必须能被读路径看到。"""
-        ontology._seed_neo4j(
-            neo4j_graph, self.ONTOLOGY_TENANT, embeddings=None, force=False)
+        self._seed_static(neo4j_graph, monkeypatch)
         concept_id = seed_data.SKILL_CONCEPTS[0]["id"]
         concept_name = seed_data.SKILL_CONCEPTS[0]["name"]
 
@@ -983,7 +1190,8 @@ class TestTaskGraphEndpoint:
         # 图数据灌进真 Neo4j（与用例里的 graph 夹具同一台库；kb_id 用测试专用值，
         # 夹具结束时会按 kb 前缀 / task_id 回收）
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-        ontology.seed_ontology(tenant_id=TEST_TENANT)
+        with SessionFactory() as seed_db:
+            ontology.seed_ontology(seed_db)
         concept = seed_data.SKILL_CONCEPTS[0]
         ingestion.ingest_extraction(
             tenant_id=TEST_TENANT, kb_id=TEST_KB_ID, task_id=self.TASK_ID,

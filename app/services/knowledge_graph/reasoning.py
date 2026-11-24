@@ -30,21 +30,47 @@ log = logging.getLogger(__name__)
 
 # Neo4j 版：一条 Cypher 同时召回四类证据；所有 OPTIONAL MATCH 保证
 # 缺实训 / 缺对齐 / 缺基线时整条链不断裂。
-# ⚠️ 方案 B 口径：标准岗位与静态本体全平台共享（JobRole/RequiredSkill/IndustryStandard/IndustrySkillConcept），
-# MATCH jr 不按租户过滤；学生/基线/专业等私有实例数据严格按 tenant_id 隔离。
+# ⚠️ 静态层可见范围 = 平台级（tenant_id=0）∪ 本租户：平台词表人人可见，
+# 租户自定义的标准/岗位/技能/概念只对创建它的租户出现。关系也带同样的条件，
+# 否则 A 校给平台技能挂的私有关系会出现在 B 校的证据链里。
+# ⚠️ 岗位要求概念优先取「技能 -> 概念」直接映射；该技能没有映射时才回退到
+# 「标准 -> 概念」，既保住存量数据，又避免把整个标准的概念都算成岗位要求。
+# 已废弃（非 published）的标准整条跳过，不再参与差距计算。
 # ⚠️ **图谱里没有 visibility/owner/scope 属性**（写入只带 tenant_id），所以「可见范围」
 # 只能在读侧按**节点 id 里的来源库**（`kb{kb_id}:...`）剪：$kb_prefixes 是调用方
 # 可见知识库 id 拼出的前缀列表，`ProgramMajor` 也带同款前缀，同样要剪。
 _EVIDENCE_CYPHER = """
-MATCH (jr:JobRole) WHERE jr.name CONTAINS $role_kw
+MATCH (jr:JobRole)
+  WHERE jr.name CONTAINS $role_kw
+    AND (coalesce(jr.tenant_id, 0) = 0 OR jr.tenant_id = $tenant)
 WITH jr LIMIT 2
-OPTIONAL MATCH (jr)<-[:QUALIFIES]-(rs:RequiredSkill)
-OPTIONAL MATCH (rs)<-[:MANDATES]-(std:IndustryStandard)
-OPTIONAL MATCH (std)<-[:ALIGNS_WITH]-(concept:IndustrySkillConcept)
+OPTIONAL MATCH (jr)<-[qr:QUALIFIES]-(rs:RequiredSkill)
+  WHERE (coalesce(qr.tenant_id, 0) = 0 OR qr.tenant_id = $tenant)
+    AND (coalesce(rs.tenant_id, 0) = 0 OR rs.tenant_id = $tenant)
+OPTIONAL MATCH (std)-[mr:MANDATES]->(rs)
+  WHERE (coalesce(mr.tenant_id, 0) = 0 OR mr.tenant_id = $tenant)
+    AND (coalesce(std.tenant_id, 0) = 0 OR std.tenant_id = $tenant)
+OPTIONAL MATCH (rs)-[dr:REQUIRES_CONCEPT]->(dc:IndustrySkillConcept)
+  WHERE (coalesce(dr.tenant_id, 0) = 0 OR dr.tenant_id = $tenant)
+    AND (coalesce(dc.tenant_id, 0) = 0 OR dc.tenant_id = $tenant)
+WITH jr, rs, std,
+     (std IS NULL OR std.status IS NULL OR std.status = 'published') AS std_active,
+     [x IN collect(DISTINCT {concept: dc.name, concept_id: dc.id})
+      WHERE x.concept IS NOT NULL] AS direct_concepts
+OPTIONAL MATCH (std)<-[ar:ALIGNS_WITH]-(ac:IndustrySkillConcept)
+  WHERE (coalesce(ar.tenant_id, 0) = 0 OR ar.tenant_id = $tenant)
+    AND (coalesce(ac.tenant_id, 0) = 0 OR ac.tenant_id = $tenant)
+WITH jr, rs, std, std_active, direct_concepts,
+     [x IN collect(DISTINCT {concept: ac.name, concept_id: ac.id})
+      WHERE x.concept IS NOT NULL] AS standard_concepts
 WITH jr,
-     collect(DISTINCT {skill: rs.name, level: rs.competency_level,
-                       standard: std.name,
-                       concept: concept.name, concept_id: concept.id}) AS required
+     [x IN collect(DISTINCT {
+        skill: rs.name, level: rs.competency_level, standard: std.name,
+        concepts: CASE WHEN std_active THEN
+            CASE WHEN size(direct_concepts) > 0 THEN direct_concepts
+                 ELSE standard_concepts END
+          ELSE [] END
+      }) WHERE x.skill IS NOT NULL AND size(x.concepts) > 0] AS required
 OPTIONAL MATCH (student:Student {tenant_id: $tenant, student_no: $student_no})
 OPTIONAL MATCH (student)-[:CURRENT_COMPETENCY]->(base:CompetencyBaseline)
 OPTIONAL MATCH (student)-[:HAS_ENROLLMENT]->(major:ProgramMajor)
@@ -73,10 +99,21 @@ async def _evidence_neo4j(graph: Neo4jGraph, *, tenant_id: int, role_kw: str,
     out = []
     for row in rows:
         record = dict(row)
-        record["required"] = [
-            item for item in (record.get("required") or [])
-            if item and item.get("skill")
-        ]
+        required = []
+        for item in record.get("required") or []:
+            if not item or not item.get("skill"):
+                continue
+            for concept in item.get("concepts") or []:
+                if not concept.get("concept"):
+                    continue
+                required.append({
+                    "skill": item.get("skill"),
+                    "level": item.get("level"),
+                    "standard": item.get("standard"),
+                    "concept": concept.get("concept"),
+                    "concept_id": concept.get("concept_id"),
+                })
+        record["required"] = required
         out.append(record)
     return out
 
@@ -98,10 +135,15 @@ def _course_coverage(
             "MATCH (c:CourseInstance {tenant_id: $t}) WHERE c.name CONTAINS $kw "
             "AND any(p IN $kb_prefixes WHERE c.id STARTS WITH p) "
             "WITH c LIMIT 1 "
-            "OPTIONAL MATCH (c)-[:CONTAINS]->(k:KnowledgePoint) "
-            "OPTIONAL MATCH (k)-[:RESOLVED_TO]->(concept:IndustrySkillConcept) "
-            "OPTIONAL MATCH (c)-[:PRACTICED_BY]->(pp:PracticumProject) "
-            "OPTIONAL MATCH (pp)-[:USES]->(tool:ToolTechnology) "
+            "OPTIONAL MATCH (c)-[cr:CONTAINS]->(k:KnowledgePoint)"
+            "  WHERE cr.tenant_id = $t AND k.tenant_id = $t "
+            "OPTIONAL MATCH (k)-[rr:RESOLVED_TO]->(concept:IndustrySkillConcept)"
+            "  WHERE rr.tenant_id = $t "
+            "    AND (coalesce(concept.tenant_id, 0) = 0 OR concept.tenant_id = $t) "
+            "OPTIONAL MATCH (c)-[pr:PRACTICED_BY]->(pp:PracticumProject)"
+            "  WHERE pr.tenant_id = $t AND pp.tenant_id = $t "
+            "OPTIONAL MATCH (pp)-[ur:USES]->(tool:ToolTechnology)"
+            "  WHERE ur.tenant_id = $t AND tool.tenant_id = $t "
             "RETURN c.name AS course, c.id AS course_id, k.name AS kp, "
             "concept.name AS concept, pp.name AS practicum, "
             "pp.duration_hours AS hours, tool.name AS tool",
@@ -158,7 +200,23 @@ def compute_gap(evidence: list[dict], coverage: list[dict]) -> dict[str, Any]:
         "gap_concepts": gap,
         "unaligned_points": unaligned_points,
         "baseline_mastered": baseline_mastered,
+        # 空 gap 有两种含义：真的都覆盖了 / 岗位根本没收录。前端与 LLM 都要能区分
+        "no_ontology_coverage": ontology_coverage_missing(evidence),
     }
+
+
+def ontology_coverage_missing(evidence: list[dict]) -> bool:
+    """目标岗位没有任何**可参与差距计算的标准概念**。
+
+    岗位可能根本没收录，也可能收录了技能要求、但这些技能没有对齐到概念 ——
+    两种情况下 `gap_concepts` 都是空列表，而空列表会被读成「没有差距」。
+    这里把「根本无法比较」与「比较后无差距」显式区分开，避免 LLM 顺着空证据编差距。
+    """
+    return not any(
+        item.get("concept")
+        for record in evidence
+        for item in (record.get("required") or [])
+    )
 
 
 # ═══════════════ LLM 推理（Prompt 模板） ═════════════════════════════════
@@ -178,6 +236,8 @@ _REASONING_PROMPT = """你是产教融合领域的学业与就业指导专家。
 4. **弥补方案**：给出可执行的选课与实训建议（按优先级排序），每条建议对应到上面的具体差距项。
 
 要求：用中文；结论后面用【依据】标注来源（课程/标准/基线）；未对齐到标准的知识点如实说明"尚未对标"。
+
+【重要】若证据链里 `gap_analysis.no_ontology_coverage` 为 true（目标岗位没有可参与差距计算的标准概念：岗位未收录，或已收录但技能未对齐到概念），**不得编造任何技能差距或岗位要求**：第二段直接说明"该岗位暂未纳入标准本体，无法做技能差距分析"，第四段建议管理员补充该岗位标准，不要给出基于猜测的差距项。
 """
 
 
@@ -233,6 +293,7 @@ async def gap_analysis(
         "question": question,
         "target_job_role": role_kw,
         "evidence": evidence_bundle,
+        "no_ontology_coverage": gap["no_ontology_coverage"],
         "answer": answer,
         "model": model,
         "degraded": answer is None,

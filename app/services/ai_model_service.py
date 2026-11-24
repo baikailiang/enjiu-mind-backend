@@ -24,6 +24,7 @@ from app.models.ai_model import (
     DEPLOY_TYPE_CLOUD,
     DEPLOY_TYPE_LOCAL,
     MODEL_TYPE_EMBEDDING,
+    MODEL_TYPE_LLM,
     PLATFORM_TENANT_ID,
     AiModel,
 )
@@ -553,6 +554,62 @@ def get_default_model(
         AiModel.id.desc(),
     )
     return db.scalars(stmt.limit(1)).first()
+
+
+def resolve_agent_model(
+    db: Session, model_id: Optional[int], ctx: Any
+) -> Optional[AiModel]:
+    """任务/文档智能体单次运行使用的模型。
+
+    显式传 id 时校验可见性；不传时使用模型中心的本租户/平台默认模型。
+    默认模型也没有就返回 None，由 agent-engine 回落到 YAML/.env。
+    """
+    if ctx is None:
+        return None
+    if model_id is None:
+        return get_default_model(
+            db, MODEL_TYPE_LLM, tenant_id=ctx.tenant_id
+        )
+    record = get_visible(db, model_id, ctx)
+    if (
+        record is None
+        or record.model_type != MODEL_TYPE_LLM
+        or not record.enabled
+    ):
+        return None
+    return record
+
+
+def _agent_base_url(record: AiModel) -> str:
+    """模型中心的 OpenAI 地址 -> dsh 使用的 Messages 地址。
+
+    DeepSeek 官方的 OpenAI 兼容地址是 /v1，而 dsh 的 deepseek 适配器走
+    Anthropic Messages 协议，默认根地址是 /anthropic。直接把 /v1 传给 dsh
+    会请求 /v1/messages 并返回 404，所以这里做一次厂商级适配。
+    """
+    base = (record.api_base or "").strip().rstrip("/")
+    if (getattr(record, "vendor", "") or "").strip().lower() == "deepseek" and base in {
+        "https://api.deepseek.com",
+        "https://api.deepseek.com/v1",
+    }:
+        return "https://api.deepseek.com/anthropic"
+    return base
+
+
+def agent_model_override(record: Optional[AiModel]) -> Optional[dict[str, Any]]:
+    """模型中心记录 -> agent-engine 单次 run 的模型覆盖。
+
+    dsh 的 provider 只负责选择调用适配器；本地/兼容 OpenAI 的模型统一走内置
+    deepseek-official 适配器，真正的地址、模型名和密钥来自模型中心记录。
+    """
+    if record is None:
+        return None
+    return {
+        "provider": "deepseek-official",
+        "model": record.model_name,
+        "base_url": _agent_base_url(record),
+        "api_key": record.api_key,
+    }
 
 
 def resolve_registered_model(

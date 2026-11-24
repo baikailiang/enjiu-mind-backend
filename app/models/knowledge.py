@@ -17,6 +17,12 @@ class KnowledgeBase(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True, comment="主键")
     name: Mapped[str] = mapped_column(String(128), nullable=False, index=True, comment="知识库名称")
     description: Mapped[str] = mapped_column(Text, nullable=False, default="", comment="描述")
+    category: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, comment="知识库分类名称（展示冗余）"
+    )
+    category_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, index=True, comment="所属分类目录节点"
+    )
     scene: Mapped[str] = mapped_column(
         String(32), nullable=False, default="general", comment="场景标签"
     )

@@ -45,7 +45,12 @@ def _publish(client, workflow_id: int) -> None:
     assert res.status_code == 200, res.text
 
 
-def test_create_app_rejects_duplicate_workflow(alice_env):
+def test_create_app_is_idempotent_per_workflow(alice_env):
+    """发布即上线后，应用在发布时就建好了；再次创建应返回同一条记录。
+
+    一个工作流仍然只有一个应用，只是接口从「报错」改成「幂等返回」，
+    老的调用方（先发布、再 POST /apps）不需要改。
+    """
     client = alice_env.client
     wf = client.post(
         "/workflows", json={"name": "单应用工作流", "graph_dsl": _graph()}
@@ -55,8 +60,9 @@ def test_create_app_rejects_duplicate_workflow(alice_env):
     first = client.post("/apps", json={"workflow_id": wf["id"], "name": "第一个"})
     assert first.status_code == 201, first.text
     second = client.post("/apps", json={"workflow_id": wf["id"], "name": "第二个"})
-    assert second.status_code == 409, second.text
-    assert "已创建过智能体" in second.json()["detail"]
+    assert second.status_code == 201, second.text
+    assert second.json()["id"] == first.json()["id"]
+    assert second.json()["name"] == "第二个"
 
 
 def test_app_create_pin_member_run_and_refresh(alice_env, monkeypatch):
@@ -103,7 +109,7 @@ def test_app_create_pin_member_run_and_refresh(alice_env, monkeypatch):
     assert run.json()["status"] == "succeeded"
     assert run.json()["outputs"]["result"] == "第一次"
 
-    # 发布 v2 不改变应用固定版本
+    # 发布即上线：发布 v2 后，应用自动切到 v2
     login_as(alice_env, 1)
     patched = client.patch(
         f"/workflows/{wf['id']}",
@@ -115,9 +121,9 @@ def test_app_create_pin_member_run_and_refresh(alice_env, monkeypatch):
     login_as(alice_env, 3)
     old_run = client.post(f"/apps/{slug}/run", json={"inputs": {"q": "第二次"}})
     assert old_run.status_code == 200, old_run.text
-    assert old_run.json()["outputs"]["result"] == "第二次"
+    assert old_run.json()["outputs"]["result"] == "v2-第二次"
 
-    # 管理员同步最新发布版本后，应用才切换到 v2
+    # 再显式同步一次是幂等的：版本仍然是 2
     login_as(alice_env, 1)
     refreshed = client.patch(f"/apps/{app_id}", json={"refresh_version": True})
     assert refreshed.status_code == 200, refreshed.text

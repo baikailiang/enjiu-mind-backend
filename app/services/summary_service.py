@@ -42,6 +42,8 @@ SUMMARY_TEMPERATURE = 0.2
 # 概览长度上限（字符）：防模型把概览写成全文
 MAX_SUMMARY_CHARS = 1200
 
+_PROMPT_MAX_KEY_POINTS = max(1, int(settings.SUMMARY_MAX_KEY_POINTS or 8))
+
 _SYSTEM_PROMPT = """你是顶级企业知识库（对标腾讯乐享 / Work Buddy）的内容策展专家。阅读给定正文（可能是文档解析、音视频转写或图片 OCR 文本），产出「一段高密度概览 + 结构化核心知识点」。
 
 只输出一个 JSON 对象，不要任何解释文字，不要 Markdown 代码块标记：
@@ -78,7 +80,9 @@ _SYSTEM_PROMPT = """你是顶级企业知识库（对标腾讯乐享 / Work Budd
 - topic：8-15 字的主题短语（名词性，不带标点），是这一部分内容「叫什么」；
 - core_concept：1-2 句说清这个主题「是什么 / 干什么用」，必须能脱离正文独立读懂；
 - details：1-3 条具体论据（数字、功能名、步骤、结论），直接来自正文，不编造；
-- 各条之间不重复、不互相包含；正文的边角内容宁可舍弃，只留主干。"""
+- 各条之间不重复、不互相包含；正文的边角内容宁可舍弃，只留主干。""".replace(
+    "不超过 8 条", f"不超过 {_PROMPT_MAX_KEY_POINTS} 条"
+)
 
 
 @dataclass
@@ -161,7 +165,8 @@ def _parse_knowledge_points(raw: Any) -> list[KnowledgePoint]:
         # topic 与 core 都空算无效条目；只有 topic 时保留（展示层仍可用）
         if topic or core:
             points.append(KnowledgePoint(topic=topic, core_concept=core, details=details))
-    return points[:8]
+    limit = int(settings.SUMMARY_MAX_KEY_POINTS or 0)
+    return points[:limit] if limit > 0 else points
 
 
 def parse_summary_json(text: str) -> ParsedSummary:

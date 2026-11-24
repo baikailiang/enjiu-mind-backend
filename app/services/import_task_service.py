@@ -117,6 +117,8 @@ def create_task(
     visibility: Optional[str] = None,
     storage_key: Optional[str] = None,
     storage_driver: Optional[str] = None,
+    content_hash: Optional[str] = None,
+    folder_id: Optional[int] = None,
 ) -> KnowledgeImportTask:
     """登记一条待处理的导入任务（不提交事务，由调用方统一 commit）。
 
@@ -132,6 +134,7 @@ def create_task(
         kb_id=kb_id,
         filename=filename,
         file_size=file_size,
+        content_hash=content_hash,
         source_path=str(source_path),
         output_dir=str(output_dir),
         config=config,
@@ -150,8 +153,16 @@ def create_task(
         visibility=visibility,
         storage_key=storage_key,
         storage_driver=storage_driver,
+        folder_id=folder_id,
     )
     db.add(task)
+    # 上传/采集/重建文档都是知识库的实际更新：同步刷新 knowledge_bases.updated_at，
+    # 列表的「最近更新」和按更新时间排序才能反映今天刚导入过文档的库。
+    from app.models.knowledge import KnowledgeBase as _KnowledgeBase
+
+    kb = db.get(_KnowledgeBase, kb_id)
+    if kb is not None:
+        kb.updated_at = datetime.now()
     return task
 
 
@@ -527,8 +538,29 @@ def delete_task_record(
     """
     payload = collect_cleanup_payload(task)
     from app.services import knowledge_chunk_service
+    from app.models.document_map import KnowledgeDocumentMap
 
     knowledge_chunk_service.delete_chunks_for_task(db, task.task_id)
+    map_row = db.scalar(
+        select(KnowledgeDocumentMap).where(
+            KnowledgeDocumentMap.task_id == task.task_id
+        )
+    )
+    if map_row is not None:
+        db.delete(map_row)
+    # 专题归属跟随文档删除；主题计数等下一次整理重算
+    from app.models.knowledge_topic import KnowledgeTopic, KnowledgeTopicDocument
+
+    topic_doc = db.scalar(
+        select(KnowledgeTopicDocument).where(
+            KnowledgeTopicDocument.task_id == task.task_id
+        )
+    )
+    if topic_doc is not None:
+        topic = db.get(KnowledgeTopic, topic_doc.topic_id)
+        db.delete(topic_doc)
+        if topic is not None:
+            topic.doc_count = max(0, int(topic.doc_count or 0) - 1)
     db.delete(task)
     db.commit()
     return payload
@@ -828,32 +860,20 @@ def process_task(task_id: str, *, worker_id: str) -> str:
                 (doc_outcome, audio_outcome, video_outcome),
                 embedding_model,
             )
-            # 内容总结与知识图谱都是向量化之后的可选后置任务：内部全兜底，
-            # 任何失败只进结果不进异常，绝不影响上面的解析与向量化结果
-            summary_payload = _summarize_document(db, task, result)
-            kg_payload = _build_knowledge_graph(db, task, result, chunk_permission)
-            # 全局宏观图谱是同一趟触发里顺带构建的，从 kg 里拆出来单独放一个键：
-            # 两者的字段语义完全不同（微观是「这门课覆盖了什么」，宏观是「全校布局」），
-            # 混在一个键里前端没法分辨
-            kg_global = None
-            if isinstance(kg_payload, dict):
-                kg_global = kg_payload.pop("global", None)
-            # 结果详情（分块/向量数量、使用的模型）只在成功路径落库；失败任务
-            # 的详情就是失败原因本身，由 error_message 承担
+            embedding_model_name = (
+                embedding_model.model_name
+                if embedding_model is not None
+                else settings.EMBEDDING_MODEL
+            )
+            # 先落「解析 + 向量化成功」的基础结果。概览/图谱是可选增强，
+            # 后面即使超时或失败，也不能把已经可检索的导入改成失败。
             task.result_json = _build_result_json(
                 result,
                 doc_outcome=doc_outcome,
                 audio_outcome=audio_outcome,
                 video_outcome=video_outcome,
-                embedding_model_name=(
-                    embedding_model.model_name
-                    if embedding_model is not None
-                    else settings.EMBEDDING_MODEL
-                ),
+                embedding_model_name=embedding_model_name,
                 vectorization_ready=vectorization_ready,
-                kg=kg_payload,
-                kg_global=kg_global,
-                summary=summary_payload,
             )
         except SoftTimeLimitExceeded:
             log.error("导入任务解析超时：task_id=%s", task_id)
@@ -876,6 +896,8 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             _mark_task_failed(db, task, raw)
             return RESULT_FAILED
 
+        # 解析与向量化已经完成：先把成功状态提交，再做概览/图谱增强。
+        # 这样后置 LLM 再慢、再超时，也不会把可用的导入结果翻成失败。
         task.status = IMPORT_STATUS_SUCCESS
         task.current_stage = IMPORT_STAGE_SUCCESS
         task.progress = 100
@@ -898,6 +920,56 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         db.commit()
         _refresh_url_page_after_task(db, task, success=True)
         _refresh_url_parent(db, task)
+        # 文档地图只读已入库的分片，成功提交后立即投递：不等概览/图谱，
+        # 否则图谱跑几分钟期间文档智能体一直不可用。
+        _dispatch_document_map(task.task_id)
+
+        # ── 可选增强：概览 + 知识图谱 ─────────────────────────────────────
+        # 都在独立 try 里：任何异常/超时只影响增强产物，不改变已提交的成功状态。
+        try:
+            summary_payload = _summarize_document(db, task, result)
+            # 概览先生效：后面的图谱失败 / 超时不能把已经生成的概览一起回滚掉
+            task.result_json = _build_result_json(
+                result,
+                doc_outcome=doc_outcome,
+                audio_outcome=audio_outcome,
+                video_outcome=video_outcome,
+                embedding_model_name=embedding_model_name,
+                vectorization_ready=vectorization_ready,
+                summary=summary_payload,
+            )
+            db.commit()
+            kg_payload = _build_knowledge_graph(db, task, result, chunk_permission)
+            # 全局宏观图谱是同一趟触发里顺带构建的，从 kg 里拆出来单独放一个键：
+            # 两者的字段语义完全不同（微观是「这门课覆盖了什么」，宏观是「全校布局」），
+            # 混在一个键里前端没法分辨
+            kg_global = None
+            if isinstance(kg_payload, dict):
+                kg_global = kg_payload.pop("global", None)
+            task.result_json = _build_result_json(
+                result,
+                doc_outcome=doc_outcome,
+                audio_outcome=audio_outcome,
+                video_outcome=video_outcome,
+                embedding_model_name=embedding_model_name,
+                vectorization_ready=vectorization_ready,
+                kg=kg_payload,
+                kg_global=kg_global,
+                summary=summary_payload,
+            )
+            # 增强阶段可能把 progress 改到 88/92，这里恢复成成功态
+            task.current_stage = IMPORT_STAGE_SUCCESS
+            task.progress = 100
+            db.commit()
+        except SoftTimeLimitExceeded:
+            db.rollback()
+            log.warning(
+                "后置增强超时，导入结果已保存：task_id=%s（解析/向量化不受影响）",
+                task_id,
+            )
+        except Exception:  # noqa: BLE001 - 增强失败绝不影响导入成功状态
+            db.rollback()
+            log.exception("后置增强失败，导入结果已保存：task_id=%s", task_id)
         return RESULT_SUCCESS
     finally:
         db.close()
@@ -1149,6 +1221,7 @@ def process_reindex_task(task_id: str, *, worker_id: str) -> str:
         task.error_message = None
         task.finished_at = datetime.now()
         db.commit()
+        _dispatch_document_map(task.task_id)
         return RESULT_SUCCESS
     finally:
         db.close()
@@ -1314,6 +1387,11 @@ def _build_result_json(
         "indexed": indexed,
         "warning": warning,
     }
+    # 切分质量：表格完整率、语义是否真正生效、自动策略实际选了哪种。
+    # 前端在解析结果页展示；音频/视频没有这项，不写键。
+    quality = getattr(doc_outcome, "quality", None)
+    if isinstance(quality, dict) and quality:
+        payload["chunk_quality"] = quality
     if summary is not None:
         payload["summary"] = summary
     if kg is not None:
@@ -1327,17 +1405,24 @@ def _build_result_json(
 # 抽取按同一格式读回，两处格式必须一起改
 _PICTURE_TEXT_RE = re.compile(r"^>\s*\*\*(.+?)\*\*：\s*(.*)$")
 _IMAGE_LINK_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+# 表格内图片的配图文字被移到整张表之后（避免破坏表格），前面用链接引用定义
+# 标注它属于哪张图。定义行在 Markdown 渲染时不可见，只用于建立归属关系。
+_PICTURE_MARKER_RE = re.compile(r"^\[//\]:\s*#\s*\(picture:\s*(\S+?)\)$")
 
 
 def extract_picture_texts(markdown: str) -> list[dict[str, Optional[str]]]:
     """从解析后的 Markdown 里抽取配图 OCR / 深度理解内容，供结果详情单独展示。
 
-    返回 [{image: 图片文件名|null, label: 标签, text: 内容}]；图片名取自最近
-    一次出现的图片链接，识别不到时为 None。
+    返回 [{image: 图片文件名|null, label: 标签, text: 内容}]；图片名优先取
+    紧邻的 `<!-- picture: xxx -->` 标注，其次取最近一次出现的图片链接。
     """
     items: list[dict[str, Optional[str]]] = []
     current_image: Optional[str] = None
     for line in markdown.splitlines():
+        marker_match = _PICTURE_MARKER_RE.match(line.strip())
+        if marker_match:
+            current_image = marker_match.group(1)
+            continue
         image_match = _IMAGE_LINK_RE.search(line)
         if image_match:
             current_image = image_match.group(1)
@@ -1428,6 +1513,55 @@ def task_source_file(task: KnowledgeImportTask) -> Optional[Path]:
     return None
 
 
+def task_source_available(task: KnowledgeImportTask) -> bool:
+    """原文件是否可提供，**只查不取**。
+
+    结果详情里的 `has_source` 只是给前端一个开关，不能为了算布尔值去下载：
+    任务刚上传时前端会立刻选中它，这个查询会和解析 worker 争同一个 MinIO
+    缓存文件（Windows 上重命名临时文件会 `WinError 32`）。
+    """
+    from app.services.storage import get_storage
+    from app.services.storage.base import StorageError
+
+    try:
+        if parsed_store.is_parsed_key(getattr(task, "source_path", None)):
+            if parsed_store.exists(task.source_path):
+                return True
+        key = getattr(task, "storage_key", None)
+        driver = getattr(task, "storage_driver", None)
+        if key and driver == "minio":
+            store = get_storage()
+            from app.services.storage.minio_s3 import MinioStorage
+
+            if isinstance(store, MinioStorage):
+                cached = store._cache_path(key)
+                # 缓存命中就不必再打网络；否则只查远端对象是否存在，绝不下载
+                if cached.is_file() and cached.stat().st_size > 0:
+                    return True
+                return store.exists(key)
+            return False
+        if key and driver == "local":
+            store = get_storage()
+            from app.services.storage.local import LocalStorage
+
+            if isinstance(store, LocalStorage):
+                return store.local_path(key).is_file()
+            return False
+    except (StorageError, ValueError, OSError):
+        log.warning(
+            "原文件可用性检查失败：task_id=%s key=%s",
+            task.task_id,
+            getattr(task, "storage_key", None),
+            exc_info=True,
+        )
+        return False
+    for root in (Path(settings.UPLOAD_DIR), Path(settings.PARSED_DIR)):
+        path = _resolve_within(task.source_path or "", root)
+        if path and path.is_file():
+            return True
+    return False
+
+
 def _build_knowledge_graph(
     db: Session,
     task: KnowledgeImportTask,
@@ -1470,6 +1604,16 @@ def _build_knowledge_graph(
     except Exception as exc:  # noqa: BLE001 - KG 绝不拖垮主流程，这是最后保险
         log.exception("知识图谱后置任务异常：task_id=%s", task.task_id)
         return {"status": "failed", "error": friendly_graph_error(exc)}
+
+
+def _dispatch_document_map(task_id: str) -> None:
+    """导入成功后投递文档地图生成；失败只告警，不影响导入结果。"""
+    try:
+        from app.tasks.import_tasks import build_document_map_task
+
+        build_document_map_task.delay(task_id)
+    except Exception:  # noqa: BLE001 - 地图是增强项，队列短暂不可用不能翻失败
+        log.warning("文档地图任务投递失败：task_id=%s", task_id, exc_info=True)
 
 
 def _summarize_document(
@@ -1561,11 +1705,18 @@ def _task_chunk_permission(db: Session, task: KnowledgeImportTask) -> dict:
 
 
 def _kg_requested(task: KnowledgeImportTask) -> bool:
-    """任务配置有没有勾「构建知识图谱」。宽松认布尔与 "true"/"1" 字符串。"""
+    """任务配置有没有勾「构建知识图谱」。默认开启，显式 false 才关闭。
+
+    宽松认布尔与 "true"/"1" 字符串；不传（老前端 / 直接调 API）按开启处理，
+    与产品默认值一致。需要彻底停用时由 KG_BUILD_ENABLED 服务端总开关兜底。
+    """
     value = _parse_config(task).get("enable_kg")
     if isinstance(value, bool):
         return value
-    return str(value or "").strip().lower() in {"true", "1", "yes"}
+    normalized = str(value or "").strip().lower()
+    if not normalized:
+        return True
+    return normalized in {"true", "1", "yes"}
 
 
 

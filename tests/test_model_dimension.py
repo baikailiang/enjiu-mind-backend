@@ -234,7 +234,7 @@ def test_catalog_covers_every_embedding_model_the_ui_offers(
 def test_catalog_offers_only_text_embedding_models():
     """目录里的向量模型一律按文本向量对待（知识库链路只用文本向量）。
 
-    通义千问的多模态向量模型（qwen3-vl-embedding / qwen2.5-vl-embedding）已从
+    阿里百炼的多模态向量模型（qwen3-vl-embedding / qwen2.5-vl-embedding）已从
     目录下掉；火山的 doubao-embedding-vision 保留——它虽然本身是多模态模型，
     项目里也只走文本向量链路。模态字段已随多模态向量能力一并移除（后端的
     阿里云多模态向量调用同样删掉了），下发给前端的候选里不再有它。
@@ -273,7 +273,7 @@ def test_create_derives_the_documented_dimension(db: Session):
 
 
 def test_qwen_llm_vlm_carry_bailian_workspace_var():
-    """深度思考 / 视觉理解选通义千问时，同样带「百炼业务空间 ID」占位符
+    """深度思考 / 视觉理解选阿里百炼时，同样带「百炼业务空间 ID」占位符
     （与向量模型同款体验）。"""
     from app.services.model_catalog import vendors_for
 

@@ -129,6 +129,8 @@ class ImportTask(BaseModel):
     source_url: Optional[str]
     canonical_url: Optional[str]
     parent_task_id: Optional[str]
+    folder_id: Optional[int] = None
+    sort_order: int = 0
     task_type: str
     started_at: Optional[datetime]
     finished_at: Optional[datetime]
@@ -344,6 +346,13 @@ class ImportTaskResultDetail(BaseModel):
     # 按需生成的三种产物，键为 summary / diagram / mindmap。
     # 不存在该键 = 还没生成过；前端据此显示「生成」入口
     artifacts: dict[str, ImportTaskArtifact] = {}
+    # 切分质量摘要：策略、表格完整率、语义是否真正生效、回落原因等
+    chunk_quality: Optional[dict] = None
+    # 文档地图状态：building / ready / failed；None 表示还没有地图记录。
+    # 问 AI 依赖地图，前端据此判断「生成中/不可用/可提问」。
+    map_status: Optional[str] = None
+    # 按当前文档地图生成的推荐问题（章节/表格/知识点），没有地图时给通用兜底
+    suggested_questions: list[str] = []
 
 
 class ImportBatchSummary(BaseModel):

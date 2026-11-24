@@ -2,6 +2,7 @@
 知识库管理接口。
 """
 import asyncio
+import hashlib
 import json
 import logging
 import shutil
@@ -9,7 +10,7 @@ import time
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, AsyncIterator, Optional
+from typing import Annotated, Any, AsyncIterator, BinaryIO, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,6 +26,7 @@ from fastapi import (
 )
 from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import PermissionDep, get_current_active_user, get_db
@@ -34,9 +36,19 @@ from app.models.tenant import (
     VISIBILITY_PUBLIC_TENANT,
     VISIBILITY_SCOPE,
 )
-from app.services import permission_service
+from app.services import (
+    document_map_service,
+    knowledge_plaza_service,
+    permission_service,
+)
 from app.core.config import settings
-from app.models.import_task import IMPORT_STATUS_PROCESSING, KnowledgeImportTask
+from app.core.request_limits import enforce_rate_limit, get_kb_upload_limiter
+from app.models.import_task import (
+    IMPORT_STATUS_FAILED,
+    IMPORT_STATUS_PROCESSING,
+    KnowledgeImportTask,
+)
+from app.models.knowledge_folder import KnowledgeFolder
 from app.models.url_source import UrlPage, UrlSource
 from app.models.user import User
 from app.schemas.import_task import (
@@ -54,6 +66,18 @@ from app.schemas.import_task import (
     ImportTaskArtifact,
     ImportTaskResultDetail,
 )
+from app.schemas.knowledge_folder import (
+    KnowledgeFolderCreate,
+    KnowledgeFolderOut,
+    KnowledgeFolderUpdate,
+    MoveImportTaskIn,
+)
+from app.schemas.knowledge_category import (
+    KnowledgeCategoryCreate,
+    KnowledgeCategoryOut,
+    KnowledgeCategoryUpdate,
+)
+from app.services import knowledge_category_service
 from app.schemas.knowledge import (
     DocTrendPoint,
     KnowledgeBase,
@@ -106,11 +130,65 @@ log = logging.getLogger(__name__)
 # 整份读进内存会把 API 进程撑爆，所以按块拷贝
 UPLOAD_CHUNK_SIZE = 1024 * 1024
 
+
+class UploadLimitExceeded(ValueError):
+    """上传流超过服务端单文件字节上限。"""
+
+
+class _LimitedHashReader:
+    """给存储适配器包一层：边写边算 SHA-256，并在实际读到的字节超限时中止。
+
+    不信任 Content-Length / UploadFile.size（可以缺失或撒谎），以真正从流里
+    读出的字节数为准；顺带得到内容哈希，供导入去重使用。
+    """
+
+    def __init__(self, raw: BinaryIO, max_bytes: int):
+        self._raw = raw
+        self._max_bytes = max(0, int(max_bytes))
+        self._size = 0
+        self._hasher = hashlib.sha256()
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    @property
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
+
+    def read(self, size: int = -1) -> bytes:
+        requested = size if isinstance(size, int) and size > 0 else UPLOAD_CHUNK_SIZE
+        piece = self._raw.read(requested)
+        if not piece:
+            return piece
+        self._size += len(piece)
+        if self._max_bytes and self._size > self._max_bytes:
+            raise UploadLimitExceeded(
+                f"单个文件超过服务端上限 {self._max_bytes // (1024 * 1024)}MB"
+            )
+        self._hasher.update(piece)
+        return piece
+
+    def close(self) -> None:
+        close = getattr(self._raw, "close", None)
+        if callable(close):
+            close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+
 router = APIRouter(prefix="/knowledge", tags=["知识库"])
 
 
 def _to_schema(
-    kb, doc_count: int, ctx=None, *, needs_reindex: bool = False, db=None
+    kb,
+    doc_count: int,
+    ctx=None,
+    *,
+    needs_reindex: bool = False,
+    db=None,
+    plaza_status: Optional[str] = None,
 ) -> KnowledgeBase:
     """把 ORM 对象转成响应体：真实文档数覆盖恒为 0 的 doc_count 列，
     并按当前用户钥匙包填 can_manage / can_write（前端按钮的显隐依据）。
@@ -120,7 +198,11 @@ def _to_schema(
 
     can_write 要查成员角色，所以需要 db；不传就留默认 False（调用方都该传）。
     """
-    update = {"doc_count": doc_count, "needs_reindex": needs_reindex}
+    update = {
+        "doc_count": doc_count,
+        "needs_reindex": needs_reindex,
+        "plaza_status": plaza_status,
+    }
     if ctx is not None:
         # can_manage / can_write 都要查成员角色，所以需要 db。判定统一走
         # permission_service，保证「按钮看得见」与「接口放得行」永远同一套规则。
@@ -262,21 +344,57 @@ def list_knowledge_bases(
     _: Annotated[User, Depends(get_current_active_user)],
     ctx: PermissionDep,
     keyword: Optional[str] = Query(default=None, max_length=100, description="搜索关键词"),
+    category: Optional[str] = Query(default=None, max_length=64, description="按分类名称筛选"),
+    category_id: Optional[int] = Query(
+        default=None, ge=0, description="按分类目录筛选；0 表示未分类"
+    ),
     page: int = Query(default=1, ge=1, description="页码"),
     page_size: int = Query(default=20, ge=1, le=100, description="每页数量"),
+    sort: str = Query(
+        default="updated",
+        pattern="^(updated|name|docs)$",
+        description="排序：updated 最近更新 / name 名称 / docs 文档数倒序",
+    ),
 ) -> KnowledgeBaseListResponse:
     from sqlalchemy import and_
+
+    category_ids: Optional[list[int]] = None
+    uncategorized = category_id == 0
+    if category_id and category_id > 0:
+        try:
+            knowledge_category_service.get_category(db, ctx.tenant_id, category_id)
+        except knowledge_category_service.CategoryError as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+        category_ids = knowledge_category_service.descendant_ids(
+            db, ctx.tenant_id, category_id
+        )
 
     items, total = knowledge_service.list_knowledge_bases(
         db,
         keyword=keyword,
+        category=category,
+        category_ids=category_ids,
+        uncategorized=uncategorized,
         page=page,
         page_size=page_size,
+        sort=sort,
         extra_conditions=ctx.kb_read_conditions(knowledge_service.KnowledgeBase),
     )
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id for kb in items])
+    plaza_statuses = knowledge_plaza_service.status_map(
+        db, [kb.id for kb in items]
+    )
     return KnowledgeBaseListResponse(
-        items=[_to_schema(kb, doc_counts.get(kb.id, 0), ctx, db=db) for kb in items],
+        items=[
+            _to_schema(
+                kb,
+                doc_counts.get(kb.id, 0),
+                ctx,
+                db=db,
+                plaza_status=plaza_statuses.get(kb.id),
+            )
+            for kb in items
+        ],
         total=total,
     )
 
@@ -304,7 +422,14 @@ def create_knowledge_base(
             detail="指定组织可见时必须选择范围组织（scope_id）",
         )
     try:
+        category = knowledge_category_service.resolve_category(
+            db, ctx.tenant_id, kb_in.category_id
+        )
         kb = knowledge_service.create(db, kb_in=kb_in, tenant_id=ctx.tenant_id)
+        if category is not None:
+            knowledge_category_service.set_kb_category(db, kb, category)
+    except knowledge_category_service.CategoryError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
     except ai_model_service.ModelValidationError as exc:
         # 向量模型必选、且必须是启用中的向量模型（见 _validate_embedding_model）
         raise HTTPException(
@@ -345,9 +470,663 @@ def get_knowledge_base_stats(
         kb_total=stats.kb_total,
         doc_total=stats.doc_total,
         doc_today=stats.doc_today,
+        total_size=stats.total_size,
         last_updated_at=stats.last_updated_at,
         doc_trend=[DocTrendPoint(date=d, count=c) for d, c in stats.doc_trend],
     )
+
+
+@router.get(
+    "/categories",
+    response_model=list[KnowledgeCategoryOut],
+    summary="列出知识库分类目录",
+)
+def list_knowledge_categories(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> list[KnowledgeCategoryOut]:
+    rows = knowledge_category_service.list_categories(db, ctx.tenant_id)
+    counts = knowledge_category_service.kb_counts(db, ctx.tenant_id)
+    return [
+        KnowledgeCategoryOut.model_validate(row).model_copy(
+            update={"kb_count": counts.get(row.id, 0)}
+        )
+        for row in rows
+    ]
+
+
+@router.post(
+    "/categories",
+    response_model=KnowledgeCategoryOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="新建知识库分类",
+)
+def create_knowledge_category(
+    payload: KnowledgeCategoryCreate,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> KnowledgeCategoryOut:
+    try:
+        category = knowledge_category_service.create_category(
+            db, ctx.tenant_id, name=payload.name, parent_id=payload.parent_id
+        )
+    except knowledge_category_service.CategoryError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+    return KnowledgeCategoryOut.model_validate(category)
+
+
+@router.patch(
+    "/categories/{category_id}",
+    response_model=KnowledgeCategoryOut,
+    summary="重命名 / 移动知识库分类",
+)
+def update_knowledge_category(
+    category_id: int,
+    payload: KnowledgeCategoryUpdate,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> KnowledgeCategoryOut:
+    try:
+        category = knowledge_category_service.update_category(
+            db,
+            ctx.tenant_id,
+            category_id,
+            name=payload.name,
+            parent_id=payload.parent_id,
+            parent_id_set="parent_id" in payload.model_fields_set,
+            sort_order=payload.sort_order,
+        )
+    except knowledge_category_service.CategoryError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+    return KnowledgeCategoryOut.model_validate(category)
+
+
+@router.delete(
+    "/categories/{category_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除空知识库分类",
+)
+def delete_knowledge_category(
+    category_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> None:
+    try:
+        knowledge_category_service.delete_category(db, ctx.tenant_id, category_id)
+    except knowledge_category_service.CategoryError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+
+
+class KnowledgePlazaPublishBody(BaseModel):
+    summary: str = Field(default="", max_length=1000)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    featured_weight: int = Field(default=0, ge=0, le=100)
+
+
+class KnowledgePlazaAdminUnpublishBody(BaseModel):
+    reason: str = Field(min_length=1, max_length=500)
+
+
+class KnowledgePlazaSubmitReviewBody(BaseModel):
+    summary: str = Field(default="", max_length=1000)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    featured_weight: int = Field(default=0, ge=0, le=100)
+    note: str = Field(default="", max_length=500)
+
+
+class KnowledgePlazaReviewBody(BaseModel):
+    reason: str = Field(default="", max_length=500)
+
+
+class KnowledgePlazaCommentBody(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+
+
+@router.get("/plaza", summary="知识广场列表")
+def list_knowledge_plaza(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    keyword: Optional[str] = Query(default=None, max_length=100),
+    category_id: Optional[int] = Query(default=None, ge=1),
+    sort: str = Query(
+        default="recommended",
+        pattern="^(recommended|latest|popular)$",
+    ),
+    following: bool = Query(default=False),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=12, ge=1, le=50),
+) -> dict[str, Any]:
+    try:
+        items, total = knowledge_plaza_service.list_plaza(
+            db,
+            ctx=ctx,
+            keyword=keyword,
+            category_id=category_id,
+            sort=sort,
+            page=page,
+            page_size=page_size,
+            following_only=following,
+        )
+        featured = knowledge_plaza_service.featured(db, ctx=ctx)
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {
+        "items": items,
+        "total": total,
+        "featured": featured,
+        "page": page,
+        "page_size": page_size,
+        "can_moderate": knowledge_plaza_service.can_moderate(ctx),
+    }
+
+
+@router.get("/plaza/topics", summary="知识广场热门专题")
+def list_knowledge_plaza_topics(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    limit: int = Query(default=8, ge=1, le=20),
+) -> dict[str, Any]:
+    return {"items": knowledge_plaza_service.list_topics(db, ctx=ctx, limit=limit)}
+
+
+@router.get("/plaza/audit", summary="知识广场治理记录")
+def list_knowledge_plaza_audit(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    limit: int = Query(default=100, ge=1, le=200),
+) -> dict[str, Any]:
+    try:
+        rows = knowledge_plaza_service.list_audit(db, ctx=ctx, limit=limit)
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"items": rows}
+
+
+@router.get("/plaza/topics/aggregated", summary="跨库专题聚合")
+def list_knowledge_plaza_aggregated_topics(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    limit: int = Query(default=12, ge=1, le=30),
+) -> dict[str, Any]:
+    return {
+        "items": knowledge_plaza_service.aggregate_topics(
+            db, ctx=ctx, limit=limit
+        )
+    }
+
+
+@router.get("/plaza/documents", summary="广场热门文档")
+def list_knowledge_plaza_documents(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    limit: int = Query(default=8, ge=1, le=20),
+) -> dict[str, Any]:
+    return {
+        "items": knowledge_plaza_service.list_hot_documents(
+            db, ctx=ctx, limit=limit
+        )
+    }
+
+
+@router.get("/plaza/documents/search", summary="广场内文档全文搜索")
+def search_knowledge_plaza_documents(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    keyword: str = Query(min_length=1, max_length=100),
+    limit: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    return {
+        "items": knowledge_plaza_service.search_documents(
+            db, ctx=ctx, keyword=keyword, limit=limit
+        )
+    }
+
+
+@router.post("/plaza/documents/{task_id}/view", summary="记录文档查看")
+def record_knowledge_plaza_document_view(
+    task_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    kb_id: int = Query(ge=1),
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        view_count = knowledge_plaza_service.record_doc_view(
+            db, kb=kb, ctx=ctx, task_id=task_id
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"task_id": task_id, "view_count": view_count}
+
+
+@router.get("/plaza/recommendations", summary="知识广场个性化推荐")
+def list_knowledge_plaza_recommendations(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    limit: int = Query(default=6, ge=1, le=20),
+) -> dict[str, Any]:
+    return {
+        "items": knowledge_plaza_service.recommendations(
+            db, ctx=ctx, limit=limit
+        )
+    }
+
+
+@router.get("/plaza/review-queue", summary="广场发布审核队列")
+def list_knowledge_plaza_review_queue(
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    limit: int = Query(default=50, ge=1, le=100),
+) -> dict[str, Any]:
+    try:
+        rows = knowledge_plaza_service.review_queue(db, ctx=ctx, limit=limit)
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"items": rows}
+
+
+@router.post("/{kb_id}/plaza/admin-unpublish", summary="管理员强制下架")
+def admin_unpublish_knowledge_plaza(
+    kb_id: int,
+    payload: KnowledgePlazaAdminUnpublishBody,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.admin_unpublish(
+            db,
+            kb=kb,
+            ctx=ctx,
+            actor_id=user.id,
+            reason=payload.reason,
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "status": entry.status}
+
+
+@router.post("/{kb_id}/plaza/cover", summary="上传知识广场封面")
+async def upload_knowledge_plaza_cover(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    data = await file.read(5 * 1024 * 1024 + 1)
+    if not data:
+        raise HTTPException(status_code=422, detail="封面内容为空")
+    if len(data) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="封面不能超过 5MB")
+    if data.startswith(b"\xff\xd8\xff"):
+        mime, suffix = "image/jpeg", "jpg"
+    elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime, suffix = "image/png", "png"
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        mime, suffix = "image/webp", "webp"
+    else:
+        raise HTTPException(status_code=415, detail="封面只支持 JPG、PNG、WebP")
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.store_cover(
+            db,
+            kb=kb,
+            ctx=ctx,
+            data=data,
+            mime=mime,
+            extension=suffix,
+            actor_id=user.id,
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "cover_url": f"/api/v1/knowledge/{kb.id}/plaza/cover"}
+
+
+@router.delete("/{kb_id}/plaza/cover", summary="删除知识广场封面")
+def delete_knowledge_plaza_cover(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        knowledge_plaza_service.delete_cover(
+            db, kb=kb, ctx=ctx, actor_id=user.id
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "cover_url": None}
+
+
+@router.get("/{kb_id}/plaza/cover", summary="读取知识广场封面")
+def read_knowledge_plaza_cover(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> FileResponse:
+    kb = _kb_or_404(db, kb_id, ctx)
+    key = knowledge_plaza_service.cover_key_for(db, kb=kb, ctx=ctx)
+    if not key:
+        raise HTTPException(status_code=404, detail="封面不存在")
+    try:
+        path = get_storage().localize(key)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail="封面存储暂不可用") from exc
+    if path is None:
+        raise HTTPException(status_code=404, detail="封面不存在")
+    entry = knowledge_plaza_service.get_entry(db, kb.id)
+    return FileResponse(
+        path,
+        media_type=(entry.cover_mime if entry is not None else None)
+        or "image/jpeg",
+    )
+
+
+@router.get("/{kb_id}/plaza", summary="获取知识库的广场发布信息")
+def get_knowledge_plaza_entry(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    entry = knowledge_plaza_service.get_entry(db, kb.id)
+    if entry is None:
+        return {
+            "kb_id": kb.id,
+            "status": "hidden",
+            "summary": "",
+            "tags": [],
+            "featured_weight": 0,
+            "published_at": None,
+            "cover_url": None,
+        }
+    return {
+        "kb_id": kb.id,
+        "status": entry.status,
+        "summary": entry.summary,
+        "tags": knowledge_plaza_service._parse_tags(entry.tags_json),
+        "featured_weight": entry.featured_weight,
+        "cover_url": (
+            f"/api/v1/knowledge/{kb.id}/plaza/cover"
+            if entry.cover_storage_key
+            else None
+        ),
+        "published_at": entry.published_at.isoformat()
+        if entry.published_at
+        else None,
+    }
+
+
+@router.post("/{kb_id}/plaza/publish", summary="发布知识库到知识广场")
+def publish_knowledge_base_to_plaza(
+    kb_id: int,
+    payload: KnowledgePlazaPublishBody,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.publish(
+            db,
+            kb=kb,
+            ctx=ctx,
+            user_id=user.id,
+            summary=payload.summary,
+            tags=payload.tags,
+            featured_weight=payload.featured_weight,
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {
+        "kb_id": kb.id,
+        "status": entry.status,
+        "summary": entry.summary,
+        "tags": knowledge_plaza_service._parse_tags(entry.tags_json),
+        "featured_weight": entry.featured_weight,
+        "published_at": entry.published_at.isoformat()
+        if entry.published_at
+        else None,
+    }
+
+
+@router.post("/{kb_id}/plaza/unpublish", summary="从知识广场下架")
+def unpublish_knowledge_base_from_plaza(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.unpublish(
+            db, kb=kb, ctx=ctx, actor_id=user.id
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "status": entry.status}
+
+
+@router.post("/{kb_id}/plaza/follow", summary="关注知识广场里的知识库")
+def follow_knowledge_plaza(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.follow(db, kb=kb, ctx=ctx)
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "is_following": True, "follow_count": entry.follow_count}
+
+
+@router.delete("/{kb_id}/plaza/follow", summary="取消关注知识广场里的知识库")
+def unfollow_knowledge_plaza(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.unfollow(db, kb=kb, ctx=ctx)
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "is_following": False, "follow_count": entry.follow_count}
+
+
+@router.post("/{kb_id}/plaza/view", summary="记录知识广场浏览")
+def record_knowledge_plaza_view(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.record_view(db, kb=kb, ctx=ctx)
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "view_count": entry.view_count}
+
+
+@router.post("/{kb_id}/plaza/submit-review", summary="提交广场发布审核")
+def submit_knowledge_plaza_review(
+    kb_id: int,
+    payload: KnowledgePlazaSubmitReviewBody,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.submit_review(
+            db,
+            kb=kb,
+            ctx=ctx,
+            user_id=user.id,
+            summary=payload.summary,
+            tags=payload.tags,
+            featured_weight=payload.featured_weight,
+            note=payload.note,
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "status": entry.status}
+
+
+@router.post("/{kb_id}/plaza/review/approve", summary="审核通过广场发布")
+def approve_knowledge_plaza_review(
+    kb_id: int,
+    payload: KnowledgePlazaReviewBody,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        entry = knowledge_plaza_service.review_approve(
+            db,
+            kb=kb,
+            ctx=ctx,
+            actor_id=user.id,
+            note=payload.reason,
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "status": entry.status}
+
+
+@router.post("/{kb_id}/plaza/review/reject", summary="驳回广场发布")
+def reject_knowledge_plaza_review(
+    kb_id: int,
+    payload: KnowledgePlazaReviewBody,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    if not payload.reason.strip():
+        raise HTTPException(status_code=422, detail="请填写驳回原因")
+    try:
+        entry = knowledge_plaza_service.review_reject(
+            db,
+            kb=kb,
+            ctx=ctx,
+            actor_id=user.id,
+            reason=payload.reason,
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "status": entry.status}
+
+
+@router.post("/{kb_id}/plaza/like", summary="点赞广场知识库")
+def like_knowledge_plaza(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        return knowledge_plaza_service.toggle_reaction(
+            db, kb=kb, ctx=ctx, kind="like"
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.post("/{kb_id}/plaza/favorite", summary="收藏广场知识库")
+def favorite_knowledge_plaza(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        return knowledge_plaza_service.toggle_reaction(
+            db, kb=kb, ctx=ctx, kind="favorite"
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.get("/{kb_id}/plaza/comments", summary="广场知识库评论列表")
+def list_knowledge_plaza_comments(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=50),
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        items, total = knowledge_plaza_service.list_comments(
+            db, kb=kb, ctx=ctx, page=page, page_size=page_size
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+
+@router.post("/{kb_id}/plaza/comments", summary="发表广场知识库评论")
+def create_knowledge_plaza_comment(
+    kb_id: int,
+    payload: KnowledgePlazaCommentBody,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        return knowledge_plaza_service.add_comment(
+            db, kb=kb, ctx=ctx, content=payload.content
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+
+@router.delete(
+    "/{kb_id}/plaza/comments/{comment_id}", summary="删除广场知识库评论"
+)
+def delete_knowledge_plaza_comment(
+    kb_id: int,
+    comment_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> dict[str, Any]:
+    kb = _kb_or_404(db, kb_id, ctx)
+    try:
+        knowledge_plaza_service.delete_comment(
+            db, kb=kb, ctx=ctx, comment_id=comment_id
+        )
+    except knowledge_plaza_service.PlazaError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    return {"kb_id": kb.id, "deleted": True}
 
 
 @router.get(
@@ -363,7 +1142,14 @@ def get_knowledge_base(
 ) -> KnowledgeBase:
     kb = _kb_or_404(db, kb_id, ctx)
     doc_counts = knowledge_service.count_docs_by_kb(db, [kb.id])
-    return _to_schema(kb, doc_counts.get(kb.id, 0), ctx, db=db)
+    entry = knowledge_plaza_service.get_entry(db, kb.id)
+    return _to_schema(
+        kb,
+        doc_counts.get(kb.id, 0),
+        ctx,
+        db=db,
+        plaza_status=entry.status if entry is not None else None,
+    )
 
 
 @router.get(
@@ -429,8 +1215,23 @@ def update_knowledge_base(
     # `KnowledgeBaseUpdate` 的说明）。请求里带了这三个字段会被忽略。
     # 记下旧模型：update 之后 ORM 对象上就是新值了，重建必要性要靠它来判
     previous_model_id = kb.embedding_model_id
+    category_set = "category_id" in kb_in.model_fields_set
     try:
+        category = (
+            knowledge_category_service.resolve_category(
+                db,
+                getattr(kb, "tenant_id", None) or ctx.tenant_id,
+                kb_in.category_id,
+            )
+            if category_set
+            else None
+        )
         kb = knowledge_service.update(db, kb, kb_in)
+        if category_set:
+            knowledge_category_service.set_kb_category(db, kb, category)
+            db.commit()
+    except knowledge_category_service.CategoryError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
     except ai_model_service.ModelValidationError as exc:
         # 换绑的向量模型必须是启用中的向量模型（见 _validate_embedding_model）
         raise HTTPException(
@@ -653,6 +1454,10 @@ def import_knowledge_documents(
     files: list[UploadFile] = File(default=[], description="上传的文件列表"),
     url: Optional[str] = Form(default=None, description="网页链接"),
     config: str = Form(default="{}", description="解析与索引配置（JSON 字符串）"),
+    relative_paths: str = Form(
+        default="",
+        description="文件夹上传时与 files 一一对应的浏览器相对路径（JSON 数组）",
+    ),
 ) -> ImportTaskCreateResponse:
     """接收上传文件、登记导入任务后立即返回，文档解析在后台异步执行。
 
@@ -674,6 +1479,18 @@ def import_knowledge_documents(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="请至少上传一个文件或输入一个网页链接",
+        )
+
+    # 上传是慢请求且占磁盘：按 (租户, 用户) 限制提交频率，避免一次脚本刷爆队列
+    enforce_rate_limit(
+        f"kb-upload:{int(ctx.tenant_id or 1)}:{int(user.id)}",
+        limiter=get_kb_upload_limiter(),
+    )
+    max_files = max(1, int(settings.KNOWLEDGE_UPLOAD_MAX_FILES or 1))
+    if len(files) > max_files:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"单次最多上传 {max_files} 个文件，当前 {len(files)} 个",
         )
 
     has_url = bool(url and url.strip())
@@ -707,6 +1524,23 @@ def import_knowledge_documents(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     file_config_json = json.dumps(file_config, ensure_ascii=False)
+
+    relative_list: Optional[list[str]] = None
+    if relative_paths.strip():
+        try:
+            parsed_paths = json.loads(relative_paths)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="relative_paths 必须是合法 JSON") from exc
+        if not isinstance(parsed_paths, list) or not all(
+            isinstance(item, str) for item in parsed_paths
+        ):
+            raise HTTPException(status_code=400, detail="relative_paths 必须是字符串数组")
+        if len(parsed_paths) != len(files):
+            raise HTTPException(
+                status_code=400,
+                detail="relative_paths 数量必须与上传文件数量一致",
+            )
+        relative_list = parsed_paths
 
     url_source: Optional[UrlSource] = None
     parent_task: Optional[KnowledgeImportTask] = None
@@ -752,8 +1586,19 @@ def import_knowledge_documents(
     written_keys: list[str] = []
 
     try:
-        for file in files:
+        for file_index, file in enumerate(files):
             filename = file.filename or ""
+            folder_parts: list[str] = []
+            display_filename = filename
+            if relative_list is not None:
+                try:
+                    folder_parts, display_filename = _parse_upload_relative_path(
+                        relative_list[file_index], filename
+                    )
+                except ValueError as exc:
+                    skipped.append(SkippedFile(filename=filename, reason=str(exc)))
+                    continue
+
             reason = document_formats.rejection_reason(filename)
             if reason:
                 # 一批里有一个格式不支持，不该让其余文件也进不来——
@@ -763,27 +1608,81 @@ def import_knowledge_documents(
                 continue
 
             task_id = uuid.uuid4().hex
-            safe_name = Path(filename).name
+            safe_name = Path(display_filename).name
             # 租户隔离的对象键（local 驱动即相对路径，minio 即对象名）
             object_key = build_object_key(
                 tenant_id=ctx.tenant_id, kb_id=kb_id,
                 task_id=task_id, filename=safe_name,
             )
 
+            max_file_bytes = max(0, int(settings.KNOWLEDGE_UPLOAD_MAX_FILE_BYTES or 0))
+            declared_size = int(getattr(file, "size", 0) or 0)
+            if max_file_bytes and declared_size > max_file_bytes:
+                skipped.append(
+                    SkippedFile(
+                        filename=filename,
+                        reason=(
+                            f"文件超过服务端上限 "
+                            f"{max_file_bytes // (1024 * 1024)}MB"
+                        ),
+                    )
+                )
+                continue
+
+            reader = _LimitedHashReader(file.file, max_file_bytes)
             try:
                 # 分块流式写入（不整读内存）：local=分块拷贝到本地规范路径，
-                # minio=分片上传到对象存储
+                # minio=分片上传到对象存储。reader 以实际读到的字节数校验上限，
+                # 同时算出内容哈希，供导入去重使用。
                 stored = storage.save_stream(
-                    file.file, key=object_key,
+                    reader, key=object_key,
                     content_type=file.content_type or "",
                 )
                 written_keys.append(object_key)
                 file_size = stored.size
-            except (OSError, Exception) as exc:  # noqa: BLE001 - 存储失败逐文件跳过
+                content_hash = reader.hexdigest
+            except UploadLimitExceeded as exc:
+                log.info("上传文件超过服务端上限：%s（%s）", filename, exc)
+                try:
+                    storage.delete(object_key)
+                except Exception:  # noqa: BLE001 - 清理失败只记日志
+                    log.warning("清理超限的半成品对象失败：%s", object_key, exc_info=True)
+                skipped.append(SkippedFile(filename=filename, reason=str(exc)))
+                continue
+            except Exception as exc:  # noqa: BLE001 - 存储失败逐文件跳过
                 log.exception("上传文件写入存储失败：%s", filename)
+                try:
+                    storage.delete(object_key)
+                except Exception:  # noqa: BLE001 - 清理失败只记日志
+                    log.warning("清理失败的上传对象失败：%s", object_key, exc_info=True)
                 skipped.append(
                     SkippedFile(
                         filename=filename, reason=f"文件保存失败：{type(exc).__name__}"
+                    )
+                )
+                continue
+
+            # 内容去重：同一知识库里已经有相同内容（未失败）时直接跳过，
+            # 避免重复向量化、重复生成概览/图谱，也避免检索结果出现两份。
+            duplicate = db.scalar(
+                select(KnowledgeImportTask)
+                .where(
+                    KnowledgeImportTask.kb_id == kb_id,
+                    KnowledgeImportTask.content_hash == content_hash,
+                    KnowledgeImportTask.status != IMPORT_STATUS_FAILED,
+                )
+                .order_by(KnowledgeImportTask.id.desc())
+                .limit(1)
+            )
+            if duplicate is not None:
+                try:
+                    storage.delete(object_key)
+                except Exception:  # noqa: BLE001 - 清理失败只记日志
+                    log.warning("清理重复上传对象失败：%s", object_key, exc_info=True)
+                skipped.append(
+                    SkippedFile(
+                        filename=display_filename,
+                        reason=f"内容与已导入文档「{duplicate.filename}」重复，已跳过",
                     )
                 )
                 continue
@@ -797,6 +1696,12 @@ def import_knowledge_documents(
                 if isinstance(storage, LocalStorage)
                 else object_key
             )
+            # 只为真正会创建任务的文件建目录，重复/失败文件不会留下空目录
+            folder_id = (
+                _ensure_upload_folder_chain(db, kb, folder_parts)
+                if folder_parts
+                else None
+            )
 
             tasks.append(
                 import_task_service.create_task(
@@ -804,7 +1709,7 @@ def import_knowledge_documents(
                     kb_id=kb_id,
                     batch_id=batch_id,
                     task_id=task_id,
-                    filename=filename,
+                    filename=display_filename,
                     file_size=file_size,
                     source_path=source_path,
                     # 解析产物前缀（对象节点 key）：worker 解析完整目录上传到这里
@@ -814,11 +1719,24 @@ def import_knowledge_documents(
                     owner_id=user.id,
                     storage_key=object_key,
                     storage_driver=storage.driver,
+                    content_hash=content_hash,
+                    folder_id=folder_id,
                 )
             )
 
         # 一个都没登记成功：只有 URL 时允许由 URL 来源任务负责后续抓取。
         if not tasks and url_source is None:
+            # 全部因为“内容已存在”被跳过不算失败：返回成功提示，避免用户
+            # 看到红色“上传失败”又反复重传。
+            if skipped and all("重复" in item.reason for item in skipped):
+                db.commit()
+                return ImportTaskCreateResponse(
+                    message="文件内容已存在，本次未重复导入",
+                    batch_id=batch_id,
+                    tasks=[],
+                    skipped=skipped,
+                    progress_url=f"/knowledge/{kb_id}/import-batches/{batch_id}",
+                )
             detail = "；".join(f"{s.filename}：{s.reason}" for s in skipped)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -1296,6 +2214,311 @@ def list_knowledge_import_tasks(
 
 
 @router.get(
+    "/{kb_id}/import-tasks/{task_id}",
+    response_model=ImportTask,
+    summary="获取单个导入任务",
+)
+def get_knowledge_import_task(
+    kb_id: int,
+    task_id: str,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> ImportTask:
+    """解析结果页按 task_id 直接取任务本体（文件名、状态、结果摘要、图谱统计）。
+
+    可见性判定与结果详情 / 原文下载完全一致，都走 `_task_or_404`。
+    """
+    task = _task_or_404(db, kb_id, task_id, ctx)
+    return ImportTask.model_validate(task)
+
+
+# ── 目录文件夹 ──────────────────────────────────────────────────────────────
+
+
+def _folder_or_404(db: Session, kb_id: int, folder_id: int) -> KnowledgeFolder:
+    folder = db.get(KnowledgeFolder, folder_id)
+    if folder is None or folder.kb_id != kb_id:
+        raise HTTPException(status_code=404, detail="文件夹不存在")
+    return folder
+
+
+def _require_kb_write(db: Session, kb, ctx) -> None:
+    if not permission_service.can_write_kb(db, kb, ctx):
+        raise HTTPException(
+            status_code=403,
+            detail="没有修改该知识库目录的权限（需要所有者或编辑者角色）",
+        )
+
+
+def _folder_parent_id(db: Session, kb_id: int, folder_id: Optional[int]) -> Optional[int]:
+    if folder_id is None:
+        return None
+    _folder_or_404(db, kb_id, folder_id)
+    return folder_id
+
+
+def _folder_name_taken(
+    db: Session,
+    kb_id: int,
+    name: str,
+    *,
+    parent_id: Optional[int],
+    exclude_id: Optional[int] = None,
+) -> bool:
+    """同一父目录下文件夹名唯一（不区分大小写）。
+
+    不同父目录允许同名（例如不同课程下都有「第一章」），
+    否则上传本地目录树时无法保留真实层级。
+    """
+    stmt = select(KnowledgeFolder.id).where(
+        KnowledgeFolder.kb_id == kb_id,
+        func.lower(KnowledgeFolder.name) == name.lower(),
+    )
+    if parent_id is None:
+        stmt = stmt.where(KnowledgeFolder.parent_id.is_(None))
+    else:
+        stmt = stmt.where(KnowledgeFolder.parent_id == parent_id)
+    if exclude_id is not None:
+        stmt = stmt.where(KnowledgeFolder.id != exclude_id)
+    return db.scalar(stmt.limit(1)) is not None
+
+
+_UPLOAD_FOLDER_MAX_DEPTH = 16
+_UPLOAD_FOLDER_NAME_MAX = 128
+
+
+def _parse_upload_relative_path(raw: str, fallback_name: str) -> tuple[list[str], str]:
+    """把浏览器 webkitRelativePath 拆成（目录段, 文件名）。
+
+    只接受相对路径：拒绝绝对路径和 `..`，避免通过上传目录越界。
+    """
+    text = str(raw or "").replace("\\", "/").strip()
+    if text.startswith("/"):
+        raise ValueError("相对路径不能以 / 开头")
+    parts = [part.strip() for part in text.split("/") if part and part != "."]
+    if any(part == ".." for part in parts):
+        raise ValueError("相对路径不能包含 ..")
+    if not parts:
+        parts = [Path(fallback_name).name or "未命名文件"]
+    if len(parts) > _UPLOAD_FOLDER_MAX_DEPTH + 1:
+        raise ValueError(f"目录层级过深（最多 {_UPLOAD_FOLDER_MAX_DEPTH} 层）")
+    file_name = Path(parts[-1]).name or Path(fallback_name).name or "未命名文件"
+    folders = []
+    for part in parts[:-1]:
+        if len(part) > _UPLOAD_FOLDER_NAME_MAX:
+            raise ValueError(f"文件夹名过长（最多 {_UPLOAD_FOLDER_NAME_MAX} 字符）")
+        folders.append(part)
+    return folders, file_name
+
+
+def _ensure_upload_folder_chain(
+    db: Session, kb: Any, folders: list[str]
+) -> Optional[int]:
+    """按上传相对路径逐级查找/创建目录，返回最深层 folder_id。"""
+    parent_id: Optional[int] = None
+    for name in folders:
+        folder = db.scalar(
+            select(KnowledgeFolder)
+            .where(
+                KnowledgeFolder.kb_id == kb.id,
+                KnowledgeFolder.parent_id == parent_id
+                if parent_id is not None
+                else KnowledgeFolder.parent_id.is_(None),
+                func.lower(KnowledgeFolder.name) == name.lower(),
+            )
+            .order_by(KnowledgeFolder.id.asc())
+            .limit(1)
+        )
+        if folder is None:
+            folder = KnowledgeFolder(
+                tenant_id=kb.tenant_id,
+                kb_id=kb.id,
+                parent_id=parent_id,
+                name=name,
+            )
+            try:
+                with db.begin_nested():
+                    db.add(folder)
+                    db.flush()
+            except IntegrityError:
+                folder = db.scalar(
+                    select(KnowledgeFolder)
+                    .where(
+                        KnowledgeFolder.kb_id == kb.id,
+                        KnowledgeFolder.parent_id == parent_id
+                        if parent_id is not None
+                        else KnowledgeFolder.parent_id.is_(None),
+                        func.lower(KnowledgeFolder.name) == name.lower(),
+                    )
+                    .order_by(KnowledgeFolder.id.asc())
+                    .limit(1)
+                )
+                if folder is None:
+                    raise
+        parent_id = folder.id
+    return parent_id
+
+
+@router.get(
+    "/{kb_id}/folders",
+    response_model=list[KnowledgeFolderOut],
+    summary="列出知识库目录文件夹",
+)
+def list_knowledge_folders(
+    kb_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> list[KnowledgeFolderOut]:
+    _kb_or_404(db, kb_id, ctx)
+    rows = db.scalars(
+        select(KnowledgeFolder)
+        .where(KnowledgeFolder.kb_id == kb_id)
+        .order_by(KnowledgeFolder.sort_order.asc(), KnowledgeFolder.id.asc())
+    ).all()
+    return [KnowledgeFolderOut.model_validate(row) for row in rows]
+
+
+@router.post(
+    "/{kb_id}/folders",
+    response_model=KnowledgeFolderOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="新建目录文件夹",
+)
+def create_knowledge_folder(
+    kb_id: int,
+    payload: KnowledgeFolderCreate,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> KnowledgeFolderOut:
+    kb = _kb_or_404(db, kb_id, ctx)
+    _require_kb_write(db, kb, ctx)
+    parent_id = _folder_parent_id(db, kb_id, payload.parent_id)
+    name = payload.name.strip()
+    if _folder_name_taken(db, kb_id, name, parent_id=parent_id):
+        raise HTTPException(status_code=409, detail="文件夹名称已存在")
+    folder = KnowledgeFolder(
+        tenant_id=kb.tenant_id,
+        kb_id=kb_id,
+        parent_id=parent_id,
+        name=name,
+    )
+    db.add(folder)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="文件夹名称已存在") from exc
+    db.refresh(folder)
+    return KnowledgeFolderOut.model_validate(folder)
+
+
+@router.patch(
+    "/{kb_id}/folders/{folder_id}",
+    response_model=KnowledgeFolderOut,
+    summary="重命名 / 移动目录文件夹",
+)
+def update_knowledge_folder(
+    kb_id: int,
+    folder_id: int,
+    payload: KnowledgeFolderUpdate,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> KnowledgeFolderOut:
+    kb = _kb_or_404(db, kb_id, ctx)
+    _require_kb_write(db, kb, ctx)
+    folder = _folder_or_404(db, kb_id, folder_id)
+
+    if payload.name is not None:
+        folder.name = payload.name.strip()
+    next_parent_id = folder.parent_id
+    if "parent_id" in payload.model_fields_set:
+        if payload.parent_id == folder.id:
+            raise HTTPException(status_code=400, detail="文件夹不能移动到自身")
+        parent_id = _folder_parent_id(db, kb_id, payload.parent_id)
+        # 防止把父文件夹移到自己的子目录下
+        cursor = parent_id
+        while cursor is not None:
+            if cursor == folder.id:
+                raise HTTPException(status_code=400, detail="不能移动到自己的子文件夹")
+            parent = db.get(KnowledgeFolder, cursor)
+            cursor = parent.parent_id if parent is not None else None
+        folder.parent_id = parent_id
+        next_parent_id = parent_id
+    if payload.sort_order is not None:
+        folder.sort_order = payload.sort_order
+    if _folder_name_taken(
+        db, kb_id, folder.name, parent_id=next_parent_id, exclude_id=folder.id
+    ):
+        raise HTTPException(status_code=409, detail="文件夹名称已存在")
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="文件夹名称已存在") from exc
+    db.refresh(folder)
+    return KnowledgeFolderOut.model_validate(folder)
+
+
+@router.delete(
+    "/{kb_id}/folders/{folder_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除空目录文件夹",
+)
+def delete_knowledge_folder(
+    kb_id: int,
+    folder_id: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> None:
+    kb = _kb_or_404(db, kb_id, ctx)
+    _require_kb_write(db, kb, ctx)
+    folder = _folder_or_404(db, kb_id, folder_id)
+    has_child = db.scalar(
+        select(func.count()).select_from(KnowledgeFolder).where(
+            KnowledgeFolder.parent_id == folder.id
+        )
+    )
+    has_task = db.scalar(
+        select(func.count()).select_from(KnowledgeImportTask).where(
+            KnowledgeImportTask.folder_id == folder.id
+        )
+    )
+    if int(has_child or 0) or int(has_task or 0):
+        raise HTTPException(status_code=409, detail="文件夹非空，请先移动其中内容")
+    db.delete(folder)
+    db.commit()
+
+
+@router.patch(
+    "/{kb_id}/import-tasks/{task_id}/move",
+    response_model=ImportTask,
+    summary="移动文档到目录文件夹",
+)
+def move_knowledge_import_task(
+    kb_id: int,
+    task_id: str,
+    payload: MoveImportTaskIn,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> ImportTask:
+    kb = _kb_or_404(db, kb_id, ctx)
+    _require_kb_write(db, kb, ctx)
+    task = _task_or_404(db, kb_id, task_id, ctx)
+    task.folder_id = _folder_parent_id(db, kb_id, payload.folder_id)
+    if payload.sort_order is not None:
+        task.sort_order = payload.sort_order
+    db.commit()
+    db.refresh(task)
+    return ImportTask.model_validate(task)
+
+
+@router.get(
     "/{kb_id}/import-tasks/{task_id}/chunks",
     response_model=ChunkListOut,
     summary="列出导入任务的分块",
@@ -1341,6 +2564,33 @@ def list_knowledge_chunks(
             )
         ),
     )
+
+
+@router.get(
+    "/{kb_id}/import-tasks/{task_id}/chunks/by-index/{chunk_index}",
+    response_model=ChunkOut,
+    summary="按切片序号读取完整分块",
+)
+def get_knowledge_chunk_by_index(
+    kb_id: int,
+    task_id: str,
+    chunk_index: int,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[User, Depends(get_current_active_user)],
+    ctx: PermissionDep,
+) -> ChunkOut:
+    """引用溯源「查看完整切片」：来源 payload 只带预览，这里按需取全文。
+
+    已停用的切片也允许读取（历史回答引用过的证据），但不参与检索。
+    """
+    task = _task_or_404(db, kb_id, task_id, ctx)
+    try:
+        chunk = knowledge_chunk_service.get_chunk_by_index(
+            db, task, chunk_index
+        )
+    except knowledge_chunk_service.ChunkError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.message) from exc
+    return ChunkOut.model_validate(chunk)
 
 
 @router.post(
@@ -1463,6 +2713,7 @@ def get_import_task_result(
             log.warning("结果详情读取 Markdown 失败：%s", markdown_file, exc_info=True)
 
     warning = result.get("warning")
+    map_row = document_map_service.get_map(db, task.task_id)
     return ImportTaskResultDetail(
         task_id=task.task_id,
         task_type=task.task_type,
@@ -1472,7 +2723,7 @@ def get_import_task_result(
         models=models,
         images=[Path(p).name for p in task.image_paths],
         has_markdown=markdown_file is not None,
-        has_source=import_task_service.task_source_file(task) is not None,
+        has_source=import_task_service.task_source_available(task),
         is_transcript=document_formats.is_audio(task.filename)
         or document_formats.is_video(task.filename),
         ocr_items=import_task_service.extract_picture_texts(markdown_text),
@@ -1488,6 +2739,14 @@ def get_import_task_result(
         # 按需生成的三种产物（知识总结 / 知识图解 / 思维导图）：
         # 只有生成成功过的才带 content，没生成过的键不存在，前端据此显示生成入口
         artifacts=artifact_service.read_artifacts(task),
+        # 切分质量摘要：由本轮切分写入 result，旧任务没有这个键则为 None
+        chunk_quality=(
+            result.get("chunk_quality")
+            if isinstance(result.get("chunk_quality"), dict)
+            else None
+        ),
+        map_status=map_row.status if map_row is not None else None,
+        suggested_questions=document_map_service.suggest_questions(task, map_row),
     )
 
 

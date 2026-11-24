@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "title": {
+    "zh": "团队插件",
+    "en": "Team plugins"
+  },
+  "plugins": [],
+  "metadata": {
+    "categories": {
+      "office": {
+        "title": {
+          "zh": "办公",
+          "en": "Office"
+        }
+      },
+      "dev": {
+        "title": {
+          "zh": "开发",
+          "en": "Development"
+        }
+      }
+    }
+  }
+}

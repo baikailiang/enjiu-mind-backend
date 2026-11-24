@@ -58,6 +58,14 @@ class RagConversation(Base):
     doc_ids_json: Mapped[Optional[str]] = mapped_column(
         Text, nullable=True, comment="固定文档范围（task_id JSON 数组），空表示不限"
     )
+    agent_session_id: Mapped[Optional[str]] = mapped_column(
+        String(128), nullable=True, comment="agent-engine 会话 id；首轮创建后回写"
+    )
+    agent_engine_instance_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="该会话所在租户引擎实例 id；空表示全局实例",
+    )
     turn_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, comment="用户提问轮数"
     )

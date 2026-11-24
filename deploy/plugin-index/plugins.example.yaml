@@ -1,0 +1,49 @@
+# 插件市场上架清单（人工维护，CI 构建索引）
+#
+# 流程：
+#   1. 在这里追加条目，PR 审核（来源、许可、脚本行为、兼容性）；
+#   2. 运行 scripts/build_plugin_index.py，产出 index.json / manifest.json；
+#   3. 离线部署时加 --offline-bundle，产出可导入 Verdaccio / 内网 git 的制品。
+#
+# 约束：
+#   - version 必须是精确版本；git 源必须固定 commit；
+#   - 索引只写 DSH format 1 认识的字段，不塞私货；
+#   - 只允许业务真正需要的插件，主题/UI 装饰类不要上架。
+
+bundle_id: "2026.11.1"
+
+title:
+  zh: 团队插件
+  en: Team plugins
+
+categories:
+  office:
+    title: { zh: 办公, en: Office }
+  dev:
+    title: { zh: 开发, en: Development }
+
+plugins: []
+# 示例（按需取消注释并核实版本/兼容性后再上架）：
+#
+# plugins:
+#   - name: dsh-office
+#     version: 1.2.0
+#     source: npm
+#     category: office
+#     title: { zh: Office 助手 }
+#     description: Word / Excel / PDF 文件处理
+#     homepage: https://github.com/your-org/dsh-office
+#     repository: https://github.com/your-org/dsh-office
+#     reason: 业务侧需要处理办公文档
+#
+#   - name: dsh-git-tools
+#     version: 0.3.0
+#     source: git
+#     url: https://git.internal.example/team/dsh-git-tools
+#     commit: 0123456789abcdef0123456789abcdef01234567
+#     path: packages/git-tools
+#     category: dev
+#     engines_dsh: ">=0.2.0-rc.2"
+#     title: { zh: Git 助手 }
+#     description: 仓库查询与 PR 辅助
+#     reason: 研发场景

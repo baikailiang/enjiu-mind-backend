@@ -175,6 +175,34 @@ def _active_stream(
     return db.scalar(select(RagMessage).where(*conditions).order_by(RagMessage.id.desc()))
 
 
+def stop_active_streams(db: Session, conversation: RagConversation) -> int:
+    """用户主动停止：把本会话残留的 streaming 消息收尾，并解绑旧引擎会话。
+
+    客户端断开 SSE 时，服务端生成器不一定会及时收到 CancelledError；
+    如果只在前端 abort，数据库里的 assistant 行会一直是 streaming，
+    下一次发送就会被判成“会话正在生成”。这里由停止按钮显式兜底。
+    """
+    rows = db.scalars(
+        select(RagMessage).where(
+            RagMessage.conversation_id == conversation.id,
+            RagMessage.status == MESSAGE_STATUS_STREAMING,
+        )
+    ).all()
+    now = _now()
+    for row in rows:
+        row.status = MESSAGE_STATUS_STOPPED
+        row.error_message = "用户已停止生成"
+        row.updated_at = now
+    # 旧引擎会话可能还在跑：清掉绑定，让下一轮用新 dsh 会话，避免继续被忙锁卡住。
+    conversation.agent_session_id = None
+    conversation.agent_engine_instance_id = None
+    conversation.updated_at = now
+    db.commit()
+    if rows:
+        log.info("用户停止生成：conversation_id=%s，收尾 %d 条", conversation.id, len(rows))
+    return len(rows)
+
+
 def reconcile_stale_streams(db: Session, conversation_id: Optional[int] = None) -> int:
     """把超过阈值仍停在 streaming 的行标记为失败。
 

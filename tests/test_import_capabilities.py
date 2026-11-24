@@ -48,14 +48,14 @@ def test_split_config_keeps_url_keys_only():
 def test_split_config_keeps_file_keys_only():
     config = {
         "crawlDepth": 3,
-        "chunkStrategy": "fixed",
-        "segmentLength": 400,
+        "chunkStrategy": "structure",
+        "tableChunkSize": 1200,
         "advanced": {"asrModel": "advanced", "videoMode": "deep"},
     }
     picked = import_capabilities.split_config(config, modality="file")
     assert picked == {
-        "chunkStrategy": "fixed",
-        "segmentLength": 400,
+        "chunkStrategy": "structure",
+        "tableChunkSize": 1200,
         "advanced": {"asrModel": "advanced", "videoMode": "deep"},
     }
 
@@ -74,7 +74,7 @@ def test_split_config_rejects_unknown_modality():
 
 def test_validate_file_config_accepts_consumed_keys():
     config = {
-        "chunkStrategy": "fixed",
+        "chunkStrategy": "structure",
         "timeInterval": 45,
         "overlapTime": 5,
         "advanced": {

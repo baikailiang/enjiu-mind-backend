@@ -23,15 +23,19 @@ def _memory_client(monkeypatch, handler):
     client = httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://engine.test"
     )
-    monkeypatch.setattr(memory_service.settings, "AGENT_ENGINE_URL", "http://engine.test")
+    monkeypatch.setattr(memory_service.settings, "MEMORY_ENGINE_URL", "http://engine.test")
+    monkeypatch.setattr(memory_service.settings, "WORKFLOW_LONG_MEMORY_ENGINE_URL", "")
+    monkeypatch.setattr(memory_service.settings, "AGENT_ENGINE_URL", "")
     monkeypatch.setattr(memory_service, "_get_client", lambda: client)
     return client
 
 
-def test_enabled_requires_agent_engine_url(monkeypatch):
+def test_enabled_requires_memory_engine_url(monkeypatch):
+    monkeypatch.setattr(memory_service.settings, "MEMORY_ENGINE_URL", "")
+    monkeypatch.setattr(memory_service.settings, "WORKFLOW_LONG_MEMORY_ENGINE_URL", "")
     monkeypatch.setattr(memory_service.settings, "AGENT_ENGINE_URL", "")
     assert memory_service.enabled() is False
-    monkeypatch.setattr(memory_service.settings, "AGENT_ENGINE_URL", "http://engine.test")
+    monkeypatch.setattr(memory_service.settings, "MEMORY_ENGINE_URL", "http://engine.test")
     assert memory_service.enabled() is True
 
 

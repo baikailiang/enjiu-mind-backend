@@ -98,6 +98,13 @@ def _copilot_rate_limit_per_minute() -> int:
         return 0
 
 
+def _kb_upload_rate_limit_per_minute() -> int:
+    try:
+        return int(getattr(settings, "KNOWLEDGE_UPLOAD_RATE_LIMIT_PER_MINUTE", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _too_large_detail(limit: int) -> str:
     return f"{BODY_TOO_LARGE}：超过上限 {limit // 1024} KB"
 
@@ -331,6 +338,8 @@ _RUN_LIMITER = SlidingWindowLimiter(limit=0)
 _UPLOAD_LIMITER = SlidingWindowLimiter(limit=0)
 #: AI 编排单独限流：一次生成会打大模型，不能被运行配额掩盖成本
 _COPILOT_LIMITER = SlidingWindowLimiter(limit=0)
+#: 知识库上传单独限流：慢请求 + 占磁盘，按 (租户, 用户) 限制提交次数
+_KB_UPLOAD_LIMITER = SlidingWindowLimiter(limit=0)
 
 
 def get_run_limiter() -> SlidingWindowLimiter:
@@ -349,6 +358,12 @@ def get_upload_limiter() -> SlidingWindowLimiter:
 def get_copilot_limiter() -> SlidingWindowLimiter:
     limiter = _COPILOT_LIMITER
     limiter.limit = _copilot_rate_limit_per_minute()
+    return limiter
+
+
+def get_kb_upload_limiter() -> SlidingWindowLimiter:
+    limiter = _KB_UPLOAD_LIMITER
+    limiter.limit = _kb_upload_rate_limit_per_minute()
     return limiter
 
 

@@ -25,6 +25,8 @@ class KnowledgeBaseCreate(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=128, description="知识库名称")
     description: str = Field(..., min_length=1, max_length=500, description="描述")
+    category: Optional[str] = Field(default=None, max_length=64, description="知识库分类名称")
+    category_id: Optional[int] = Field(default=None, ge=1, description="分类目录节点 id")
     scene: Optional[SceneType] = Field(default="general", description="场景标签（已废弃）")
     icon: Optional[str] = Field(default=None, max_length=255, description="图标标识")
     embedding_model_id: Optional[int] = Field(
@@ -66,6 +68,8 @@ class KnowledgeBaseUpdate(BaseModel):
 
     name: str = Field(..., min_length=1, max_length=128, description="知识库名称")
     description: str = Field(..., min_length=1, max_length=500, description="描述")
+    category: Optional[str] = Field(default=None, max_length=64, description="知识库分类名称")
+    category_id: Optional[int] = Field(default=None, ge=1, description="分类目录节点 id")
     icon: Optional[str] = Field(default=None, max_length=255, description="图标标识")
     embedding_model_id: Optional[int] = Field(
         default=None,
@@ -82,6 +86,8 @@ class KnowledgeBase(BaseModel):
     id: int
     name: str
     description: str
+    category: Optional[str] = None
+    category_id: Optional[int] = None
     scene: str
     icon: Optional[str]
     embedding_model_id: Optional[int]
@@ -97,6 +103,8 @@ class KnowledgeBase(BaseModel):
     scope_id: Optional[int] = None
     owner_id: Optional[int] = None
     visibility: Optional[str] = None
+    # 知识广场发布状态：published / hidden；空表示尚未发布
+    plaza_status: Optional[str] = None
     # 当前用户能否管理该知识库本身（改名 / 删除 / 成员管理）：owner 或超管。
     # 由接口层按钥匙包填充
     can_manage: bool = False
@@ -150,6 +158,7 @@ class KnowledgeBaseStats(BaseModel):
     kb_total: int = Field(..., description="知识库总数")
     doc_total: int = Field(..., description="文档总数")
     doc_today: int = Field(..., description="今日新增文档数")
+    total_size: int = Field(0, description="已入库文档占用的总字节数")
     last_updated_at: Optional[datetime] = Field(
         default=None,
         description="最近一次知识库变更时间（新建/编辑/删除都算）",

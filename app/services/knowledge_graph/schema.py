@@ -68,6 +68,8 @@ REL_ALIGNS_WITH = "ALIGNS_WITH"
 REL_MANDATES = "MANDATES"
 REL_QUALIFIES = "QUALIFIES"
 REL_PREREQUISITE_OF = "PREREQUISITE_OF"
+# 技能级对齐：连接技能与其直接考察的概念，使差距分析不必按整个标准取概念
+REL_REQUIRES_CONCEPT = "REQUIRES_CONCEPT"
 
 RELATIONSHIP_TYPES: tuple[str, ...] = (
     REL_CURRENT_COMPETENCY,
@@ -81,11 +83,12 @@ RELATIONSHIP_TYPES: tuple[str, ...] = (
     REL_MANDATES,
     REL_QUALIFIES,
     REL_PREREQUISITE_OF,
+    REL_REQUIRES_CONCEPT,
 )
 
-#: 只读静态层内部关系（全平台共享，不按租户过滤）
+#: 只读静态层内部关系（平台级 + 租户自定义，按租户过滤）
 STATIC_RELATIONSHIPS: frozenset[str] = frozenset({
-    REL_MANDATES, REL_QUALIFIES, REL_ALIGNS_WITH,
+    REL_MANDATES, REL_QUALIFIES, REL_ALIGNS_WITH, REL_REQUIRES_CONCEPT,
 })
 
 # ── 合法 Cypher 标识符（标签/关系类型拼接前的字符级校验）─────────────────

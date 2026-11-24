@@ -105,18 +105,64 @@ case "$ROLE" in
       --proxy-headers \
       --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-*}"
     ;;
+  admin-api)
+    # 只挂管理接口：编辑、发布、权限、知识库、模型、渠道配置
+    wait_for_mysql
+    prepare_dirs
+    export APP_ROLE=admin
+    as_appuser uvicorn app.main:app \
+      --host 0.0.0.0 --port 8000 \
+      --proxy-headers \
+      --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-*}"
+    ;;
+  runtime-api)
+    # 只挂对外接口：分享页调用、公开素材、渠道回调
+    wait_for_mysql
+    prepare_dirs
+    export APP_ROLE=runtime
+    as_appuser uvicorn app.main:app \
+      --host 0.0.0.0 --port 8000 \
+      --proxy-headers \
+      --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-*}"
+    ;;
   worker)
     wait_for_mysql
     wait_for_redis
     prepare_dirs
+    # 导入与维护分队列、分进程：长导入占满 imports worker 时，URL 同步 /
+    # 清理 / 工作流资产过期仍能由 maintenance worker 正常执行。
+    IMPORT_QUEUE="${CELERY_IMPORT_QUEUE:-imports}"
+    MAINT_QUEUE="${CELERY_MAINTENANCE_QUEUE:-maintenance}"
     as_appuser celery -A app.core.celery_app.celery_app worker \
-      -l info -Q celery --concurrency "${CELERY_CONCURRENCY:-2}"
+      -l info -Q "$IMPORT_QUEUE" \
+      --concurrency "${CELERY_IMPORT_CONCURRENCY:-${CELERY_CONCURRENCY:-2}}" &
+    import_pid=$!
+    # 顺带消费旧的默认队列 celery：升级前还排在里面的维护任务不会被遗忘
+    as_appuser celery -A app.core.celery_app.celery_app worker \
+      -l info -Q "$MAINT_QUEUE,celery" \
+      --concurrency "${CELERY_MAINTENANCE_CONCURRENCY:-1}" &
+    maint_pid=$!
+    trap 'kill "$import_pid" "$maint_pid" 2>/dev/null; wait' TERM INT
+    # 任一 worker 退出就整体退出，让容器编排重启，而不是半瘫着继续服务
+    while kill -0 "$import_pid" 2>/dev/null && kill -0 "$maint_pid" 2>/dev/null; do
+      sleep 2
+    done
+    kill "$import_pid" "$maint_pid" 2>/dev/null || true
+    wait "$import_pid" "$maint_pid" 2>/dev/null || true
+    exit 1
     ;;
   beat)
     wait_for_mysql
     wait_for_redis
     prepare_dirs
     as_appuser celery -A app.core.celery_app.celery_app beat -l info
+    ;;
+  runtime-worker)
+    # 消费运行待办表，执行已发布的工作流（RUN_DISPATCH=queue 时才有单子）
+    wait_for_mysql
+    wait_for_redis
+    prepare_dirs
+    as_appuser python -m app.runtime.worker
     ;;
   channel-dingtalk)
     wait_for_mysql

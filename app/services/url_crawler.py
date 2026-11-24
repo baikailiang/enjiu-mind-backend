@@ -214,6 +214,9 @@ class CrawlResult:
         self.attachments_imported = 0
         self.attachments_skipped = 0
         self.task_ids: list[str] = []
+        self.total_bytes = 0
+        # 达到页面/总字节上限时的说明，写入父任务阶段信息，避免“悄悄少抓”
+        self.notes: list[str] = []
 
     @property
     def page_count(self) -> int:
@@ -461,7 +464,14 @@ class UrlCrawler:
 
     def crawl(self) -> CrawlResult:
         max_depth = max(0, int(self.config.get("crawlDepth", 2) or 0))
-        max_pages = max(1, int(self.config.get("maxPages", 500) or 500))
+        configured_pages = max(1, int(self.config.get("maxPages", 500) or 500))
+        hard_limit = int(settings.URL_MAX_PAGES_HARD_LIMIT or 0)
+        max_pages = min(configured_pages, hard_limit) if hard_limit > 0 else configured_pages
+        if configured_pages > max_pages:
+            self.result.notes.append(
+                f"单次同步最多处理 {max_pages} 个页面（服务端硬上限），已按上限执行"
+            )
+        total_byte_limit = max(0, int(settings.URL_MAX_TOTAL_BYTES or 0))
         include_attachments = bool(self.config.get("includeAttachments"))
         queue: deque[tuple[str, int]] = deque([(self.root_url, 0)])
         existing_pages = self.db.scalars(
@@ -497,6 +507,16 @@ class UrlCrawler:
                 page = self._page_record(canonical, depth)
                 try:
                     final_url, response, content = self._request(client, canonical, headers=self._sync_headers(page))
+                    self.result.total_bytes += len(content)
+                    if total_byte_limit and self.result.total_bytes > total_byte_limit:
+                        page.status = "skipped"
+                        page.last_error = "本次同步总下载量超过服务端上限"
+                        self.result.pages_skipped += 1
+                        self.result.notes.append(
+                            f"本次同步下载量已达到 {total_byte_limit // (1024 * 1024)}MB 上限，剩余页面未抓取"
+                        )
+                        self.db.commit()
+                        break
                     final_url = normalize_url(final_url)
                     final_page = page if final_url == canonical else self._page_record(final_url, depth)
                     if final_url != canonical:

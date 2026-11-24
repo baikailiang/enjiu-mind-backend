@@ -15,10 +15,7 @@ import time
 from typing import Any, Optional
 
 from app.core.config import settings
-from app.services.knowledge_graph.schema import (
-    STATIC_LABELS,
-    constraint_statements,
-)
+from app.services.knowledge_graph.schema import constraint_statements
 
 log = logging.getLogger(__name__)
 
@@ -119,20 +116,20 @@ class Neo4jGraph:
                   label: Optional[str] = None, limit: int = 500) -> list[dict]:
         """租户内节点平铺（可视化/预览/推理兜底共用）。embedding 不外发。
 
-        ⚠️ **静态本体层（权威标准）不按租户过滤** —— 人社部 / 教育部 1+X 那套标准是
-        全平台同一份（`schema.STATIC_LABELS`），库里有且只该有一份。以前这里对所有标签
-        一视同仁地按 `tenant_id` 过滤，而本体只灌在第一个租户上：租户 2 起一个概念都
-        看不到 → 向量对齐恒不命中、`RESOLVED_TO` 全缺端点（前端静默丢边）、差距分析里
-        「课程覆盖概念集」恒空，**而且全程不报错**。
-        现在条件是「本租户 OR 静态层」：租户自己的数据照样隔离，共享的权威标准人人可见。
+        可见范围 = **平台级（tenant_id=0）∪ 本租户**。平台级是权威标准 / 公共
+        概念（任何租户都能看到）；非 0 的词条是租户自定义，只对创建它的租户可见。
+        以前这里对静态层「全平台豁免过滤」，一旦开放租户自定义词条，A 校的私有
+        岗位/概念就会出现在 B 校的图谱里，所以静态层也必须按 tenant_id 收口。
+
+        升级说明：历史静态节点上的 tenant_id 是「谁先灌的」，需要跑一次
+        `POST /kgraph/ontology/publish` 把它归一成 0，否则只有首个租户看得到。
         """
         where: list[str] = []
         params: dict[str, Any] = {"limit": limit}
         if tenant_id is not None:
             where.append(
-                "(n.tenant_id = $t OR any(l IN labels(n) WHERE l IN $shared))")
+                "(n.tenant_id = $t OR coalesce(n.tenant_id, 0) = 0)")
             params["t"] = tenant_id
-            params["shared"] = list(STATIC_LABELS)
         if label:
             from app.services.knowledge_graph.schema import safe_label
 
@@ -150,17 +147,16 @@ class Neo4jGraph:
     def all_rels(self, *, tenant_id: Optional[int] = None, limit: int = 1000) -> list[dict]:
         """租户内关系平铺：source/target 为 `Label:id` 形式。
 
-        ⚠️ 方案 B 口径：静态本体层的关系（MANDATES, QUALIFIES, ALIGNS_WITH）全平台共享，
-        不按租户过滤，使任何租户的图谱查询均可获得标准体系的完整因果拓扑。
+        可见范围同样收口到「平台级 0 ∪ 本租户」。以前静态关系（MANDATES /
+        QUALIFIES / ALIGNS_WITH）按**关系类型**豁免过滤 —— 那在只有一份平台词表
+        时没问题，但租户自定义词条的 `ALIGNS_WITH` 也是这个类型，会被所有租户
+        读到。现在只看关系上的 tenant_id，不再看类型。
         """
         where = ""
         params: dict[str, Any] = {"limit": limit}
         if tenant_id is not None:
-            from app.services.knowledge_graph.schema import STATIC_RELATIONSHIPS
-
-            where = "WHERE (r.tenant_id = $t OR type(r) IN $shared_rels)"
+            where = "WHERE (r.tenant_id = $t OR coalesce(r.tenant_id, 0) = 0)"
             params["t"] = tenant_id
-            params["shared_rels"] = list(STATIC_RELATIONSHIPS)
         rows = self.run(
             f"MATCH (a)-[r]->(b) {where} "
             "RETURN labels(a)[0] + ':' + a.id AS source, "

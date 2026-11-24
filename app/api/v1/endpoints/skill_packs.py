@@ -11,6 +11,7 @@
 ⚠️ 静态路径（market / draft / import）必须声明在 `/{pack_id}` 之前，
 否则会被路径参数抢先匹配。
 """
+import logging
 import shutil
 from typing import Annotated, Optional
 
@@ -49,11 +50,24 @@ from app.schemas.skill_pack import (
     SkillHubMarketSearchResponse,
 )
 from app.services import skill_pack_service as svc
-from app.services import skillhub_service as skillhub
+from app.services import skill_delivery_service, skillhub_service as skillhub
 from app.services.skill_pack_service import SkillManifest, SkillPackError
 from app.services.storage import StorageError, get_storage
 
 router = APIRouter(prefix="/skill-packs", tags=["技能包"])
+log = logging.getLogger(__name__)
+
+
+def _queue_delivery_sync(tenant_id: int) -> bool:
+    """技能包变化后异步同步到任务/Team 引擎；返回是否成功投递。"""
+    try:
+        from app.tasks.skill_delivery_tasks import sync_tenant_skills
+
+        sync_tenant_skills.delay(int(tenant_id))
+        return True
+    except Exception:  # noqa: BLE001
+        log.warning("技能交付任务投递失败：tenant=%s", tenant_id, exc_info=True)
+        return False
 
 #: 错误码 → HTTP 状态（其余一律 400）
 _BAD_REQUEST_CODES = {
@@ -198,6 +212,20 @@ def list_packs(
     return SkillPackListResponse(
         items=[_to_out(p, risks.get(p.id, "low")) for p in packs], total=len(packs)
     )
+
+
+@router.get("/delivery/status", summary="技能包交付状态")
+async def delivery_status(
+    db: Annotated[Session, Depends(get_db)], ctx: OrgAdminDep
+) -> dict:
+    return await skill_delivery_service.delivery_status(db, ctx.tenant_id)
+
+
+@router.post("/delivery/sync", status_code=status.HTTP_202_ACCEPTED, summary="同步技能包到引擎")
+def sync_delivery(ctx: OrgAdminDep) -> dict:
+    if not _queue_delivery_sync(ctx.tenant_id):
+        raise HTTPException(status_code=503, detail="任务队列不可用，请稍后重试")
+    return {"scheduled": True, "tenant_id": ctx.tenant_id}
 
 
 @router.get("/{pack_id}", response_model=SkillPackDetailOut, summary="技能包详情")
@@ -562,6 +590,8 @@ def update_pack(
     except SkillPackError as exc:
         raise _http_for_error(exc) from exc
     base = _to_out(pack, analysis.risk_level)
+    if pack.status == SKILL_STATUS_ENABLED:
+        _queue_delivery_sync(ctx.tenant_id)
     return SkillPackDetailOut(**base.model_dump(), body=_read_skill_md(pack))
 
 
@@ -596,6 +626,8 @@ def add_attachment(
     except SkillPackError as exc:
         raise _http_for_error(exc) from exc
     base = _to_out(pack, analysis.risk_level)
+    if pack.status == SKILL_STATUS_ENABLED:
+        _queue_delivery_sync(ctx.tenant_id)
     return SkillPackDetailOut(**base.model_dump(), body=_read_skill_md(pack))
 
 
@@ -610,6 +642,7 @@ def enable_pack(
     pack.status = SKILL_STATUS_ENABLED
     db.commit()
     db.refresh(pack)
+    _queue_delivery_sync(ctx.tenant_id)
     return _to_out(pack, _risk_levels(db, [pack.id]).get(pack.id, "low"))
 
 
@@ -621,6 +654,7 @@ def disable_pack(
     pack.status = SKILL_STATUS_DISABLED
     db.commit()
     db.refresh(pack)
+    _queue_delivery_sync(ctx.tenant_id)
     return _to_out(pack, _risk_levels(db, [pack.id]).get(pack.id, "low"))
 
 
@@ -651,3 +685,4 @@ def delete_pack(
     db.execute(delete(SkillPackFile).where(SkillPackFile.pack_id == pack.id))
     db.delete(pack)
     db.commit()
+    _queue_delivery_sync(ctx.tenant_id)

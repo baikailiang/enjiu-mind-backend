@@ -250,7 +250,8 @@ def fake_pipeline(monkeypatch):
         return [[0.1, 0.2, 0.3] for _ in texts]
 
     monkeypatch.setattr(document_indexer, "is_configured", lambda *_a, **_k: True)
-    monkeypatch.setattr(document_indexer.embedding_client, "embed_texts", fake_embed)
+    # 文档索引走 embedding_router（按模型来源分流），不是直接调 embedding_client
+    monkeypatch.setattr(document_indexer.embedding_router, "embed_texts", fake_embed)
     monkeypatch.setattr(document_indexer.milvus_client, "ensure_collection", fake.ensure_collection)
     monkeypatch.setattr(document_indexer.milvus_client, "delete_by_task", fake.delete_by_task)
     monkeypatch.setattr(document_indexer.milvus_client, "insert_rows_with_ids", fake.insert_rows_with_ids)

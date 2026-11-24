@@ -4,6 +4,7 @@ Celery 应用实例。
 worker 启动方式见 README；任务定义在 app/tasks/ 下，通过 include 显式注册。
 """
 from celery import Celery
+from kombu import Exchange, Queue
 
 from app.core.config import settings
 
@@ -11,7 +12,11 @@ celery_app = Celery(
     "enjiu_mind",
     broker=settings.CELERY_BROKER,
     backend=settings.CELERY_BACKEND,
-    include=["app.tasks.import_tasks", "app.tasks.workflow_input_tasks"],
+    include=[
+        "app.tasks.import_tasks",
+        "app.tasks.workflow_input_tasks",
+        "app.tasks.topic_tasks",
+    ],
 )
 
 celery_app.conf.beat_schedule = {
@@ -54,4 +59,47 @@ celery_app.conf.update(
     # 不依赖 result backend，这里忽略结果写入以减少 Redis 压力
     task_ignore_result=True,
     result_expires=3600,
+    # ── 队列拆分：导入与维护互不阻塞 ───────────────────────────────────────
+    # 文档解析/向量化/图谱是长任务；URL 定时同步、清理、工作流资产过期是短维护
+    # 任务。共用一条队列时，两个长导入就能让维护任务饿死。这里按任务名分流，
+    # 部署时分别启动 imports / maintenance 两个 worker。
+    task_default_queue=settings.CELERY_MAINTENANCE_QUEUE,
+    task_create_missing_queues=True,
+    # 显式声明两条队列。worker 不带 -Q 启动时（本地开发最常见）会消费这里声明的
+    # 全部队列；否则默认只消费 task_default_queue，导入任务会一直停在 imports 里。
+    # 生产仍由 entrypoint 用 -Q 分别启动 imports / maintenance 两个 worker。
+    task_queues=(
+        Queue(
+            settings.CELERY_IMPORT_QUEUE,
+            Exchange(settings.CELERY_IMPORT_QUEUE, type="direct"),
+            routing_key=settings.CELERY_IMPORT_QUEUE,
+        ),
+        Queue(
+            settings.CELERY_MAINTENANCE_QUEUE,
+            Exchange(settings.CELERY_MAINTENANCE_QUEUE, type="direct"),
+            routing_key=settings.CELERY_MAINTENANCE_QUEUE,
+        ),
+    ),
+    task_routes={
+        "import_tasks.run_import_task": {"queue": settings.CELERY_IMPORT_QUEUE},
+        "import_tasks.run_reindex_task": {"queue": settings.CELERY_IMPORT_QUEUE},
+        "import_tasks.run_url_source": {"queue": settings.CELERY_IMPORT_QUEUE},
+        "import_tasks.sync_due_url_sources": {
+            "queue": settings.CELERY_MAINTENANCE_QUEUE
+        },
+        "import_tasks.cleanup_deleted_task": {
+            "queue": settings.CELERY_MAINTENANCE_QUEUE
+        },
+        # 文档地图是导入后的轻量后置任务：放维护队列，避免拖住下一次文档解析
+        "import_tasks.build_document_map": {
+            "queue": settings.CELERY_MAINTENANCE_QUEUE
+        },
+        # 专题整理是批次后的后台聚类：同样不占导入队列
+        "topic_tasks.organize_topics": {
+            "queue": settings.CELERY_MAINTENANCE_QUEUE
+        },
+        "workflow_inputs.cleanup_expired": {
+            "queue": settings.CELERY_MAINTENANCE_QUEUE
+        },
+    },
 )

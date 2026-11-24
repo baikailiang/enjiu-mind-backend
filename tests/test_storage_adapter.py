@@ -4,6 +4,9 @@ MinIO 用假客户端打桩（不发真实网络请求）；真实 MinIO 集成�
 （设置 TEST_MINIO_ENDPOINT 后生效，见文件末尾的可选用例）。
 """
 import io
+import json
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -21,6 +24,7 @@ from app.core.config import settings
 from app.db.base_class import Base
 from app.models.import_task import KnowledgeImportTask
 from app.models.knowledge import KnowledgeBase
+from app.models.knowledge_folder import KnowledgeFolder
 from app.models.user import User
 from app.services import permission_service
 from app.services.storage import (
@@ -265,6 +269,75 @@ class TestMinioStorage:
         assert second == first  # 缓存命中
         assert client.objects == calls_before
 
+    def test_concurrent_download_serialized(self, minio_store):
+        """并发取同一对象只下载一次，且临时文件唯一、成功后无残留。
+
+        回归：API 预览与 Celery 解析同时 download_to，旧实现两边共用固定
+        `.part`，Windows 上重命名必现 WinError 32。
+        """
+        payload = b"racing-payload" * 512
+        minio_store.save_stream(
+            io.BytesIO(payload), key="t/1/race.bin", length=len(payload)
+        )
+        client = minio_store._client
+        original_fget = client.fget_object
+        fetched: list[str] = []
+        seen_lock = threading.Lock()
+
+        def slow_fget(bucket, key, path):
+            with seen_lock:
+                fetched.append(str(path))
+            time.sleep(0.15)
+            original_fget(bucket, key, path)
+
+        client.fget_object = slow_fget
+        cache = minio_store._cache_path("t/1/race.bin")
+        results: list[Path] = []
+        errors: list[BaseException] = []
+
+        def worker():
+            try:
+                results.append(minio_store.download_to("t/1/race.bin", cache))
+            except BaseException as exc:  # noqa: BLE001 - 收集给主线程断言
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        assert not errors
+        assert len(results) == 4
+        assert len(fetched) == 1, "等锁后应直接命中缓存，不能重复下载"
+        assert {path.resolve() for path in results} == {cache.resolve()}
+        assert cache.read_bytes() == payload
+        assert not list(cache.parent.glob("*.part"))
+        assert not list(cache.parent.glob(".*.part"))
+
+    def test_source_available_does_not_download(self, minio_store, monkeypatch):
+        """has_source 只看存在性：查一次详情不能把对象拉到本地缓存。"""
+        from app.models.import_task import KnowledgeImportTask
+        from app.services import import_task_service
+        import app.services.storage as storage_pkg
+
+        key = "tenants/1/knowledge_bases/2/documents/x/x.pdf"
+        minio_store.save_stream(io.BytesIO(b"pdf"), key=key, length=3)
+        monkeypatch.setattr(storage_pkg, "_storage", minio_store)
+
+        task = KnowledgeImportTask(
+            task_id="x", batch_id="b", kb_id=2, filename="x.pdf", file_size=3,
+            source_path="", output_dir="", config="{}", image_paths_json="[]",
+            storage_key=key, storage_driver="minio",
+        )
+
+        def fail_fget(*args, **kwargs):
+            raise AssertionError("has_source 不应触发下载")
+
+        minio_store._client.fget_object = fail_fget
+        assert import_task_service.task_source_available(task) is True
+        assert not minio_store._cache_path(key).exists()
+
     def test_delete_clears_cache_too(self, minio_store):
         minio_store.save_stream(io.BytesIO(b"x"), key="t/1/d.bin", length=1)
         cached = minio_store._cache_path("t/1/d.bin")
@@ -364,6 +437,78 @@ class TestUploadThroughAdapter:
             assert stored_file.read_bytes() == b"%PDF-1.4 storage-test"
             assert Path(task.source_path).is_absolute()
             assert Path(task.source_path) == stored_file
+
+    def test_folder_upload_preserves_directory_tree(self, api_env, monkeypatch):
+        """文件夹上传按 relative_paths 建目录，任务挂到最深层目录。"""
+        from types import SimpleNamespace as NS
+
+        monkeypatch.setattr(knowledge_router, "run_import_task", NS(delay=lambda *a, **kw: NS()))
+        files = [
+            ("files", ("a.pdf", io.BytesIO(b"%PDF-A"), "application/pdf")),
+            ("files", ("b.pdf", io.BytesIO(b"%PDF-B"), "application/pdf")),
+            ("files", ("c.pdf", io.BytesIO(b"%PDF-C"), "application/pdf")),
+        ]
+        relative_paths = [
+            "课程资料/第一章/a.pdf",
+            "课程资料/第一章/b.pdf",
+            "课程资料/第二章/c.pdf",
+        ]
+        resp = api_env.client.post(
+            "/knowledge/7/documents",
+            files=files,
+            data={"config": "{}", "relative_paths": json.dumps(relative_paths)},
+        )
+        assert resp.status_code == 202, resp.text
+
+        with api_env.session_factory() as db:
+            folders = db.scalars(
+                select(KnowledgeFolder).filter(KnowledgeFolder.kb_id == 7)
+            ).all()
+            by_name = {folder.name: folder for folder in folders}
+            assert by_name["课程资料"].parent_id is None
+            assert by_name["第一章"].parent_id == by_name["课程资料"].id
+            assert by_name["第二章"].parent_id == by_name["课程资料"].id
+
+            tasks = db.scalars(
+                select(KnowledgeImportTask)
+                .filter(KnowledgeImportTask.kb_id == 7)
+                .order_by(KnowledgeImportTask.filename)
+            ).all()
+            assert [task.filename for task in tasks] == ["a.pdf", "b.pdf", "c.pdf"]
+            assert tasks[0].folder_id == by_name["第一章"].id
+            assert tasks[1].folder_id == by_name["第一章"].id
+            assert tasks[2].folder_id == by_name["第二章"].id
+
+    def test_folder_upload_allows_same_name_under_different_parents(
+        self, api_env, monkeypatch
+    ):
+        from types import SimpleNamespace as NS
+
+        monkeypatch.setattr(knowledge_router, "run_import_task", NS(delay=lambda *a, **kw: NS()))
+        files = [
+            ("files", ("a.pdf", io.BytesIO(b"%PDF-X"), "application/pdf")),
+            ("files", ("b.pdf", io.BytesIO(b"%PDF-Y"), "application/pdf")),
+        ]
+        resp = api_env.client.post(
+            "/knowledge/7/documents",
+            files=files,
+            data={
+                "config": "{}",
+                "relative_paths": json.dumps(
+                    ["课程A/第一章/a.pdf", "课程B/第一章/b.pdf"]
+                ),
+            },
+        )
+        assert resp.status_code == 202, resp.text
+        with api_env.session_factory() as db:
+            chapters = db.scalars(
+                select(KnowledgeFolder).where(
+                    KnowledgeFolder.kb_id == 7,
+                    KnowledgeFolder.name == "第一章",
+                )
+            ).all()
+            assert len(chapters) == 2
+            assert len({folder.parent_id for folder in chapters}) == 2
 
     def test_parse_resolution_via_adapter(self, api_env):
         """resolve_source_path：新任务（storage_key）与存量任务（绝对路径）都能给到本地文件。"""

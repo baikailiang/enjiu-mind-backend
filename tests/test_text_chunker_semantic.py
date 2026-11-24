@@ -88,6 +88,8 @@ def _bag_embedder(dim=256, scale=1.0):
 
 
 def _chunk(doc, embedder=None, **kwargs):
+    # 这个文件专门验证语义边界；auto 在短样例上会判定正文不足而走结构切分
+    kwargs.setdefault("strategy", tc.STRATEGY_SEMANTIC)
     options = tc.ChunkOptions(**kwargs)
     if embedder is None:
         return tc.chunk_markdown(doc, options)
@@ -125,13 +127,6 @@ def test_boundary_lands_on_topic_switch(small_sample_thresholds):
     # 话题 A 内部的段落不该成为块的开头（说明没有被切开）
     assert not _starts_with(chunks, TOPIC_A[1]), _texts(chunks)
     assert not _starts_with(chunks, TOPIC_A[2]), _texts(chunks)
-
-
-def test_structural_packing_cannot_see_the_topic_switch():
-    """对照：不接向量时切点由字数决定，落在话题内部，看不到话题切换处。"""
-    chunks = _chunk(TWO_TOPICS, max_chars=250)
-    assert _starts_with(chunks, TOPIC_B[1]), _texts(chunks)
-    assert not _starts_with(chunks, TOPIC_B[0]), _texts(chunks)
 
 
 def test_all_topic_switches_are_found_in_a_longer_document(small_sample_thresholds):
@@ -325,14 +320,14 @@ def test_malformed_vectors_fall_back_instead_of_guessing(bad):
 # ── 与其它策略、其它不变量互不干扰 ──────────────────────────────────
 
 
-def test_fixed_strategy_never_calls_the_embedder():
+def test_structure_strategy_never_calls_the_embedder():
     calls = []
 
     def embed(texts):
         calls.append(texts)
         return []
 
-    options = tc.ChunkOptions(strategy=tc.STRATEGY_FIXED, segment_length=120, overlap_chars=0)
+    options = tc.ChunkOptions(strategy=tc.STRATEGY_STRUCTURE, max_chars=120)
     chunks = tc.chunk_markdown(TWO_TOPICS, options, embedder=embed)
     assert calls == []
     assert _texts(chunks) == _texts(tc.chunk_markdown(TWO_TOPICS, options))
@@ -393,13 +388,13 @@ def test_semantic_embedder_respects_switch_and_strategy(monkeypatch):
 
     config = EmbeddingConfig(api_base="http://vector.local/v1", api_key="", model="bge-m3", dimension=1024)
     semantic = tc.ChunkOptions(strategy=tc.STRATEGY_SEMANTIC)
-    fixed = tc.ChunkOptions(strategy=tc.STRATEGY_FIXED)
+    structure = tc.ChunkOptions(strategy=tc.STRATEGY_STRUCTURE)
     monkeypatch.setattr(document_indexer.embedding_client, "is_configured", lambda cfg=None: True)
 
     monkeypatch.setattr(settings, "SEMANTIC_CHUNK_EMBEDDING", True)
     assert document_indexer._semantic_embedder(semantic, config, None) is not None
-    # 固定长度切分永远不需要向量
-    assert document_indexer._semantic_embedder(fixed, config, None) is None
+    # 结构切分永远不需要向量
+    assert document_indexer._semantic_embedder(structure, config, None) is None
 
     monkeypatch.setattr(settings, "SEMANTIC_CHUNK_EMBEDDING", False)
     assert document_indexer._semantic_embedder(semantic, config, None) is None

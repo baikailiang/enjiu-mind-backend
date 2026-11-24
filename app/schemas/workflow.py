@@ -26,6 +26,21 @@ class WorkflowUpdate(BaseModel):
     expected_revision: Optional[int] = Field(default=None, ge=0)
 
 
+class WorkflowAppBrief(BaseModel):
+    """工作流的「发布部署」摘要。
+
+    发布即上线：工作流一旦发布，就有一条 1:1 的应用记录（分享/访问/外观配置都在
+    那张表里）。这里只带列表和卡片需要的最小字段，避免前端为了一个入口再拉一次
+    `/apps` 列表。
+    """
+
+    id: int
+    slug: str
+    version: int
+    is_enabled: bool
+    has_token: bool
+
+
 class WorkflowSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -39,6 +54,8 @@ class WorkflowSummary(BaseModel):
     published_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+    # 未发布时为空；发布后由后端在列表/详情里一次查询补齐
+    app: Optional[WorkflowAppBrief] = None
 
 
 class WorkflowDetail(WorkflowSummary):

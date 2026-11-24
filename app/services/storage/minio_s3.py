@@ -10,9 +10,13 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Optional
+from uuid import uuid4
 
 from app.core.config import settings
 from app.services.storage.base import (
@@ -26,6 +30,75 @@ log = logging.getLogger(__name__)
 
 # MinIO 单次 get_object 的区间上限（S3 单请求 5GB 限制内取安全值）
 _RANGE_CHUNK = 8 * 1024 * 1024
+
+# 同一对象会被 API（预览/下载）与 Celery（解析）同时取用，必须跨进程串行。
+# 锁等待上限按大文件下载留足余量；超时说明对端异常占锁，给可读错误而不是继续抢文件。
+_DOWNLOAD_LOCK_TIMEOUT = 300.0
+_LOCK_POLL_INTERVAL = 0.05
+
+
+class _DownloadLockTimeout(RuntimeError):
+    """等待同 key 下载锁超时（不是 MinIO 本身失败）。"""
+
+
+def _cache_ready(path: Path) -> bool:
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _lock_handle(handle, *, timeout: float) -> None:
+    """对已打开的锁文件加跨进程独占锁（非阻塞轮询，超时抛 _DownloadLockTimeout）。"""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if time.monotonic() >= deadline:
+                raise _DownloadLockTimeout(
+                    f"等待下载锁超过 {timeout:.0f} 秒"
+                ) from exc
+            time.sleep(_LOCK_POLL_INTERVAL)
+
+
+def _unlock_handle(handle) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:  # 解锁失败不影响结果，关闭句柄时系统会释放
+        pass
+
+
+@contextmanager
+def _exclusive_download_lock(lock_path: Path):
+    """按缓存路径加跨进程锁；锁文件长期保留，删掉会引入新的竞态。"""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(lock_path, "a+b")
+    try:
+        _lock_handle(handle, timeout=_DOWNLOAD_LOCK_TIMEOUT)
+        try:
+            yield
+        finally:
+            _unlock_handle(handle)
+    finally:
+        handle.close()
 
 
 class MinioStorage(BaseStorage):
@@ -149,18 +222,37 @@ class MinioStorage(BaseStorage):
             raise StorageError(f"MinIO 读取失败（{key}）：{exc}") from exc
 
     def download_to(self, key: str, dest: Path) -> Path:
-        """下载到缓存目录（存在即复用），返回本地路径供解析管线使用。"""
+        """下载到缓存目录（存在即复用），返回本地路径供解析管线使用。
+
+        API 与 Celery 会并发取同一个对象：按 key 加跨进程锁串行下载，
+        临时文件每次唯一、完成后原子替换。否则两边会抢同一个 `.part`，
+        Windows 上重命名时直接 `WinError 32`（文件被另一进程占用）。
+        """
         cached = self._cache_path(key)
-        if cached.is_file() and cached.stat().st_size > 0:
+        if _cache_ready(cached):
             return cached
         cached.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cached.with_suffix(cached.suffix + ".part")
+        lock_path = cached.with_name(cached.name + ".lock")
         try:
-            self._client.fget_object(self.bucket, key, str(tmp))
-            tmp.replace(cached)
-            return cached
+            with _exclusive_download_lock(lock_path):
+                # 等锁期间对端可能已经下载完成，命中缓存就不再重复拉取
+                if _cache_ready(cached):
+                    return cached
+                tmp = cached.parent / f".{cached.name}.{uuid4().hex}.part"
+                try:
+                    self._client.fget_object(self.bucket, key, str(tmp))
+                    os.replace(tmp, cached)
+                    return cached
+                finally:
+                    # 只清自己这次的临时文件；成功替换后它已不存在
+                    tmp.unlink(missing_ok=True)
+        except _DownloadLockTimeout as exc:
+            raise StorageError(
+                f"MinIO 下载等待超时（{key}）：另一个进程正在下载同一对象，请稍后重试"
+            ) from exc
+        except StorageError:
+            raise
         except Exception as exc:  # noqa: BLE001
-            tmp.unlink(missing_ok=True)
             raise StorageError(f"MinIO 下载失败（{key}）：{exc}") from exc
 
     def delete(self, key: str) -> bool:

@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 _CLIENT_ID_PATTERN = r"^[A-Za-z0-9_-]{8,64}$"
 
@@ -58,6 +58,8 @@ class RagMessagePage(BaseModel):
 class RagStreamRequest(BaseModel):
     """发送一条 RAG 消息。conversation_id 为空时按 client_conversation_id 创建会话。"""
 
+    model_config = ConfigDict(protected_namespaces=())
+
     conversation_id: Optional[int] = Field(default=None, ge=1)
     client_conversation_id: Optional[str] = Field(
         default=None,
@@ -75,6 +77,9 @@ class RagStreamRequest(BaseModel):
         pattern=_CLIENT_ID_PATTERN, description="用户消息幂等键，由前端生成"
     )
     top_k: Optional[int] = Field(default=None, ge=1, le=20, description="检索条数")
+    model_id: Optional[int] = Field(
+        default=None, ge=1, description="指定模型中心的大语言模型；为空用默认记录"
+    )
 
     @field_validator("query")
     @classmethod
