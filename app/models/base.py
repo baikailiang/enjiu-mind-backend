@@ -30,6 +30,7 @@ from app.models.knowledge_folder import KnowledgeFolder  # noqa: F401
 from app.models.knowledge_category import KnowledgeCategory  # noqa: F401
 from app.models.knowledge_plaza import (  # noqa: F401
     KnowledgePlazaAudit,
+    KnowledgePlazaAuthorFollow,
     KnowledgePlazaComment,
     KnowledgePlazaDocStat,
     KnowledgePlazaEntry,
@@ -64,6 +65,15 @@ from app.models.kg_ontology import (  # noqa: F401
 from app.models.mcp import McpServer, RegisteredTool  # noqa: F401
 from app.models.skill_pack import SkillPack, SkillPackFile, SkillPackImport  # noqa: F401
 from app.models.plugin_market import PluginCatalogSnapshot, PluginInstallation  # noqa: F401
+from app.models.desktop_connector import DesktopConnectorBinding, DesktopConnectorAttempt  # noqa: F401
+from app.models.expert_market import (  # noqa: F401
+    ExpertMarketEntitlement,
+    ExpertMarketInstall,
+    ExpertMarketItem,
+    ExpertMarketRecommendation,
+    ExpertMarketVersion,
+    ExpertShareCode,
+)
 from app.models.security_policy import SecurityPolicy, SecurityPolicyAudit  # noqa: F401
 from app.models.rag_chat import RagConversation, RagMessage  # noqa: F401
 from app.models.workflow_input_asset import WfInputAsset  # noqa: F401

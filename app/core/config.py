@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     APP_ROLE: str = "all"
 
     # 安全 / JWT
+    DESKTOP_GITHUB_CLIENT_ID: str = ""
+    DESKTOP_GITHUB_CLIENT_SECRET: str = ""
+    DESKTOP_GITHUB_CALLBACK_URL: str = ""
+    DESKTOP_GITHUB_DISABLED_TENANTS: str = ""
+
     SECRET_KEY: str = _DEFAULT_SECRET_KEY
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 默认 1 天

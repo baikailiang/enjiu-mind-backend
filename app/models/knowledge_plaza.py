@@ -43,6 +43,11 @@ class KnowledgePlazaEntry(Base):
     )
     summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
     tags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    desktop_kind: Mapped[Optional[str]] = mapped_column(String(16))
+    desktop_course: Mapped[Optional[str]] = mapped_column(String(128))
+    desktop_about: Mapped[Optional[str]] = mapped_column(Text)
+    desktop_quote_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    publication_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     cover_storage_key: Mapped[Optional[str]] = mapped_column(
         String(512), nullable=True, comment="广场封面 MinIO key"
     )
@@ -66,6 +71,15 @@ class KnowledgePlazaEntry(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
     )
+
+
+class KnowledgePlazaAuthorFollow(Base):
+    __tablename__ = "knowledge_plaza_author_follows"
+    __table_args__ = (Index("ix_plaza_author_followers", "tenant_id", "author_id"),)
+
+    tenant_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    author_id: Mapped[int] = mapped_column(Integer, primary_key=True)
 
 
 class KnowledgePlazaFollow(Base):

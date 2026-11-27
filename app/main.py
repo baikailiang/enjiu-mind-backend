@@ -118,6 +118,17 @@ if _APP_ROLE in {"all", "admin"}:
 if _APP_ROLE in {"all", "runtime"}:
     app.include_router(runtime_router, prefix=settings.APP_API_PREFIX)
 
+    class _OAuthCallbackAccessLog(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            args = record.args
+            if isinstance(args, tuple) and len(args) > 2 and isinstance(args[2], str):
+                path, separator, _ = args[2].partition("?")
+                if separator and path == settings.APP_API_PREFIX + "/desktop-connectors/github/callback":
+                    record.args = (*args[:2], path, *args[3:])
+            return True
+
+    logging.getLogger("uvicorn.access").addFilter(_OAuthCallbackAccessLog())
+
 # MaxKB 兼容适配层（独立根路径 /chat/api）：对外调用入口，归运行面
 if _APP_ROLE in {"all", "runtime"}:
     app.include_router(maxkb_compat.router)
