@@ -20,7 +20,7 @@ from app.api.v1.endpoints import (
     chat, org, kgraph, global_kgraph, mcp, skill_packs, agent_tools, agent_chat,
     agent_engine_admin, agent_tasks, agent_task_admin, agent_task_tools, memories,
     agent_definitions, plugins, security, desktop_connectors, desktop_plaza,
-    expert_market,
+    expert_market, skill_market, connector_market,
 )
 
 # ============================================================
@@ -75,6 +75,10 @@ admin_router.include_router(desktop_connectors.router)
 admin_router.include_router(desktop_plaza.router)
 # 专家市场：全新独立域（不复用技能包/广场/智能体定义）；目录全员可读，发布/下架管理员
 admin_router.include_router(expert_market.router)
+# 技能市场：SKILL.md 技能包独立域（不复用业务技能包）；目录全员可读，发布管理员
+admin_router.include_router(skill_market.router)
+# 通用连接器市场：任意 MCP 连接器目录 + OAuth broker；目录全员可读，发布管理员
+admin_router.include_router(connector_market.router)
 # 安全中心 P0：只读总览、引擎健康、智能体风险、待审批
 admin_router.include_router(security.router)
 
@@ -89,6 +93,8 @@ runtime_router.include_router(workflow_app_assets.router)
 # 渠道平台回调：靠平台验签 + 渠道 ID + 幂等键保护，不挂登录依赖。
 runtime_router.include_router(channel_webhooks.router)
 runtime_router.include_router(desktop_connectors.callback_router)
+# 连接器 OAuth 回跳：无登录态，靠 state + PKCE 单次性保护
+runtime_router.include_router(connector_market.callback_router)
 
 # 兼容入口：既有代码（含测试）仍然按 api_router 引入，等价于全量挂载
 api_router = APIRouter()

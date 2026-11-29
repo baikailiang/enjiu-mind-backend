@@ -74,6 +74,18 @@ from app.models.expert_market import (  # noqa: F401
     ExpertMarketVersion,
     ExpertShareCode,
 )
+from app.models.skill_market import (  # noqa: F401
+    SkillMarketInstall,
+    SkillMarketItem,
+    SkillMarketVersion,
+)
+from app.models.connector_market import (  # noqa: F401
+    ConnectorMarketInstall,
+    ConnectorMarketItem,
+    ConnectorMarketVersion,
+    ConnectorOAuthAttempt,
+    ConnectorOAuthBinding,
+)
 from app.models.security_policy import SecurityPolicy, SecurityPolicyAudit  # noqa: F401
 from app.models.rag_chat import RagConversation, RagMessage  # noqa: F401
 from app.models.workflow_input_asset import WfInputAsset  # noqa: F401

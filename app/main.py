@@ -123,7 +123,10 @@ if _APP_ROLE in {"all", "runtime"}:
             args = record.args
             if isinstance(args, tuple) and len(args) > 2 and isinstance(args[2], str):
                 path, separator, _ = args[2].partition("?")
-                if separator and path == settings.APP_API_PREFIX + "/desktop-connectors/github/callback":
+                if separator and path in {
+                    settings.APP_API_PREFIX + "/desktop-connectors/github/callback",
+                    settings.APP_API_PREFIX + "/connector-market/oauth/callback",
+                }:
                     record.args = (*args[:2], path, *args[3:])
             return True
 

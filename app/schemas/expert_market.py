@@ -59,6 +59,10 @@ class ExpertMarketListOut(BaseModel):
     page_size: int
 
 
+class ExpertMarketAuthorizeIn(BaseModel):
+    device_id: str = Field(default="", max_length=64)
+
+
 class ExpertMarketAuthorizeOut(BaseModel):
     bundle: str
     resource_id: str = ""

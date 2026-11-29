@@ -17,6 +17,7 @@ from app.api.deps import OrgAdminDep, PermissionDep, get_db
 from app.schemas.expert_market import (
     ExpertEntitlementIn,
     ExpertEntitlementListOut,
+    ExpertMarketAuthorizeIn,
     ExpertMarketAuthorizeOut,
     ExpertMarketDetailOut,
     ExpertMarketInstallOut,
@@ -106,9 +107,16 @@ def item_detail(bundle: str, db: Db, ctx: PermissionDep) -> ExpertMarketDetailOu
 
 @router.post("/items/{bundle}/authorize", response_model=ExpertMarketAuthorizeOut,
              summary="召唤授权检查")
-def authorize(bundle: str, db: Db, ctx: PermissionDep) -> ExpertMarketAuthorizeOut:
+def authorize(
+    bundle: str,
+    db: Db,
+    ctx: PermissionDep,
+    body: ExpertMarketAuthorizeIn | None = None,
+) -> ExpertMarketAuthorizeOut:
     try:
-        return ExpertMarketAuthorizeOut(**svc.authorize(db, ctx, _bundle(bundle)))
+        return ExpertMarketAuthorizeOut(**svc.authorize(
+            db, ctx, _bundle(bundle), body.device_id if body else ""
+        ))
     except ExpertMarketError as exc:
         raise _http(exc) from exc
 

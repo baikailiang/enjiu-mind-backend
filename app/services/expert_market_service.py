@@ -415,6 +415,7 @@ def authorize(
     db: Session,
     ctx: PermissionContext,
     bundle: str,
+    device_id: str = "",
 ) -> dict[str, Any]:
     item = _get_item(db, ctx, bundle, include_disabled=True)
     kind = _access_kind(item)
@@ -422,8 +423,21 @@ def authorize(
     reason = ""
     expires_at = _now() + timedelta(minutes=10)
     if item.status != ITEM_STATUS_PUBLISHED:
-        # 已安装的实例继续可用；新安装走详情/下载，仍被下架状态挡住。
-        allowed, reason = True, "专家已下架，仅限已安装用户使用"
+        # 已下架：只有上报过安装且未卸载的设备/用户可以继续使用。
+        device = (device_id or "").strip()[:64]
+        stmt = select(ExpertMarketInstall.id).where(
+            ExpertMarketInstall.tenant_id == ctx.tenant_id,
+            ExpertMarketInstall.user_id == ctx.user_id,
+            ExpertMarketInstall.item_id == item.id,
+            ExpertMarketInstall.status == "installed",
+        )
+        if device:
+            stmt = stmt.where(ExpertMarketInstall.device_id == device)
+        installed = db.scalars(stmt.limit(1)).first() is not None
+        allowed = installed
+        reason = "" if installed else "专家已下架，仅限已安装用户使用"
+        if not installed:
+            expires_at = _now() + timedelta(minutes=5)
     elif kind in (ACCESS_FREE, ACCESS_TENANT) or ctx.is_superuser:
         allowed = True
     else:

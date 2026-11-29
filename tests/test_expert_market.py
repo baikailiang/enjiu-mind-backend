@@ -214,6 +214,48 @@ def test_tenant_isolation_and_disable(fixture):
     assert client.get("bundles/demo-expert/download").status_code == 404
 
 
+def test_delisted_expert_authorize_requires_installed_device(fixture):
+    client, _ = fixture
+    assert publish(client).status_code == 201
+    assert client.post("items/demo-expert/disable").status_code == 200
+    member = {"x-test-user": "2", "x-test-tenant": "1"}
+
+    denied = client.post("items/demo-expert/authorize", json={}, headers=member).json()
+    assert denied["allowed"] is False
+    assert "已下架" in denied["reason"]
+
+    installed = client.post(
+        "items/demo-expert/install-report",
+        json={"version": "1.0.0", "device_id": "dev-1"},
+        headers=member,
+    )
+    assert installed.json()["status"] == "installed"
+    assert client.post(
+        "items/demo-expert/authorize", json={"device_id": "dev-1"}, headers=member
+    ).json()["allowed"] is True
+    assert client.post(
+        "items/demo-expert/authorize", json={"device_id": "dev-2"}, headers=member
+    ).json()["allowed"] is False
+    # 不传设备时按用户级判断，任意设备安装过即可
+    assert client.post(
+        "items/demo-expert/authorize", json={}, headers=member
+    ).json()["allowed"] is True
+
+    assert client.post(
+        "items/demo-expert/install-report",
+        json={"version": "1.0.0", "device_id": "dev-1", "uninstall": True},
+        headers=member,
+    ).json()["status"] == "uninstalled"
+    assert client.post(
+        "items/demo-expert/authorize", json={"device_id": "dev-1"}, headers=member
+    ).json()["allowed"] is False
+
+    other = {"x-test-user": "3", "x-test-tenant": "2"}
+    assert client.post(
+        "items/demo-expert/authorize", json={}, headers=other
+    ).status_code == 404
+
+
 def test_public_visibility_requires_superuser(fixture):
     client, _ = fixture
     denied = publish(client, make_package(bundle="public-expert"), visibility="public", superuser=False)
