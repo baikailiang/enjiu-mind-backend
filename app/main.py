@@ -35,8 +35,9 @@ async def lifespan(app: FastAPI):
     task_service = None
     reconcile_task: asyncio.Task | None = None
     watchdog_task: asyncio.Task | None = None
+    collab_task: asyncio.Task | None = None
     if settings.AGENT_TASK_ENABLED:
-        from app.services import agent_task_service
+        from app.services import agent_task_service, collab_service
 
         task_service = agent_task_service
         # 启动时全量对账一次：收掉引擎已结束但 DB 还停在 running 的任务
@@ -47,17 +48,17 @@ async def lifespan(app: FastAPI):
         watchdog_task = asyncio.create_task(
             agent_task_service.reclaim_stale_tasks_loop()
         )
-    yield
-    for task in (watchdog_task, reconcile_task):
-        if task is not None:
+        collab_task = asyncio.create_task(collab_service.dispatch_loop())
+    try:
+        yield
+    finally:
+        tasks = [task for task in (collab_task, watchdog_task, reconcile_task) if task is not None]
+        for task in tasks:
             task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-    if task_service is not None:
-        # 下线时主动释放租约，让其他 worker 立即接管在跑任务
-        await task_service.shutdown_watchers()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if task_service is not None:
+            # 下线时主动释放租约，让其他 worker 立即接管在跑任务
+            await task_service.shutdown_watchers()
 
 
 app = FastAPI(
@@ -124,7 +125,6 @@ if _APP_ROLE in {"all", "runtime"}:
             if isinstance(args, tuple) and len(args) > 2 and isinstance(args[2], str):
                 path, separator, _ = args[2].partition("?")
                 if separator and path in {
-                    settings.APP_API_PREFIX + "/desktop-connectors/github/callback",
                     settings.APP_API_PREFIX + "/connector-market/oauth/callback",
                 }:
                     record.args = (*args[:2], path, *args[3:])

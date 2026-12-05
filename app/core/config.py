@@ -43,10 +43,6 @@ class Settings(BaseSettings):
     APP_ROLE: str = "all"
 
     # 安全 / JWT
-    DESKTOP_GITHUB_CLIENT_ID: str = ""
-    DESKTOP_GITHUB_CLIENT_SECRET: str = ""
-    DESKTOP_GITHUB_CALLBACK_URL: str = ""
-    DESKTOP_GITHUB_DISABLED_TENANTS: str = ""
 
     SECRET_KEY: str = _DEFAULT_SECRET_KEY
     JWT_ALGORITHM: str = "HS256"
@@ -639,6 +635,12 @@ class Settings(BaseSettings):
     AGENT_TASK_ENABLED: bool = False
     AGENT_TASK_ENGINE_URL: str = ""      # 例如 http://127.0.0.1:9002
     AGENT_TASK_ENGINE_TOKEN: str = ""
+    COLLAB_REPO_RUNNER_IMAGE: str = ""
+    COLLAB_REPO_MODEL_URL: str = ""
+    COLLAB_REPO_MODEL_NAME: str = ""
+    COLLAB_REPO_MODEL_TOKEN: str = ""
+    COLLAB_REPO_GITHUB_APP_ID: str = ""
+    COLLAB_REPO_GITHUB_APP_KEY_FILE: str = ""
     AGENT_TASK_AGENT_ID: str = "task-agent"
     # 独立 Team 引擎（与普通任务引擎隔离）；未配置时团队模式不可用。
     AGENT_TEAM_ENGINE_URL: str = ""      # 例如 http://127.0.0.1:9004

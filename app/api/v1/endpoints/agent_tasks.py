@@ -992,6 +992,7 @@ def list_agent_tasks(
         .where(
             AgentTask.tenant_id == ctx.tenant_id,
             AgentTask.user_id == ctx.user_id,
+            AgentTask.collab_thread_id.is_(None),
         )
     )
     return {

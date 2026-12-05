@@ -3,6 +3,7 @@
 """
 from app.db.base_class import Base  # noqa: F401
 from app.models.user import User  # noqa: F401
+from app.models.desktop_media import DesktopMediaJob  # noqa: F401
 from app.models.knowledge import KnowledgeBase  # noqa: F401
 from app.models.import_task import KnowledgeImportTask  # noqa: F401
 from app.models.knowledge_chunk import KnowledgeChunk  # noqa: F401
@@ -21,6 +22,8 @@ from app.models.agent_task import (  # noqa: F401
     AgentTaskAttachmentLink,
     AgentTaskEvent,
 )
+from app.models.collab import CollabHandoff, CollabMember, CollabProject, CollabProjectFile, CollabRepoJob, CollabThread  # noqa: F401
+from app.models.library_team import LibraryTeam, LibraryTeamFile, LibraryTeamFolder, LibraryTeamMember  # noqa: F401
 from app.models.agent_task_governance import (  # noqa: F401
     AgentTaskAuditLog,
     AgentTaskQuotaPolicy,

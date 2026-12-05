@@ -1,6 +1,6 @@
 """通用连接器市场服务：MCP 连接器包的目录、发布、下载与安装遥测。
 
-与 `desktop_connectors`（GitHub 专用代理）和技能市场完全隔离：独立表、
+连接器市场使用独立的表、
 独立存储前缀（`connector-market/`）、独立 API。连接器包本体是 ZIP，根目录
 必须含 `plugin.json` + `mcp.json`；服务端**只做结构与路径校验、原样存储**，
 不执行包内任何脚本。
@@ -614,6 +614,17 @@ def _parse_package(
     ai = extensions.get("ai.enjiu")
     if not isinstance(ai, dict):
         _fail("CONNECTOR_PACKAGE_BAD_MANIFEST", "plugin.json 缺少 extensions.ai.enjiu")
+
+    allowed_tools = ai.get("allowedTools")
+    if "allowedTools" in ai and (
+        not isinstance(allowed_tools, list)
+        or not 1 <= len(allowed_tools) <= 50
+        or any(not isinstance(tool, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", tool)
+               for tool in allowed_tools)
+    ):
+        _fail("CONNECTOR_PACKAGE_BAD_MANIFEST", "连接器工具白名单无效")
+    if ai.get("scheduledReadOnly") is True and not allowed_tools:
+        _fail("CONNECTOR_PACKAGE_BAD_MANIFEST", "定时连接器必须声明只读工具白名单")
 
     name = _manifest_text(plugin, "name", 120)
     slug = (slug_override or name).strip()

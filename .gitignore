@@ -55,3 +55,12 @@ deploy/nginx/certs/
 deploy/sandbox/sandbox.toml
 deploy/mem0/config.yaml
 deploy/offline-bundle/
+
+# 本地 TLS 证书与私钥（严禁提交）
+.certs/
+
+# 本地解析缓存与日志
+.cache/
+
+# WorkBuddy 工作数据
+.workbuddy/

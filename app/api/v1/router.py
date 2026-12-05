@@ -19,8 +19,8 @@ from app.api.v1.endpoints import (
     channel_webhooks,
     chat, org, kgraph, global_kgraph, mcp, skill_packs, agent_tools, agent_chat,
     agent_engine_admin, agent_tasks, agent_task_admin, agent_task_tools, memories,
-    agent_definitions, plugins, security, desktop_connectors, desktop_plaza,
-    expert_market, skill_market, connector_market,
+    agent_definitions, plugins, security, desktop_plaza, desktop_media,
+    expert_market, skill_market, connector_market, collab, library_team,
 )
 
 # ============================================================
@@ -57,6 +57,8 @@ admin_router.include_router(agent_chat.router)
 admin_router.include_router(memories.router)
 # 通用智能体任务：输入目标 → task-agent 执行 → SSE 计划/工具/回答
 admin_router.include_router(agent_tasks.router)
+admin_router.include_router(collab.router)
+admin_router.include_router(library_team.router)
 admin_router.include_router(agent_definitions.router)
 # 平台超管维护租户级 agent-engine 实例映射
 admin_router.include_router(agent_engine_admin.router)
@@ -71,8 +73,8 @@ admin_router.include_router(mcp.router)
 admin_router.include_router(skill_packs.router)
 # 插件市场：目录全员可读，安装/卸载仅管理员（共用引擎收缩到平台超管）
 admin_router.include_router(plugins.router)
-admin_router.include_router(desktop_connectors.router)
 admin_router.include_router(desktop_plaza.router)
+admin_router.include_router(desktop_media.router)
 # 专家市场：全新独立域（不复用技能包/广场/智能体定义）；目录全员可读，发布/下架管理员
 admin_router.include_router(expert_market.router)
 # 技能市场：SKILL.md 技能包独立域（不复用业务技能包）；目录全员可读，发布管理员
@@ -92,7 +94,6 @@ runtime_router.include_router(workflow_app_public.router)
 runtime_router.include_router(workflow_app_assets.router)
 # 渠道平台回调：靠平台验签 + 渠道 ID + 幂等键保护，不挂登录依赖。
 runtime_router.include_router(channel_webhooks.router)
-runtime_router.include_router(desktop_connectors.callback_router)
 # 连接器 OAuth 回跳：无登录态，靠 state + PKCE 单次性保护
 runtime_router.include_router(connector_market.callback_router)
 

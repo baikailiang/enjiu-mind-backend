@@ -181,6 +181,7 @@ def create_task(
         existing = db.scalar(
             select(AgentTask).where(
                 AgentTask.user_id == user_id,
+                AgentTask.collab_thread_id.is_(None),
                 AgentTask.client_request_id == client_request_id,
             )
         )
@@ -216,6 +217,7 @@ def create_task(
             existing = db.scalar(
                 select(AgentTask).where(
                     AgentTask.user_id == user_id,
+                    AgentTask.collab_thread_id.is_(None),
                     AgentTask.client_request_id == client_request_id,
                 )
             )
@@ -238,6 +240,7 @@ def get_by_client_request_id(
     return db.scalar(
         select(AgentTask).where(
             AgentTask.user_id == user_id,
+            AgentTask.collab_thread_id.is_(None),
             AgentTask.client_request_id == client_request_id,
         )
     )
@@ -251,6 +254,7 @@ def get_owned(
             AgentTask.id == task_id,
             AgentTask.tenant_id == tenant_id,
             AgentTask.user_id == user_id,
+            AgentTask.collab_thread_id.is_(None),
         )
     )
 
@@ -264,6 +268,7 @@ def list_owned(
             .where(
                 AgentTask.tenant_id == tenant_id,
                 AgentTask.user_id == user_id,
+                AgentTask.collab_thread_id.is_(None),
             )
             .order_by(AgentTask.updated_at.desc(), AgentTask.id.desc())
             .limit(limit)
@@ -1881,6 +1886,7 @@ async def _consume_run_events(
     warnings: list[str] = []
     assumptions: list[str] = []
     terminal = False
+    seq = after
     delta_parts: list[str] = []
     last_flush = time.monotonic()
     in_tool_batch = False
@@ -1894,6 +1900,7 @@ async def _consume_run_events(
         task_row = db.get(AgentTask, task_id)
         tenant_id = task_row.tenant_id if task_row is not None else 0
         user_id = task_row.user_id if task_row is not None else 0
+        shared = task_row is not None and task_row.collab_thread_id is not None
         if task_row is not None:
             # 恢复 watcher（重启/幂等重放）时不能把已有计划和工具清空
             plan = _loads(task_row.plan_json, [])
@@ -2618,10 +2625,10 @@ async def _consume_run_events(
                 elif event_type == "run.failed":
                     flush_delta(seq, force=True)
                     flush_pending_narration(seq)
+                    code = data.get("reason") or payload.get("reason")
                     reason = _public_error(
-                        data.get("reason")
-                        or payload.get("reason")
-                        or "智能体运行失败"
+                        "引擎重启，运行中断" if shared and code == "engine_restart"
+                        else code or "智能体运行失败"
                     )
                     persist_event("error", {"message": reason}, seq)
                     await close_with_event(
@@ -2645,7 +2652,7 @@ async def _consume_run_events(
         raise
     except Exception as exc:  # noqa: BLE001
         log.exception("任务事件消费失败：task_id=%s run_id=%s", task_id, run_id)
-        if not terminal and not lease_lost.is_set():
+        if not shared and not terminal and not lease_lost.is_set():
             with SessionLocal() as db:
                 task = db.get(AgentTask, task_id)
                 if task is not None and task.status in (
@@ -2663,7 +2670,9 @@ async def _consume_run_events(
             try:
                 async with make_client(target, timeout=10.0) as client:
                     response = await client.get(f"/v1/runs/{run_id}")
-                    if response.status_code == 200:
+                    if shared and response.status_code == 404:
+                        await close_with_event(TASK_STATUS_FAILED, output=None, error="引擎运行记录已不存在")
+                    elif response.status_code == 200:
                         row = response.json()
                         status = str(row.get("status") or "")
                         if status in ("completed", "failed", "cancelled"):
@@ -2691,6 +2700,15 @@ async def _consume_run_events(
                     run_id,
                     exc_info=True,
                 )
+
+
+def _watcher_target(db: Session, task_id: int, tenant_id: int) -> AgentEngineTarget | None:
+    task = db.get(AgentTask, task_id)
+    if task is not None and task.collab_thread_id is not None:
+        from app.services.collab_service import resolve_run_target
+
+        return resolve_run_target(db, task)
+    return agent_engine_registry.resolve_task_target(db, tenant_id)
 
 
 async def reconcile_running_tasks() -> None:
@@ -2721,7 +2739,7 @@ async def reconcile_running_tasks() -> None:
                 if not acquire_watcher_lease(db, task_id):
                     continue
             with SessionLocal() as db:
-                target = agent_engine_registry.resolve_task_target(db, tenant_id)
+                target = _watcher_target(db, task_id, tenant_id)
                 after = last_engine_seq(db, task_id, run_id)
             if target is None:
                 continue
@@ -2833,7 +2851,7 @@ async def reclaim_stale_tasks(batch_size: Optional[int] = None) -> int:
     for task_id, tenant_id, run_id in rows:
         try:
             with SessionLocal() as db:
-                target = agent_engine_registry.resolve_task_target(db, tenant_id)
+                target = _watcher_target(db, task_id, tenant_id)
                 after = last_engine_seq(db, task_id, run_id)
             if target is None:
                 continue

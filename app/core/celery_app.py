@@ -14,12 +14,14 @@ celery_app = Celery(
     backend=settings.CELERY_BACKEND,
     include=[
         "app.tasks.import_tasks",
+        "app.tasks.desktop_media_tasks",
         "app.tasks.workflow_input_tasks",
         "app.tasks.topic_tasks",
     ],
 )
 
 celery_app.conf.beat_schedule = {
+    "cleanup-expired-desktop-media": {"task": "desktop_media.cleanup", "schedule": 1800.0},
     "sync-due-url-sources": {
         "task": "import_tasks.sync_due_url_sources",
         "schedule": 60.0,
@@ -81,6 +83,7 @@ celery_app.conf.update(
         ),
     ),
     task_routes={
+        "desktop_media.process": {"queue": settings.CELERY_IMPORT_QUEUE},
         "import_tasks.run_import_task": {"queue": settings.CELERY_IMPORT_QUEUE},
         "import_tasks.run_reindex_task": {"queue": settings.CELERY_IMPORT_QUEUE},
         "import_tasks.run_url_source": {"queue": settings.CELERY_IMPORT_QUEUE},

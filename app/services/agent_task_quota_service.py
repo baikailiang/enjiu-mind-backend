@@ -149,13 +149,14 @@ def _locked_usage_row(
             user_id=user_id,
             usage_date=usage_date,
         )
-        db.add(row)
         try:
-            db.flush()
+            with db.begin_nested():
+                db.add(row)
+                db.flush()
             return row
         except IntegrityError:
-            # 并发首建：另一个请求刚插入，回滚后重查并加锁
-            db.rollback()
+            # 并发首建仅回滚保存点，保留调用方已有的事务和行锁。
+            continue
     raise RuntimeError("无法创建任务用量记录")
 
 
@@ -172,7 +173,9 @@ def _active_runs(db: Session, *, tenant_id: int, user_id: int) -> int:
     return int(value or 0)
 
 
-def admit_run(db: Session, *, tenant_id: int, user_id: int) -> QuotaPolicy:
+def admit_run(
+    db: Session, *, tenant_id: int, user_id: int, commit: bool = True
+) -> QuotaPolicy:
     """创建/重试任务前的原子准入；超限抛 AgentTaskQuotaExceeded。"""
     if not settings.AGENT_TASK_QUOTA_ENABLED:
         return _env_policy()
@@ -236,7 +239,8 @@ def admit_run(db: Session, *, tenant_id: int, user_id: int) -> QuotaPolicy:
 
     row.runs_started += 1
     row.minute_count += 1
-    db.commit()
+    if commit:
+        db.commit()
     return policy
 
 

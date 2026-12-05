@@ -14,6 +14,8 @@ advanced.speakerId，取法见 `options_from_config`：
 - 精度档位决定装哪个 ASR 模型（标准 = FUNASR_MODEL，高级 = FUNASR_MODEL_ADVANCED）；
 - 说话人识别决定要不要挂 FUNASR_SPK_MODEL，以及正文行首要不要标说话人。
 """
+from __future__ import annotations
+
 from app.services import model_env
 
 # 必须在 import funasr 之前：模型经 ModelScope / HuggingFace 下载，
@@ -25,9 +27,10 @@ import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
-from funasr import AutoModel
+if TYPE_CHECKING:
+    from funasr import AutoModel
 
 from app.core.config import settings
 from app.services import ffmpeg_tool
@@ -188,6 +191,8 @@ def _get_model(asr_model: str, spk_model: str) -> AutoModel:
         # 挂上声纹模型后，FunASR 会在 sentence_info 的每一句里带上 spk 编号
         kwargs["spk_model"] = spk_model
 
+    from funasr import AutoModel
+
     model = AutoModel(**kwargs)
     _models[key] = model
     return model
@@ -298,7 +303,7 @@ def _generate(wav_path: Path, asr_model: str, spk_model: str) -> dict:
 
 
 def transcribe(
-    source_path: Path, options: Optional[AsrOptions] = None
+    source_path: Path, options: Optional[AsrOptions] = None, *, input_format: str | None = None
 ) -> Transcript:
     """转写一个音视频文件，返回（句子片段 + 汇总信息）。
 
@@ -311,7 +316,7 @@ def transcribe(
 
     # 转出来的 WAV 只是喂模型的中间产物，不进任务输出目录，用完即删
     with tempfile.TemporaryDirectory(prefix="enjiu_asr_") as tmp_dir:
-        wav_path = ffmpeg_tool.extract_audio(source_path, Path(tmp_dir) / "audio.wav")
+        wav_path = ffmpeg_tool.extract_audio(source_path, Path(tmp_dir) / "audio.wav", input_format=input_format)
         try:
             result = _generate(wav_path, asr_model, spk_model)
         except Exception:  # noqa: BLE001 - 高级档模型不可用不该让整个导入失败

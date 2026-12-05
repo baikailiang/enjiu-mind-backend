@@ -107,6 +107,7 @@ def _scope(
         task is None
         or task.tenant_id != tenant_id
         or task.user_id != user_id
+        or task.collab_thread_id is not None
     ):
         raise HTTPException(status_code=404, detail="任务不存在")
     return TaskToolScope(db=db, ctx=ctx, task=task, run_id=run_id or "unknown",

@@ -3,6 +3,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import subprocess
+import sys
+from pathlib import Path
 import threading
 import zipfile
 from datetime import timedelta
@@ -303,6 +306,27 @@ def login(client, slug: str = "demo-connector"):
 
 
 # ── 目录 / 发布 / 下载 ─────────────────────────────────────────────────────
+
+
+def test_github_package_uses_standard_market(fixture, tmp_path):
+    client, _ = fixture
+    script = Path(__file__).resolve().parents[1] / "scripts" / "build_github_connector.py"
+    output = tmp_path / "github.zip"
+    subprocess.run([sys.executable, str(script), str(output)], check=True)
+    data = output.read_bytes()
+    created = publish(client, data)
+    assert created.status_code == 201, created.text
+    assert client.get("", params={"q": "GitHub"}).json()["items"][0]["slug"] == "github"
+    detail = client.get("items/github").json()
+    assert detail["versions"][0]["auth"]["type"] == "api-key"
+    assert detail["versions"][0]["mcp_url"] == "https://api.githubcopilot.com/mcp/x/repos/readonly"
+    downloaded = client.get("bundles/github/download", params={"version": "1.0.0"})
+    assert downloaded.content == data
+    with zipfile.ZipFile(io.BytesIO(downloaded.content)) as package:
+        plugin = json.loads(package.read("plugin.json"))["extensions"]["ai.enjiu"]
+        assert plugin["scheduledReadOnly"] is True
+        assert plugin["allowedTools"] == ["search_repositories", "get_file_contents"]
+    assert oauth._tokens({"access_token": "fixture"}, fallback_scopes=[])["expires_at"] is None
 
 
 def test_publish_list_detail_download_and_config(fixture):

@@ -63,7 +63,12 @@ def run(args: list[str], *, what: str) -> None:
         )
 
 
-def extract_audio(source_path: Path, wav_path: Path) -> Path:
+def input_args(path: Path, input_format: str | None = None) -> list[str]:
+    options = ["-protocol_whitelist", "file,pipe", "-f", input_format] if input_format else []
+    return [*options, "-i", str(path)]
+
+
+def extract_audio(source_path: Path, wav_path: Path, *, input_format: str | None = None) -> Path:
     """把任意音视频容器的音轨转成 16kHz 单声道 WAV。
 
     FunASR 自己也能读 mp3 / m4a 这些容器，但它的读取是三级兜底（见 funasr
@@ -76,8 +81,7 @@ def extract_audio(source_path: Path, wav_path: Path) -> Path:
     wav_path.parent.mkdir(parents=True, exist_ok=True)
     run(
         [
-            "-i",
-            str(source_path),
+            *input_args(source_path, input_format),
             # 只要音频流，丢掉视频和字幕
             "-vn",
             "-sn",

@@ -126,9 +126,10 @@ def options_from_config(config: dict) -> VideoOptions:
     )
 
 
-def probe(source_path: Path) -> VideoInfo:
+def probe(source_path: Path, *, input_format: str | None = None) -> VideoInfo:
     """读容器信息。文件损坏或不是媒体文件时抛异常，由上层落到任务失败原因里。"""
-    with av.open(str(source_path)) as container:
+    options = {"protocol_whitelist": "file,pipe"} if input_format else None
+    with av.open(str(source_path), format=input_format, options=options) as container:
         duration = (
             container.duration / av.time_base if container.duration is not None else None
         )
@@ -167,7 +168,9 @@ def _frame_filter(interval: int) -> str:
     return ",".join(parts)
 
 
-def extract_frames(source_path: Path, frame_dir: Path, interval: int) -> list[Path]:
+def extract_frames(
+    source_path: Path, frame_dir: Path, interval: int, *, input_format: str | None = None,
+) -> list[Path]:
     """用 FFmpeg 每 interval 秒抽一帧存成 JPEG，返回按时间顺序排好的路径。"""
     frame_dir.mkdir(parents=True, exist_ok=True)
     log.info(
@@ -178,8 +181,7 @@ def extract_frames(source_path: Path, frame_dir: Path, interval: int) -> list[Pa
     )
     ffmpeg_tool.run(
         [
-            "-i",
-            str(source_path),
+            *ffmpeg_tool.input_args(source_path, input_format),
             "-vf",
             _frame_filter(interval),
             # 帧数上限，兜住长视频把磁盘写满

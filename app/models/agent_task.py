@@ -6,7 +6,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, Index, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -38,6 +38,10 @@ class AgentTask(Base):
         Index("ix_agent_tasks_tenant_updated", "tenant_id", "updated_at"),
         Index("ix_agent_tasks_user_updated", "user_id", "updated_at"),
         Index("ix_agent_tasks_thread_created", "thread_id", "created_at"),
+        UniqueConstraint("collab_thread_id", "turn_index", name="uq_agent_tasks_collab_turn"),
+        Index("ix_agent_tasks_collab_queue", "status", "collab_dispatch_after"),
+        Index("ix_agent_tasks_collab_stop", "collab_stop_requested", "status", "collab_dispatch_after"),
+        UniqueConstraint("collab_retry_of_id", name="uq_agent_tasks_collab_retry"),
     )
 
     id: Mapped[int] = mapped_column(
@@ -117,6 +121,13 @@ class AgentTask(Base):
     turn_index: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, comment="线程内轮次，从 0 开始"
     )
+    collab_thread_id: Mapped[Optional[str]] = mapped_column(
+        String(32), ForeignKey("collab_threads.id", name="fk_agent_tasks_collab_thread"), nullable=True
+    )
+    collab_dispatch_after: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    collab_stop_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="0")
+    collab_retry_of_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    collab_files_json: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     watcher_owner: Mapped[Optional[str]] = mapped_column(
         String(128), nullable=True, comment="持有事件消费租约的进程标识"
     )

@@ -235,13 +235,15 @@ def _tokens(payload: dict[str, Any], *, fallback_scopes: list[str]) -> dict[str,
     refresh_token = refresh.strip() if isinstance(refresh, str) else ""
 
     raw_expires = payload.get("expires_in")
-    try:
-        expires_in = int(raw_expires)
-    except (TypeError, ValueError):
-        expires_in = 3600
-    if expires_in <= 0:
-        expires_in = 3600
-    expires_in = min(expires_in, 30 * 24 * 3600)
+    expires_at = None
+    if raw_expires is not None or refresh_token:
+        try:
+            expires_in = int(raw_expires)
+        except (TypeError, ValueError):
+            expires_in = 3600
+        if expires_in <= 0:
+            expires_in = 3600
+        expires_at = _now() + timedelta(seconds=min(expires_in, 30 * 24 * 3600))
 
     scopes = payload.get("scope")
     if isinstance(scopes, str):
@@ -261,7 +263,7 @@ def _tokens(payload: dict[str, Any], *, fallback_scopes: list[str]) -> dict[str,
     return {
         "access_token": access.strip(),
         "refresh_token": refresh_token,
-        "expires_at": _now() + timedelta(seconds=expires_in),
+        "expires_at": expires_at,
         "scopes": parsed[: market.MAX_SCOPES],
         "account": account,
     }
