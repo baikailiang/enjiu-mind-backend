@@ -37,6 +37,7 @@ from app.models.skill_market import (
     SkillMarketVersion,
 )
 from app.services.permission_service import PermissionContext
+from app.services.skill_action_package import ACTION_FILE, validate_skill_actions
 from app.services.storage import get_storage
 
 #: 技能包上传上限（压缩后）
@@ -394,6 +395,12 @@ def _parse_package(
     except (zipfile.BadZipFile, zipfile.LargeZipFile, NotImplementedError,
             OSError, EOFError, RuntimeError, ValueError) as exc:
         _fail("SKILL_PACKAGE_BAD_ARCHIVE", f"技能包不是有效的 ZIP：{str(exc)[:120]}")
+
+    if ACTION_FILE in files:
+        try:
+            validate_skill_actions(files[ACTION_FILE])
+        except (ValueError, RecursionError) as exc:
+            _fail("SKILL_PACKAGE_BAD_ACTIONS", f"技能动作清单无效：{str(exc)[:120]}")
 
     raw_skill = files.get("SKILL.md")
     if raw_skill is None:

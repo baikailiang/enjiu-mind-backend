@@ -23,6 +23,7 @@ from app.models.expert_market import (
     ExpertShareCode,
 )
 from app.models.user import User
+from app.services.expert_package import ExpertPackageError, parse_expert_package
 from app.services.permission_service import PermissionContext
 from app.services.storage.local import LocalStorage
 
@@ -71,6 +72,21 @@ def make_package(
             info.size = len(content)
             archive.addfile(info, io.BytesIO(content))
     return buffer.getvalue()
+
+
+def test_expert_package_accepts_actions_only_for_packaged_skills():
+    actions = json.dumps([{
+        "id": "score", "description": "Score", "input": "number", "output": "number",
+        "script": "param($InputData) return ($InputData * 2)",
+        "cases": [{"input": 21, "expected": 42}],
+    }]).encode()
+    package = parse_expert_package(make_package(extra_files={"skills/check/actions.json": actions}))
+    assert package.bundle == "demo-expert"
+
+    with pytest.raises(ExpertPackageError, match="脚本动作必须属于专家包中的技能"):
+        parse_expert_package(make_package(extra_files={"skills/other/actions.json": actions}))
+    with pytest.raises(ExpertPackageError, match="技能动作清单无效"):
+        parse_expert_package(make_package(extra_files={"skills/check/actions.json": b"{}"}))
 
 
 @pytest.fixture

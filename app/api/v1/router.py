@@ -19,7 +19,7 @@ from app.api.v1.endpoints import (
     channel_webhooks,
     chat, org, kgraph, global_kgraph, mcp, skill_packs, agent_tools, agent_chat,
     agent_engine_admin, agent_tasks, agent_task_admin, agent_task_tools, memories,
-    agent_definitions, plugins, security, desktop_plaza, desktop_media,
+    agent_definitions, plugins, security, desktop_plaza, desktop_media, desktop_dictation,
     expert_market, skill_market, connector_market, collab, library_team,
 )
 
@@ -75,6 +75,8 @@ admin_router.include_router(skill_packs.router)
 admin_router.include_router(plugins.router)
 admin_router.include_router(desktop_plaza.router)
 admin_router.include_router(desktop_media.router)
+# 桌面端语音输入：任务发送前的短录音听写，按音频解码、只返回纯文本
+admin_router.include_router(desktop_dictation.router)
 # 专家市场：全新独立域（不复用技能包/广场/智能体定义）；目录全员可读，发布/下架管理员
 admin_router.include_router(expert_market.router)
 # 技能市场：SKILL.md 技能包独立域（不复用业务技能包）；目录全员可读，发布管理员

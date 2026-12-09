@@ -4,7 +4,8 @@
     plugin.json
     agents/<agentName>.md
     skills/<skillId>/SKILL.md
-    resources/<name>.md|txt
+    skills/<skillId>/actions.json
+    resources/<name>.md|txt|docx
 
 不执行任何包内代码；服务端只做结构、路径、大小和字段校验，运行期工具/连接器
 白名单由桌面端再次校验。
@@ -21,6 +22,8 @@ import tarfile
 from dataclasses import dataclass
 from typing import Any
 
+from app.services.skill_action_package import ACTION_FILE, validate_skill_actions
+
 MAX_ARCHIVE = 32 * 1024 * 1024
 MAX_FILES = 200
 MAX_TOTAL = 64 * 1024 * 1024
@@ -34,6 +37,7 @@ TOOL_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 RESOURCE_RE = re.compile(r"^resources/[^\\/:*?\"<>|\x00-\x1f]{1,100}\.(md|txt|docx)$")
 SKILL_FILE_RE = re.compile(r"^skills/([a-z][a-z0-9-]{1,47})/SKILL\.md$")
+ACTION_FILE_RE = re.compile(r"^skills/([a-z][a-z0-9-]{1,47})/" + re.escape(ACTION_FILE) + r"$")
 AGENT_FILE_RE = re.compile(r"^agents/([a-z][a-z0-9-]{1,47})\.md$")
 
 
@@ -263,6 +267,7 @@ def parse_expert_package(data: bytes) -> ExpertPackage:
                     name == "plugin.json"
                     or bool(AGENT_FILE_RE.fullmatch(name))
                     or bool(SKILL_FILE_RE.fullmatch(name))
+                    or bool(ACTION_FILE_RE.fullmatch(name))
                     or bool(RESOURCE_RE.fullmatch(name))
                 ):
                     _fail("PACKAGE_BAD_FILE", f"专家包包含不允许的文件：{name}")
@@ -297,6 +302,16 @@ def parse_expert_package(data: bytes) -> ExpertPackage:
         _fail("PACKAGE_BAD_PLUGIN", "plugin.json 必须是对象")
 
     bundle, semver, _ = _plugin(plugin, files)
+    for name, content in files.items():
+        match = ACTION_FILE_RE.fullmatch(name)
+        if match is None:
+            continue
+        if f"skills/{match.group(1)}/SKILL.md" not in files:
+            _fail("PACKAGE_BAD_ACTIONS", "脚本动作必须属于专家包中的技能")
+        try:
+            validate_skill_actions(content)
+        except (ValueError, RecursionError) as exc:
+            _fail("PACKAGE_BAD_ACTIONS", f"技能动作清单无效：{str(exc)[:120]}")
 
     agent_name = str(plugin["agentName"])
     prompt_parts: list[str] = []

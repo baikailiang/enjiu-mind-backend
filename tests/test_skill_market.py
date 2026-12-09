@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import zipfile
 
 import pytest
@@ -17,7 +18,7 @@ from app.db.session import get_db
 from app.models.skill_market import SkillMarketInstall, SkillMarketItem, SkillMarketVersion
 from app.models.user import User
 from app.services.permission_service import PermissionContext
-from app.services.skill_market_service import MAX_FILE, MAX_PACKAGE
+from app.services.skill_market_service import MAX_FILE, MAX_PACKAGE, SkillMarketError, _parse_package
 from app.services.storage.local import LocalStorage
 
 
@@ -144,6 +145,19 @@ def report(client, slug: str = "demo-skill", *, version: str = "1.0.0", device_i
         json={"version": version, "device_id": device_id, "uninstall": uninstall},
         headers=headers or {},
     )
+
+
+def test_market_skill_validates_actions_manifest():
+    actions = json.dumps([{
+        "id": "score", "description": "Score", "input": "number", "output": "number",
+        "script": "param($InputData) return ($InputData * 2)",
+        "cases": [{"input": 21, "expected": 42}],
+    }]).encode()
+    package = _parse_package(make_package(extra_files={"actions.json": actions}))
+    assert package.files["actions.json"] == actions
+
+    with pytest.raises(SkillMarketError, match="技能动作清单无效"):
+        _parse_package(make_package(extra_files={"actions.json": b'[{"id":"score"}]'}))
 
 
 def test_publish_list_detail_download_and_config(fixture):
