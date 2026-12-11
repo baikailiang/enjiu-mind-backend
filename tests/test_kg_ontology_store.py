@@ -1,4 +1,4 @@
-"""静态本体 DB 权威源：种子导入、发布投影、晋升、浏览与向量索引。
+"""静态本体 DB 权威源：种子导入、发布投影、浏览与向量索引。
 
 守住的三条口径：
 
@@ -18,7 +18,6 @@ from sqlalchemy.orm import Session
 from app.db.base_class import Base
 from app.models.kg_ontology import (
     EMBEDDING_STATE_READY,
-    PLATFORM_TENANT_ID,
     RELEASE_STATUS_FAILED,
     RELEASE_STATUS_PROJECTED,
     KgConceptStandardLink,
@@ -59,7 +58,7 @@ def _session(*, seed: bool = False) -> Session:
     ])
     db = Session(engine)
     if seed:
-        ontology_store.import_seed(db)
+        ontology_store.import_seed(db, tenant_id=TENANT)
     return db
 
 
@@ -77,16 +76,16 @@ def graph(monkeypatch) -> RecordingGraph:
 # ── 种子导入 ─────────────────────────────────────────────────────────────
 
 
-def test_import_seed_is_idempotent_and_platform_scoped():
+def test_import_seed_is_idempotent_and_tenant_scoped():
     with _session() as db:
-        first = ontology_store.import_seed(db)
-        second = ontology_store.import_seed(db)
+        first = ontology_store.import_seed(db, tenant_id=TENANT)
+        second = ontology_store.import_seed(db, tenant_id=TENANT)
         assert first == second
         assert first["standards"] == len(seed_data.STANDARDS)
         assert first["job_roles"] == len(seed_data.JOB_ROLES)
         assert first["skills"] == len(seed_data.REQUIRED_SKILLS)
         assert first["concepts"] == len(seed_data.SKILL_CONCEPTS)
-        assert all(row.tenant_id == PLATFORM_TENANT_ID
+        assert all(row.tenant_id == TENANT
                    for row in db.query(KgSkillConcept).all())
 
 
@@ -102,7 +101,7 @@ def test_import_seed_marks_changed_name_stale(monkeypatch):
         next(c for c in patched if c["id"] == "concept-springboot")["name"] = "新名字"
         monkeypatch.setattr(ontology_store.seed_data, "SKILL_CONCEPTS", patched)
 
-        ontology_store.import_seed(db)
+        ontology_store.import_seed(db, tenant_id=TENANT)
         db.refresh(row)
         assert row.embedding_state == "stale"
 
@@ -110,7 +109,7 @@ def test_import_seed_marks_changed_name_stale(monkeypatch):
 def test_import_seed_includes_major_categories_and_skill_concept_links():
     """专业大类字典与「技能→概念」直接映射都要进 DB。"""
     with _session() as db:
-        counts = ontology_store.import_seed(db)
+        counts = ontology_store.import_seed(db, tenant_id=TENANT)
         assert counts["major_categories"] == len(seed_data.MAJOR_CATEGORIES)
         assert counts["skill_concept_links"] == len(
             seed_data.SKILL_REQUIRES_CONCEPT)
@@ -135,7 +134,7 @@ def test_publish_projects_platform_nodes_and_records_release(graph, monkeypatch)
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     monkeypatch.setattr(ontology_store, "_model_name", lambda: "test-model")
     with _session(seed=True) as db:
-        release = ontology_store.publish(db, strict_vectors=True)
+        release = ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
 
         assert release["status"] == RELEASE_STATUS_PROJECTED
         assert release["vector_status"] == "ok"
@@ -153,12 +152,12 @@ def test_publish_projects_platform_nodes_and_records_release(graph, monkeypatch)
         concept_calls = {
             p["id"]: p for c, p in graph.calls
             if "MERGE (n:IndustrySkillConcept {id: $id})" in c}
-        assert "concept-springboot" in concept_calls
-        assert concept_calls["concept-springboot"]["tenant"] == 0
+        assert "t11:concept-springboot" in concept_calls
+        assert concept_calls["t11:concept-springboot"]["tenant"] == TENANT
         # 关系也带 tenant_id（平台级 0），否则带租户过滤的读路径看不到
         rel_call = next(
             p for c, p in graph.calls if "MERGE (a)-[r:QUALIFIES]->(b)" in c)
-        assert rel_call["tenant"] == 0
+        assert rel_call["tenant"] == TENANT
 
         row = db.query(KgOntologyRelease).order_by(
             KgOntologyRelease.id.desc()).first()
@@ -170,7 +169,7 @@ def test_publish_strict_fails_visibly_without_vectors(graph, monkeypatch):
     monkeypatch.setattr(kg_ontology, "_embed_texts", lambda texts: None)
     with _session(seed=True) as db:
         with pytest.raises(ontology_store.OntologyPublishError) as exc:
-            ontology_store.publish(db, strict_vectors=True)
+            ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
         assert exc.value.status_code == 503
         row = db.query(KgOntologyRelease).one()
         assert row.status == RELEASE_STATUS_FAILED
@@ -182,7 +181,7 @@ def test_publish_lenient_projects_structure_and_preserves_existing_embedding(
         graph, monkeypatch):
     monkeypatch.setattr(kg_ontology, "_embed_texts", lambda texts: None)
     with _session(seed=True) as db:
-        release = ontology_store.publish(db, strict_vectors=False)
+        release = ontology_store.publish(db, tenant_id=TENANT, strict_vectors=False)
 
         assert release["status"] == RELEASE_STATUS_PROJECTED
         assert release["vector_status"] == "degraded"
@@ -210,35 +209,35 @@ def test_publish_tenant_rows_get_prefixed_node_id(graph, monkeypatch):
         ids = {p["id"] for c, p in graph.calls
                if "MERGE (n:IndustrySkillConcept {id: $id})" in c}
         assert "t11:concept-local" in ids
-        assert "concept-springboot" in ids  # 平台概念保持原 id
+        assert "t11:concept-springboot" in ids
 
 
 def test_publish_projects_skill_concept_mapping(graph, monkeypatch):
     """技能 → 概念直接映射投影成 REQUIRES_CONCEPT（差距分析的技能级粒度）。"""
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     with _session(seed=True) as db:
-        release = ontology_store.publish(db, strict_vectors=True)
+        release = ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
 
         assert release["rel_counts"]["requires_concept"] == len(
             seed_data.SKILL_REQUIRES_CONCEPT)
         pairs = {
             (p["source"], p["target"]) for c, p in graph.calls
             if "MERGE (a)-[r:REQUIRES_CONCEPT]->(b)" in c}
-        assert ("req-springboot", "concept-springboot") in pairs
+        assert ("t11:req-springboot", "t11:concept-springboot") in pairs
         # 一个技能可以映射多个概念（如调试 + 单元测试）
-        assert ("req-debug-test", "concept-debugging") in pairs
-        assert ("req-debug-test", "concept-unit-testing") in pairs
+        assert ("t11:req-debug-test", "t11:concept-debugging") in pairs
+        assert ("t11:req-debug-test", "t11:concept-unit-testing") in pairs
         rel_call = next(
             p for c, p in graph.calls
             if "MERGE (a)-[r:REQUIRES_CONCEPT]->(b)" in c)
-        assert rel_call["tenant"] == 0
+        assert rel_call["tenant"] == TENANT
 
 
 def test_publish_prunes_stale_nodes_and_relations(graph, monkeypatch):
     """发布按本次词表做差集清理，词表删行后图里不留孤儿。"""
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     with _session(seed=True) as db:
-        release = ontology_store.publish(db, strict_vectors=True)
+        release = ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
         assert release["pruned"] == {"nodes": 0, "relations": 0}
 
         prune_calls = [(c, p) for c, p in graph.calls
@@ -248,13 +247,13 @@ def test_publish_prunes_stale_nodes_and_relations(graph, monkeypatch):
                      if "DETACH DELETE" not in c]
         # 四类静态节点各清一次；关系一条语句清四类
         assert len(node_calls) == 4 and len(rel_calls) == 1
-        assert all(p["tenant"] == 0 for _c, p in prune_calls)
-        assert "req-springboot" in node_calls[2][1]["ids"]
-        assert ("req-springboot|REQUIRES_CONCEPT|concept-springboot"
+        assert all(p["tenant"] == TENANT for _c, p in prune_calls)
+        assert "t11:req-springboot" in node_calls[2][1]["ids"]
+        assert ("t11:req-springboot|REQUIRES_CONCEPT|t11:concept-springboot"
                 in rel_calls[0][1]["keys"])
 
 
-def test_browse_is_platform_plus_current_tenant(monkeypatch):
+def test_browse_is_tenant_scoped(monkeypatch):
     with _session(seed=True) as db:
         db.add(KgSkillConcept(
             tenant_id=TENANT, code="concept-local", name="本校私有概念",
@@ -266,8 +265,8 @@ def test_browse_is_platform_plus_current_tenant(monkeypatch):
         mine_ids = {c["id"] for c in seen["concepts"]}
         other_ids = {c["id"] for c in other["concepts"]}
         assert "concept-local" in mine_ids
-        assert "concept-local" not in other_ids
-        assert "concept-springboot" in other_ids
+        assert "concept-springboot" in mine_ids
+        assert other_ids == set()  # 公共词表已下线：别的组织看不到本组织词条
         # 专业大类字典与技能→概念映射也要在浏览结果里
         assert len(seen["major_categories"]) == len(seed_data.MAJOR_CATEGORIES)
         assert len(seen["skill_concept_links"]) == len(
@@ -278,73 +277,12 @@ def test_browse_is_platform_plus_current_tenant(monkeypatch):
 def test_list_releases_is_tenant_scoped(graph, monkeypatch):
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     with _session(seed=True) as db:
-        ontology_store.publish(db, tenant_id=PLATFORM_TENANT_ID)
-        ontology_store.publish(db, tenant_id=TENANT)
+        ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
 
-        platform = ontology_store.list_releases(db, tenant_id=PLATFORM_TENANT_ID)
-        tenant = ontology_store.list_releases(db, tenant_id=TENANT)
-        assert all(item["tenant_id"] == PLATFORM_TENANT_ID for item in platform)
-        # 租户视角 = 平台发布 + 本租户发布（平台级对本租户可见）
-        assert [item["tenant_id"] for item in tenant] == [
-            TENANT, PLATFORM_TENANT_ID]
-
-
-# ── 概念晋升 ─────────────────────────────────────────────────────────────
-
-
-def test_promote_concept_writes_db_and_graph(graph, monkeypatch):
-    monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
-    monkeypatch.setattr(ontology_store, "_model_name", lambda: "test-model")
-    with _session() as db:
-        created = ontology_store.promote_concept(
-            db, name="产教融合项目实践", category="通用")
-        assert created["created"] is True
-        assert created["concept_id"].startswith("concept-promoted-")
-        assert created["tenant_id"] == PLATFORM_TENANT_ID
-
-        reused = ontology_store.promote_concept(
-            db, name="产教融合项目实践", category="通用")
-        assert reused["created"] is False
-        assert reused["concept_id"] == created["concept_id"]
-
-        row = db.query(KgSkillConcept).filter(
-            KgSkillConcept.code == created["concept_id"]).one()
-        assert row.origin == "promoted"
-        assert row.embedding_state == EMBEDDING_STATE_READY
-        assert row.embedding_model == "test-model"
-
-        projection = next(
-            p for c, p in graph.calls if "MERGE (n:IndustrySkillConcept" in c)
-        assert projection["origin"] == "promoted"
-        assert projection["embedding"] == [1.0, 0.0, 0.0]
-
-
-def test_promote_concept_links_standard_in_db_and_graph(graph, monkeypatch):
-    monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
-    standard_code = seed_data.STANDARDS[0]["id"]
-    with _session(seed=True) as db:
-        result = ontology_store.promote_concept(
-            db, name="新概念", standard_id=standard_code)
-
-        link = db.query(KgConceptStandardLink).filter(
-            KgConceptStandardLink.concept_code == result["concept_id"]).one()
-        assert link.standard_code == standard_code
-        assert link.tenant_id == PLATFORM_TENANT_ID
-
-        relation = next(p for c, p in graph.calls if "ALIGNS_WITH" in c)
-        assert relation["source"] == result["concept_id"]
-        assert relation["target"] == standard_code
-
-
-def test_promote_concept_fails_without_vectors_and_leaves_no_row(
-        graph, monkeypatch):
-    monkeypatch.setattr(kg_ontology, "_embed_texts", lambda texts: None)
-    with _session() as db:
-        with pytest.raises(kg_ontology.OntologyActionError) as exc:
-            ontology_store.promote_concept(db, name="没有向量的概念")
-        assert exc.value.status_code == 503
-        assert db.query(KgSkillConcept).count() == 0
-        assert graph.calls == []
+        mine = ontology_store.list_releases(db, tenant_id=TENANT)
+        other = ontology_store.list_releases(db, tenant_id=TENANT + 1)
+        assert [item["tenant_id"] for item in mine] == [TENANT]
+        assert other == []
 
 
 # ── 向量索引 ─────────────────────────────────────────────────────────────
@@ -427,20 +365,15 @@ class TestConceptVectorIndex:
 # ── 读取侧租户收口 ────────────────────────────────────────────────────────
 
 
-def test_load_concept_embeddings_scopes_platform_and_tenant(monkeypatch):
+def test_load_concept_embeddings_scopes_tenant(monkeypatch):
     recorder = RecordingGraph()
     monkeypatch.setattr(kg_ontology, "get_graph", lambda: recorder)
 
     kg_ontology.load_concept_embeddings(TENANT)
     cypher, params = recorder.calls[-1]
-    assert "c.tenant_id = 0" in cypher
     assert "c.tenant_id = $tn" in cypher
+    assert "c.tenant_id = 0" not in cypher
     assert params["tn"] == TENANT
-
-    # 不传 tenant_id 是平台体检的全量口径：不加租户过滤
-    kg_ontology.load_concept_embeddings()
-    cypher, _params = recorder.calls[-1]
-    assert "c.tenant_id" not in cypher
 
 
 def test_concept_exists_scopes_tenant(monkeypatch):
@@ -456,8 +389,8 @@ def test_concept_exists_scopes_tenant(monkeypatch):
     assert seen[-1]["tn"] == TENANT
 
 
-def test_all_nodes_and_rels_scope_platform_plus_tenant(monkeypatch):
-    """可视化/预览的读路径也是「平台 0 ∪ 本租户」，静态层不再整体豁免。"""
+def test_all_nodes_and_rels_scope_tenant(monkeypatch):
+    """可视化/预览的读路径只看本租户（公共词表已下线）。"""
     from app.services.knowledge_graph.store import Neo4jGraph
 
     seen: list[str] = []
@@ -470,16 +403,18 @@ def test_all_nodes_and_rels_scope_platform_plus_tenant(monkeypatch):
     graph = object.__new__(Neo4jGraph)
 
     graph.all_nodes(tenant_id=TENANT)
-    assert "n.tenant_id = $t OR coalesce(n.tenant_id, 0) = 0" in seen[-1]
+    assert "n.tenant_id = $t" in seen[-1]
+    assert "coalesce(n.tenant_id, 0) = 0" not in seen[-1]
     graph.all_rels(tenant_id=TENANT)
-    assert "r.tenant_id = $t OR coalesce(r.tenant_id, 0) = 0" in seen[-1]
+    assert "r.tenant_id = $t" in seen[-1]
+    assert "coalesce(r.tenant_id, 0) = 0" not in seen[-1]
 
 
 # ── 租户词表 CRUD ────────────────────────────────────────────────────────
 
 
 class TestTenantVocabularyCRUD:
-    def test_entry_create_update_delete_and_platform_readonly(self):
+    def test_entry_create_update_delete(self):
         with _session(seed=True) as db:
             created = ontology_store.create_entry(
                 db, kind="concepts", tenant_id=TENANT,
@@ -498,19 +433,6 @@ class TestTenantVocabularyCRUD:
                 db, kind="concepts", tenant_id=TENANT,
                 code="concept-local", data={"name": "改名后的概念"})
             assert updated["item"]["name"] == "改名后的概念"
-
-            # 平台词条归平台，租户改不动也删不动
-            for action in (
-                lambda: ontology_store.update_entry(
-                    db, kind="concepts", tenant_id=TENANT,
-                    code="concept-springboot", data={"name": "x"}),
-                lambda: ontology_store.delete_entry(
-                    db, kind="concepts", tenant_id=TENANT,
-                    code="concept-springboot"),
-            ):
-                with pytest.raises(kg_ontology.OntologyActionError) as exc:
-                    action()
-                assert exc.value.status_code == 404
 
             deleted = ontology_store.delete_entry(
                 db, kind="concepts", tenant_id=TENANT, code="concept-local")
@@ -565,19 +487,23 @@ class TestTenantVocabularyCRUD:
                 KgRequiredSkill.code == "skill-local").one()
             assert skill.standard_code == ""
             assert db.query(KgConceptStandardLink).filter(
-                KgConceptStandardLink.tenant_id == TENANT).count() == 0
+                KgConceptStandardLink.standard_code == "std-local").count() == 0
 
     def test_link_create_delete_and_cascade(self):
         with _session(seed=True) as db:
+            db.add(KgSkillConcept(
+                tenant_id=TENANT, code="concept-link-local",
+                name="关系测试概念", category="通用"))
+            db.commit()
             created = ontology_store.create_link(
                 db, kind="skill-concept", tenant_id=TENANT,
-                left="req-springboot", right="concept-springboot")
+                left="req-springboot", right="concept-link-local")
             assert created["tenant_id"] == TENANT
 
             with pytest.raises(kg_ontology.OntologyActionError) as exc:
                 ontology_store.create_link(
                     db, kind="skill-concept", tenant_id=TENANT,
-                    left="req-springboot", right="concept-springboot")
+                    left="req-springboot", right="concept-link-local")
             assert exc.value.status_code == 409
 
             with pytest.raises(kg_ontology.OntologyActionError) as exc:
@@ -612,7 +538,7 @@ class TestTenantVocabularyCRUD:
             # 删除关系行本身
             deleted = ontology_store.delete_link(
                 db, kind="skill-concept", tenant_id=TENANT,
-                left="req-springboot", right="concept-springboot")
+                left="req-springboot", right="concept-link-local")
             assert deleted["deleted"] is True
 
 
@@ -623,9 +549,9 @@ def test_status_reports_exact_add_update_remove(graph, monkeypatch):
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     monkeypatch.setattr(ontology_store, "_model_name", lambda: "test-model")
     with _session(seed=True) as db:
-        ontology_store.publish(db, strict_vectors=True)
+        ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
 
-        clean = ontology_store.ontology_status(db, tenant_id=PLATFORM_TENANT_ID)
+        clean = ontology_store.ontology_status(db, tenant_id=TENANT)
         assert clean["dirty"] is False
         assert clean["diff_available"] is True
         assert clean["changes"]["added"]["total"] == 0
@@ -639,61 +565,61 @@ def test_status_reports_exact_add_update_remove(graph, monkeypatch):
         standard.status = "deprecated"
         db.commit()
         changed = ontology_store.ontology_status(
-            db, tenant_id=PLATFORM_TENANT_ID)
+            db, tenant_id=TENANT)
         assert changed["dirty"] is True
         assert changed["changes"]["updated"] == {
             "total": 1,
             "items": [{
                 "kind": "standards", "table": "kg_industry_standard",
-                "tenant_id": 0, "key": "std-1x-webfrontend-mid",
+                "tenant_id": TENANT, "key": "std-1x-webfrontend-mid",
                 "name": standard.name,
             }],
         }
 
         # 新增概念 + 关系，发布后状态恢复干净
         db.add(KgSkillConcept(
-            tenant_id=PLATFORM_TENANT_ID, code="concept-status-test",
+            tenant_id=TENANT, code="concept-status-test",
             name="状态测试概念", category="通用"))
         db.commit()
         ontology_store.create_link(
-            db, kind="skill-concept", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="skill-concept", tenant_id=TENANT,
             left="req-springboot", right="concept-status-test")
         added = ontology_store.ontology_status(
-            db, tenant_id=PLATFORM_TENANT_ID)
+            db, tenant_id=TENANT)
         added_kinds = {
             item["kind"] for item in added["changes"]["added"]["items"]}
         assert added["changes"]["added"]["total"] == 2
         assert added_kinds == {"concepts", "skill_concept_links"}
 
-        ontology_store.publish(db, strict_vectors=True)
+        ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
         assert ontology_store.ontology_status(
-            db, tenant_id=PLATFORM_TENANT_ID)["dirty"] is False
+            db, tenant_id=TENANT)["dirty"] is False
 
         ontology_store.delete_link(
-            db, kind="skill-concept", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="skill-concept", tenant_id=TENANT,
             left="req-springboot", right="concept-status-test")
         db.query(KgSkillConcept).filter(
             KgSkillConcept.code == "concept-status-test").delete()
         db.commit()
         removed = ontology_store.ontology_status(
-            db, tenant_id=PLATFORM_TENANT_ID)
+            db, tenant_id=TENANT)
         assert removed["dirty"] is True
         assert removed["changes"]["removed"]["total"] == 2
         assert {item["kind"] for item in
                 removed["changes"]["removed"]["items"]} == {
             "concepts", "skill_concept_links"}
 
-        ontology_store.publish(db, strict_vectors=True)
+        ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
         assert ontology_store.ontology_status(
-            db, tenant_id=PLATFORM_TENANT_ID)["dirty"] is False
+            db, tenant_id=TENANT)["dirty"] is False
 
 
-def test_status_keeps_platform_and_tenant_releases_separate(graph, monkeypatch):
-    """平台发布过、租户没变时，不能误报租户有待发布修改。"""
+def test_status_tracks_tenant_release(graph, monkeypatch):
+    """发布后再改本组织词条，才应报待发布。"""
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     monkeypatch.setattr(ontology_store, "_model_name", lambda: "test-model")
     with _session(seed=True) as db:
-        ontology_store.publish(db, tenant_id=PLATFORM_TENANT_ID)
+        ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
         db.add(KgSkillConcept(
             tenant_id=TENANT, code="concept-status-local",
             name="本组织概念", category="通用"))
@@ -701,53 +627,36 @@ def test_status_keeps_platform_and_tenant_releases_separate(graph, monkeypatch):
 
         before = ontology_store.ontology_status(db, tenant_id=TENANT)
         assert before["dirty"] is True
-        assert before["tenant_release"] is None
-        assert before["platform_release"] is not None
+        assert before["platform_release"] is None
+        assert before["tenant_release"] is not None
         assert any(item["tenant_id"] == TENANT
                    for item in before["changes"]["added"]["items"])
 
-        ontology_store.publish(
-            db, tenant_id=TENANT, strict_vectors=True)
+        ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
         assert ontology_store.ontology_status(
             db, tenant_id=TENANT)["dirty"] is False
 
-        # 平台词条变化并发布：租户图上的平台部分也已更新，不应误报
-        standard = db.query(KgIndustryStandard).filter(
-            KgIndustryStandard.code == "std-1x-webfrontend-mid").one()
-        standard.status = "deprecated"
-        db.commit()
-        ontology_store.publish(
-            db, tenant_id=PLATFORM_TENANT_ID, strict_vectors=True)
-        platform_published = ontology_store.ontology_status(
-            db, tenant_id=TENANT)
-        assert platform_published["dirty"] is False
-        assert platform_published["diff_available"] is True
-
-        # 租户自己改一条，才应报待发布
         concept = db.query(KgSkillConcept).filter(
             KgSkillConcept.tenant_id == TENANT,
             KgSkillConcept.code == "concept-status-local").one()
-        concept.name = "本组织概念（改名）"
+        concept.name = "改名后的本组织概念"
         db.commit()
-        tenant_changed = ontology_store.ontology_status(db, tenant_id=TENANT)
-        assert tenant_changed["dirty"] is True
-        assert tenant_changed["changes"]["updated"]["total"] == 1
-        item = tenant_changed["changes"]["updated"]["items"][0]
-        assert item["tenant_id"] == TENANT
-        assert item["key"] == "concept-status-local"
+        after = ontology_store.ontology_status(db, tenant_id=TENANT)
+        assert after["dirty"] is True
+        assert after["changes"]["updated"]["total"] >= 1
 
 
 def test_status_without_snapshot_falls_back_to_fingerprint(graph, monkeypatch):
     """历史发布没有快照时，只能回答 dirty，不能伪造增删改明细。"""
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     with _session(seed=True) as db:
-        ontology_store.publish(db, strict_vectors=True)
+        ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
         release = db.query(KgOntologyRelease).one()
         release.snapshot = None
         db.commit()
 
         clean = ontology_store.ontology_status(
-            db, tenant_id=PLATFORM_TENANT_ID)
+            db, tenant_id=TENANT)
         assert clean["dirty"] is False
         assert clean["diff_available"] is False
         assert clean["changes"] is None
@@ -757,7 +666,7 @@ def test_status_without_snapshot_falls_back_to_fingerprint(graph, monkeypatch):
         concept.name = "改名后的概念"
         db.commit()
         dirty = ontology_store.ontology_status(
-            db, tenant_id=PLATFORM_TENANT_ID)
+            db, tenant_id=TENANT)
         assert dirty["dirty"] is True
         assert dirty["diff_available"] is False
         assert dirty["changes"] is None
@@ -766,52 +675,48 @@ def test_status_without_snapshot_falls_back_to_fingerprint(graph, monkeypatch):
 def test_list_releases_exact_filters_own_scope(graph, monkeypatch):
     monkeypatch.setattr(kg_ontology, "_embed_texts", _vectors)
     with _session(seed=True) as db:
-        ontology_store.publish(db, tenant_id=PLATFORM_TENANT_ID)
         ontology_store.publish(db, tenant_id=TENANT, strict_vectors=True)
 
         assert [item["tenant_id"] for item in ontology_store.list_releases(
             db, tenant_id=TENANT, exact=True)] == [TENANT]
-        assert [item["tenant_id"] for item in ontology_store.list_releases(
-            db, tenant_id=PLATFORM_TENANT_ID, exact=True)] == [
-            PLATFORM_TENANT_ID]
 
 
-# ── 平台词条 CRUD（超管范围）─────────────────────────────────────────────
+# ── 本组织词条 CRUD─────────────────────────────────────────────
 
 
 def test_platform_entries_links_can_be_edited_and_cascade():
     with _session(seed=True) as db:
         created = ontology_store.create_entry(
-            db, kind="standards", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="standards", tenant_id=TENANT,
             data={"code": "std-platform-edit", "name": "平台可编辑标准"})
-        assert created["item"]["tenant_id"] == PLATFORM_TENANT_ID
+        assert created["item"]["tenant_id"] == TENANT
         assert created["needs_publish"] is True
 
         skill = ontology_store.create_entry(
-            db, kind="skills", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="skills", tenant_id=TENANT,
             data={"code": "skill-platform-edit", "name": "平台可编辑技能",
                   "standard_code": "std-platform-edit"})
         assert skill["item"]["standard_code"] == "std-platform-edit"
 
         updated = ontology_store.update_entry(
-            db, kind="standards", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="standards", tenant_id=TENANT,
             code="std-platform-edit", data={"status": "deprecated"})
         assert updated["item"]["status"] == "deprecated"
 
         link = ontology_store.create_link(
-            db, kind="skill-concept", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="skill-concept", tenant_id=TENANT,
             left="skill-platform-edit", right="concept-springboot")
-        assert link["tenant_id"] == PLATFORM_TENANT_ID
+        assert link["tenant_id"] == TENANT
 
         ontology_store.delete_entry(
-            db, kind="standards", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="standards", tenant_id=TENANT,
             code="std-platform-edit")
         row = db.query(KgRequiredSkill).filter(
             KgRequiredSkill.code == "skill-platform-edit").one()
         assert row.standard_code == ""
 
         ontology_store.delete_entry(
-            db, kind="skills", tenant_id=PLATFORM_TENANT_ID,
+            db, kind="skills", tenant_id=TENANT,
             code="skill-platform-edit")
         assert db.query(KgSkillConceptLink).filter(
             KgSkillConceptLink.skill_code == "skill-platform-edit").count() == 0

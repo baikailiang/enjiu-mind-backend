@@ -307,7 +307,7 @@ def _task_or_404(db: Session, kb_id: int, task_id: str, ctx) -> KnowledgeImportT
         tenant_id=kb.tenant_id, visibility=kb.visibility,
         scope_id=kb.scope_id, owner_id=kb.owner_id,
     )
-    if not (kb_visible or ctx.is_superuser):
+    if not kb_visible:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="导入任务不存在")
     return task
 
@@ -803,7 +803,7 @@ def reindex_knowledge_base(
     if model is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="该知识库没有可用的向量模型，请先到「模型中心 → 向量模型」"
+            detail="该知识库没有可用的向量模型，请先到「学校管理端 → 模型」登记并启用一个向量模型"
             "登记一个并设为默认",
         )
     embedding_config = embedding_client.config_from_model(model)
@@ -1606,8 +1606,8 @@ def list_knowledge_import_tasks(
     if not kb_visible:
         # 库不可见（SCOPE/PRIVATE 挡住了）：仍放行「我自己上传的文档」
         extra = [KnowledgeImportTask.owner_id == ctx.user_id]
-    elif not ctx.is_superuser:
-        # 库可见且非超管：叠加任务级可见条件 —— 公开/无标签 或 组织范围内 或
+    else:
+        # 库可见：叠加任务级可见条件 —— 公开/无标签 或 组织范围内 或
         # 本人上传。超管不加（与 can_read_row 对超管的语义一致）。
         from sqlalchemy import and_
 

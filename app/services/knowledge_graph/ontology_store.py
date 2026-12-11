@@ -34,7 +34,6 @@ from app.models.kg_ontology import (
     EMBEDDING_STATE_NONE,
     EMBEDDING_STATE_READY,
     EMBEDDING_STATE_STALE,
-    PLATFORM_TENANT_ID,
     RELEASE_STATUS_FAILED,
     RELEASE_STATUS_PENDING,
     RELEASE_STATUS_PROJECTED,
@@ -82,17 +81,13 @@ def _model_name() -> str:
 
 
 def _node_id(tenant_id: int, code: str) -> str:
-    """词条在图里的节点 id：平台级用 code，租户级带 tenant 前缀。"""
-    tenant_id = int(tenant_id or 0)
-    return code if tenant_id == PLATFORM_TENANT_ID else f"t{tenant_id}:{code}"
+    """词条在图里的节点 id：统一带租户前缀（公共词表已下线）。"""
+    return f"t{int(tenant_id)}:{code}"
 
 
 def _scope(column, tenant_id: int):
-    """「平台级 ∪ 本租户」的 SQL 条件。"""
-    tenant_id = int(tenant_id or 0)
-    if tenant_id == PLATFORM_TENANT_ID:
-        return column == PLATFORM_TENANT_ID
-    return or_(column == PLATFORM_TENANT_ID, column == tenant_id)
+    """本租户词条范围（公共词表已下线）。"""
+    return column == int(tenant_id)
 
 
 def _load_scope(db: Session, model, tenant_id: int) -> list[Any]:
@@ -138,13 +133,13 @@ def _embedding_value(row: KgSkillConcept) -> Optional[list[float]]:
 # ── 种子导入（代码夹具 → DB，只做一次/可重复）─────────────────────────────
 
 
-def import_seed(db: Session, *, tenant_id: int = PLATFORM_TENANT_ID) -> dict[str, int]:
+def import_seed(db: Session, *, tenant_id: int) -> dict[str, int]:
     """把 `seed_data` 的真实权威标准导入 DB（幂等）。
 
     只写词表内容，不重算已有概念的向量，也不覆盖 `origin=promoted` 的概念来源。
     名称变化会把向量标成 stale，下一次发布重算。
     """
-    tenant_id = int(tenant_id or PLATFORM_TENANT_ID)
+    tenant_id = int(tenant_id)
     counts = {
         "standards": 0, "job_roles": 0, "skills": 0, "concepts": 0,
         "skill_role_links": 0, "concept_standard_links": 0,
@@ -347,9 +342,8 @@ def _project_relation(graph, *, rel_type: str, source_label: str, source_id: str
 
 def _lookup(mapping: dict[tuple[int, str], str], tenant_id: int,
             code: str) -> Optional[str]:
-    """租户优先、平台兜底：租户词条可以指向平台词条，反之不行。"""
-    return mapping.get((int(tenant_id), code)) or mapping.get(
-        (PLATFORM_TENANT_ID, code))
+    """只认本租户词条（公共词表已下线）。"""
+    return mapping.get((int(tenant_id), code))
 
 
 _STATIC_NODE_LABELS = (
@@ -563,7 +557,7 @@ def _snapshot_for_rows(tenant_id: int, rows: Sequence[Any]) -> dict[str, Any]:
 
 
 def _snapshot_for_scope(db: Session, tenant_id: int) -> dict[str, Any]:
-    tenant = int(tenant_id or PLATFORM_TENANT_ID)
+    tenant = int(tenant_id)
     rows: list[Any] = []
     for model in (KgIndustryStandard, KgJobRole, KgRequiredSkill,
                   KgSkillConcept, KgMajorCategory, KgSkillRoleLink,
@@ -710,15 +704,11 @@ def _empty_snapshot(tenant_id: int) -> dict[str, Any]:
 def ontology_status(db: Session, *, tenant_id: int) -> dict[str, Any]:
     """精确回答「当前词表是否落后于最近一次发布」，并给出增删改明细。
 
-    租户视角拆成两段比对：平台词条对齐平台发布，租户词条对齐租户发布。
-    这样平台刚发布过、租户没变时，不会误报租户「有待发布修改」。
+    只对齐本组织的发布记录（公共词表已下线）。
     """
-    tenant = int(tenant_id or PLATFORM_TENANT_ID)
+    tenant = int(tenant_id)
     current = _snapshot_for_scope(db, tenant)
-    platform = _status_piece(db, current, PLATFORM_TENANT_ID)
-    pieces = [platform]
-    if tenant != PLATFORM_TENANT_ID:
-        pieces.append(_status_piece(db, current, tenant))
+    pieces = [_status_piece(db, current, tenant)]
 
     available = [piece["changes"] for piece in pieces
                  if piece["diff_available"] and piece["changes"] is not None]
@@ -731,10 +721,9 @@ def ontology_status(db: Session, *, tenant_id: int) -> dict[str, Any]:
         "current_fingerprint": _fingerprint(current),
         "counts": _snapshot_counts(current),
         "changes": changes,
-        "release": (pieces[1]["release"] if len(pieces) > 1
-                    else platform["release"]),
-        "platform_release": platform["release"] if len(pieces) > 1 else None,
-        "tenant_release": pieces[1]["release"] if len(pieces) > 1 else None,
+        "release": pieces[0]["release"],
+        "platform_release": None,
+        "tenant_release": pieces[0]["release"],
         "pieces": [
             {"tenant_id": piece["tenant_id"], "dirty": piece["dirty"],
              "diff_available": piece["diff_available"]}
@@ -768,7 +757,7 @@ def _loads_dict(value: Optional[str]) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def publish(db: Session, *, tenant_id: int = PLATFORM_TENANT_ID,
+def publish(db: Session, *, tenant_id: int,
             operator_id: Optional[int] = None, force: bool = False,
             strict_vectors: bool = True) -> dict[str, Any]:
     """把 DB 词表投影到 Neo4j 静态层，并写一条发布记录。
@@ -779,7 +768,7 @@ def publish(db: Session, *, tenant_id: int = PLATFORM_TENANT_ID,
 
     幂等：节点 MERGE、关系 MERGE；重复发布只更新属性与 release_id。
     """
-    tenant_id = int(tenant_id or PLATFORM_TENANT_ID)
+    tenant_id = int(tenant_id)
     release = KgOntologyRelease(
         tenant_id=tenant_id, status=RELEASE_STATUS_PENDING,
         node_counts="{}", rel_counts="{}", vector_model=_model_name(),
@@ -850,115 +839,7 @@ def publish(db: Session, *, tenant_id: int = PLATFORM_TENANT_ID,
         raise
 
 
-# ── 单条概念晋升（复核用）────────────────────────────────────────────────
-
-
-def _project_single_concept(graph, row: KgSkillConcept) -> None:
-    _project_concept_node(graph, row, release_id=None)
-
-
-def promote_concept(
-    db: Session, *, name: str, category: str = "通用",
-    standard_id: Optional[str] = None, tenant_id: int = PLATFORM_TENANT_ID,
-    operator_id: Optional[int] = None,
-) -> dict[str, Any]:
-    """把复核条目晋升成平台级概念（同名复用），同步写 DB 与图。
-
-    - 概念是全平台共享的，所以落 `tenant_id=0`；
-    - 向量服务不可用时直接 503，绝不落一个没有 embedding 的概念；
-    - 若指定标准，关系按标准的租户归属建（平台标准 -> 0，租户标准 -> 该租户），
-      这样「平台概念对齐租户标准」不会被别的租户看到。
-    """
-    name = (name or "").strip()
-    if not name:
-        raise kg_ontology.OntologyActionError("概念名称不能为空")
-
-    standard: Optional[KgIndustryStandard] = None
-    if standard_id:
-        standard = db.scalar(
-            select(KgIndustryStandard)
-            .where(KgIndustryStandard.code == standard_id)
-            .where(_scope(KgIndustryStandard.tenant_id, tenant_id))
-            .order_by(KgIndustryStandard.tenant_id.desc())
-            .limit(1))
-        if standard is None:
-            raise kg_ontology.OntologyActionError("目标标准不存在", status_code=404)
-
-    existing = db.scalar(
-        select(KgSkillConcept)
-        .where(KgSkillConcept.tenant_id == PLATFORM_TENANT_ID)
-        .where(KgSkillConcept.name == name)
-        .limit(1))
-    created = existing is None
-    if existing is not None:
-        concept = existing
-        if not concept.embedding or concept.embedding_state != EMBEDDING_STATE_READY:
-            vectors = kg_ontology.embed_texts([name])
-            if vectors is None:
-                raise kg_ontology.OntologyActionError(
-                    "向量服务不可用，无法为已有概念补齐向量", status_code=503)
-            concept.embedding = json.dumps(vectors[0])
-            concept.embedding_state = EMBEDDING_STATE_READY
-            concept.embedding_model = _model_name()
-    else:
-        vectors = kg_ontology.embed_texts([name])
-        if vectors is None:
-            raise kg_ontology.OntologyActionError(
-                "向量服务不可用，暂不能晋升新概念（否则无法参与后续对齐）",
-                status_code=503)
-        code = "concept-promoted-" + hashlib.sha1(
-            name.encode("utf-8")).hexdigest()[:12]
-        concept = KgSkillConcept(
-            tenant_id=PLATFORM_TENANT_ID, code=code, name=name,
-            category=category or "通用", origin=CONCEPT_ORIGIN_PROMOTED,
-            embedding_state=EMBEDDING_STATE_READY,
-            embedding=json.dumps(vectors[0]), embedding_model=_model_name())
-        db.add(concept)
-
-    if standard is not None:
-        link = db.scalar(
-            select(KgConceptStandardLink)
-            .where(KgConceptStandardLink.concept_code == concept.code)
-            .where(KgConceptStandardLink.standard_code == standard.code)
-            .where(KgConceptStandardLink.tenant_id == standard.tenant_id)
-            .limit(1))
-        if link is None:
-            db.add(KgConceptStandardLink(
-                tenant_id=int(standard.tenant_id),
-                concept_code=concept.code, standard_code=standard.code))
-
-    db.flush()
-    try:
-        graph = kg_ontology.get_graph()
-        _project_single_concept(graph, concept)
-        if standard is not None:
-            _project_relation(
-                graph, rel_type=REL_ALIGNS_WITH,
-                source_label=LABEL_SKILL_CONCEPT,
-                source_id=_node_id(concept.tenant_id, concept.code),
-                target_label=LABEL_INDUSTRY_STANDARD,
-                target_id=_node_id(standard.tenant_id, standard.code),
-                tenant_id=standard.tenant_id, release_id=0)
-        db.commit()
-    except GraphError as exc:
-        db.rollback()
-        raise kg_ontology.OntologyActionError(
-            f"图库写入失败：{exc}", status_code=503) from exc
-    except Exception:
-        db.rollback()
-        raise
-
-    db.refresh(concept)
-    kg_ontology.invalidate_concept_index()
-    return {
-        "concept_id": concept.code,
-        "concept_name": concept.name,
-        "created": created,
-        "tenant_id": concept.tenant_id,
-    }
-
-
-# ── 租户词表 CRUD（平台词条仍由 seed/import 管理）─────────────────────────
+# ── 本组织词表 CRUD─────────────────────────
 
 
 _ENTITY_KINDS: dict[str, dict[str, Any]] = {
@@ -1277,8 +1158,8 @@ def delete_link(db: Session, *, kind: str, tenant_id: int,
 
 
 def browse(db: Session, *, tenant_id: int) -> dict[str, Any]:
-    """当前租户可见的词表（平台级 + 本租户），供 `GET /kgraph/ontology`。"""
-    tenant_id = int(tenant_id or PLATFORM_TENANT_ID)
+    """当前租户的词表，供 `GET /kgraph/ontology`。"""
+    tenant_id = int(tenant_id)
     standards = _load_scope(db, KgIndustryStandard, tenant_id)
     roles = _load_scope(db, KgJobRole, tenant_id)
     skills = _load_scope(db, KgRequiredSkill, tenant_id)
@@ -1346,17 +1227,11 @@ def browse(db: Session, *, tenant_id: int) -> dict[str, Any]:
     }
 
 
-def list_releases(db: Session, *, tenant_id: int = PLATFORM_TENANT_ID,
+def list_releases(db: Session, *, tenant_id: int,
                   limit: int = 20, exact: bool = False
                   ) -> list[dict[str, Any]]:
-    """发布历史。
-
-    `exact=False`（默认）沿用「平台 ∪ 本租户」的宽口径；管理页按选定范围
-    查看时传 `exact=True`，避免平台发布混进某租户的发布记录。
-    """
-    condition = (_scope(KgOntologyRelease.tenant_id, tenant_id)
-                 if not exact
-                 else KgOntologyRelease.tenant_id == int(tenant_id))
+    """本组织的发布历史（`exact` 参数保留兼容）。"""
+    condition = KgOntologyRelease.tenant_id == int(tenant_id)
     rows = db.scalars(
         select(KgOntologyRelease)
         .where(condition)

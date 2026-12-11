@@ -241,14 +241,14 @@ def resolve_llm(
     )
     if record is None:
         raise RuntimeError(
-            "模型中心里没有可用的大语言模型：请到「模型中心 → 深度思考」登记一个并设为默认"
+            "还没有可用的大语言模型：请到「学校管理端 → 模型」登记一个并设为默认"
         )
     vendor = vlm_client.resolve_vendor(
         record.vendor, model=record.model_name, record=record
     )
     if not vendor.is_ready:
         raise RuntimeError(
-            f"模型中心登记的「{record.name}」不完整"
+            f"登记的「{record.name}」不完整"
             f"（缺 {'、'.join(vlm_client.missing_settings(vendor))}），请先在模型中心补全"
         )
     return vendor

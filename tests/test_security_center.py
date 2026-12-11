@@ -72,10 +72,8 @@ def db():
         session.close()
 
 
-def _ctx(user_id: int = 1, *, role: str | None = "admin",
-         superuser: bool = False) -> PermissionContext:
-    return PermissionContext(user_id=user_id, tenant_id=1, tenant_role=role,
-                             is_superuser=superuser)
+def _ctx(user_id: int = 1, *, role: str | None = "admin") -> PermissionContext:
+    return PermissionContext(user_id=user_id, tenant_id=1, tenant_role=role)
 
 
 def test_agent_risk_levels(db):

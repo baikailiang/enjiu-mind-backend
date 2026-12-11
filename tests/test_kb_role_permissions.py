@@ -82,8 +82,7 @@ def _role_env(monkeypatch, tmp_path):
             (1, "owner_user"), (2, "editor_user"), (3, "reader_user"), (4, "outsider"),
         ):
             db.add(User(id=uid, username=name, hashed_password="x", tenant_id=1))
-        db.add(User(id=9, username="root", hashed_password="x", tenant_id=1,
-                    is_superuser=True))
+        db.add(User(id=9, username="root", hashed_password="x", tenant_id=1))
 
         # 内置 kb 角色 + 权限：真实库里这些是**数据**，所以测试也必须落到表里，
         # 否则测的是硬编码兜底（`_BUILTIN_ROLE_PERMISSIONS`）而不是真实判定路径。
@@ -127,8 +126,7 @@ def _role_env(monkeypatch, tmp_path):
             db.close()
 
     def override_user():
-        return SimpleNamespace(id=state["user_id"], is_active=True, is_superuser=False,
-                               tenant_id=None, username="x")
+        return SimpleNamespace(id=state["user_id"], is_active=True, tenant_id=None, username="x")
 
     def override_ctx():
         with SessionFactory() as db:

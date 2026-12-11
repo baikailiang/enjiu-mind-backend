@@ -89,7 +89,6 @@ def _setup(monkeypatch):
         tenant_id=1,
         user_id=7,
         org_scopes=[],
-        is_superuser=False,
         can_read_row=lambda **kwargs: True,
         milvus_prefilter=lambda: "tenant_id == 1",
     )

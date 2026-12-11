@@ -264,8 +264,6 @@ def _shared_tenants(db: Session) -> dict[str, int]:
 def _engine_permission(
     ctx: PermissionContext, row: Optional[AgentEngineInstance], shared: bool
 ) -> tuple[bool, str]:
-    if ctx.is_superuser:
-        return True, ""
     if row is None:
         return False, "global_engine"
     if row.tenant_id != ctx.tenant_id:
@@ -284,8 +282,7 @@ def list_task_engines(db: Session, ctx: PermissionContext) -> list[dict[str, Any
         ).order_by(AgentEngineInstance.tenant_id.asc())
     ).all()
     shared = _shared_tenants(db)
-    visible = [row for row in rows
-               if ctx.is_superuser or row.tenant_id == ctx.tenant_id]
+    visible = [row for row in rows if row.tenant_id == ctx.tenant_id]
     result: list[dict[str, Any]] = []
     for row in visible:
         is_shared = shared.get(_normalize(row.base_url), 1) > 1
@@ -308,8 +305,8 @@ def list_task_engines(db: Session, ctx: PermissionContext) -> list[dict[str, Any
             "base_url": settings.AGENT_TASK_ENGINE_URL,
             "enabled": True,
             "scope": PLUGIN_SCOPE_GLOBAL,
-            "can_install": ctx.is_superuser,
-            "deny_reason": "" if ctx.is_superuser else "global_engine",
+            "can_install": False,
+            "deny_reason": "global_engine",
         })
     return result
 
@@ -330,9 +327,7 @@ def resolve_install_target(
     db: Session, ctx: PermissionContext, engine_instance_id: Optional[int]
 ) -> tuple[AgentEngineInstance | None, agent_engine_registry.AgentEngineTarget, str]:
     if engine_instance_id is None:
-        if not ctx.is_superuser:
-            raise PluginMarketError("global_engine", "全局任务引擎仅平台超管可安装插件", 403)
-        return None, _global_task_target(), PLUGIN_SCOPE_GLOBAL
+        raise PluginMarketError("global_engine", "全局任务引擎不对学校开放，请按组织配置引擎", 403)
 
     row = db.get(AgentEngineInstance, engine_instance_id)
     if row is None or row.purpose != ENGINE_PURPOSE_TASK:
@@ -542,7 +537,7 @@ def start_uninstall(
 
 def get_installation(db: Session, ctx: PermissionContext, record_id: int) -> PluginInstallation:
     record = db.get(PluginInstallation, record_id)
-    if record is None or (record.tenant_id != ctx.tenant_id and not ctx.is_superuser):
+    if record is None or record.tenant_id != ctx.tenant_id:
         raise PluginMarketError("not_found", "安装任务不存在", 404)
     return record
 

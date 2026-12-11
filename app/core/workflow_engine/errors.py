@@ -18,7 +18,6 @@ from typing import Any, Optional
 import httpx
 
 from app.core.workflow_engine.redaction import redact_stack
-from app.core.workflow_engine.variables import VariableResolutionError
 
 
 def _extract_status(text: str) -> Optional[int]:
@@ -85,7 +84,6 @@ class ErrorCode:
     LIST_OPERATOR_SORT_TYPE_ERROR = "LIST_OPERATOR_SORT_TYPE_ERROR"
     #: 字段提取时元素缺少目标字段，且缺失策略为「报错中断」
     LIST_OPERATOR_MAP_MISSING = "LIST_OPERATOR_MAP_MISSING"
-    #: 节点被管理员停用（如安全敏感的 code 节点，见 WORKFLOW_CODE_NODE_ENABLED）
     NODE_DISABLED = "NODE_DISABLED"
     # ---- 工作流 LLM 节点「吃图」----
     #: 图片下载失败（超时 / 403 / 非 2xx / 解析不到主机）
@@ -278,18 +276,6 @@ def classify(exc: BaseException, node_type: str = "") -> ErrorInfo:
         )
 
     # ---------- 跨节点通用 ----------
-    if isinstance(exc, VariableResolutionError):
-        return ErrorInfo(
-            code=ErrorCode.VARIABLE_NOT_FOUND,
-            message=str(exc),
-            suggestion=(
-                "检查引用语法是否为 {{#节点ID.变量名#}}；"
-                "确认上游节点确实输出了该变量（在调试面板查看上游输出），"
-                "以及该上游节点是否可能被条件分支跳过——被跳过分支的下游应改用变量聚合节点兜底。"
-            ),
-            detail={"ref": getattr(exc, "ref", None)},
-            stack_trace=stack,
-        )
     if isinstance(exc, TimeoutError):
         # asyncio.wait_for 抛出的 TimeoutError 常带空字符串，兜底文案要能说明
         # 「超时的是哪个节点/哪类节点」，否则用户只看到一句「节点执行超时」

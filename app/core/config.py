@@ -63,13 +63,8 @@ class Settings(BaseSettings):
     )
 
     # 初始超级管理员（init_db 时使用）
-    FIRST_SUPERUSER_USERNAME: str = "admin"
-    FIRST_SUPERUSER_PASSWORD: str = "admin@123456"
-
-    # MaxKB 只读拉取（迁移功能）：只允许访问这些主机的 HTTPS 接口。
-    # 拉取路径固定为 MaxKB 的 admin API（登录 + 应用 + 工具详情），不含任何写接口。
-    MAXKB_READONLY_BASE_URL: str = "https://ai.ejkj.top"
-    MAXKB_READONLY_ALLOWED_HOSTS: str = "ai.ejkj.top"
+    INITIAL_ADMIN_USERNAME: str = "admin"
+    INITIAL_ADMIN_PASSWORD: str = "admin@123456"
 
     # 文件上传 / 文档解析输出目录
     UPLOAD_DIR: str = "uploads"
@@ -93,18 +88,10 @@ class Settings(BaseSettings):
     # 是否允许访问私网地址；生产环境必须保持 False
     URL_ALLOW_PRIVATE_HOSTS: bool = False
 
-    # ── 工作流代码节点 ────────────────────────────────────────────────────
-    # 代码节点在 OS 子进程里跑用户提交的 Python/JS。我们已经做了最小环境变量
-    # （密钥不随 os.environ 泄漏）、一次性临时工作目录、POSIX 资源上限，
-    # 但**读绝对路径文件与联网仍然挡不住** —— 那需要容器隔离。
-    # 因此给一个总开关：对安全要求高的部署直接关掉这个节点。
-    # 关掉后 code 节点会在校验阶段被拒绝，已存在的工作流运行时会得到可读错误。
-    WORKFLOW_CODE_NODE_ENABLED: bool = True
-
     # ── OpenSandbox 隔离执行 ──────────────────────────────────────────────
-    # code 节点与技能包脚本都通过 OpenSandbox 执行；没有配置 API Key 时，
-    # code 节点默认 fail-closed，不再回退到本机子进程。仅在本地开发时可显式
-    # 把 CODE_EXECUTION_BACKEND 设为 local。
+    # 技能包脚本等用户代码都通过 OpenSandbox 执行；没有配置 API Key 时默认
+    # fail-closed，不再回退到本机子进程。仅在本地开发时可显式把
+    # CODE_EXECUTION_BACKEND 设为 local。
     # 生产环境务必把 OPENSANDBOX_API_KEY 放在环境变量/密钥管理系统里，不要入库。
     CODE_EXECUTION_BACKEND: str = "opensandbox"  # opensandbox / local / auto
     OPENSANDBOX_DOMAIN: str = "127.0.0.1:8090"
@@ -118,134 +105,10 @@ class Settings(BaseSettings):
     OPENSANDBOX_READY_TIMEOUT_SECONDS: int = 60
     #: 沙箱 TTL 在节点超时的基础上额外留出的清理余量（秒）。
     OPENSANDBOX_TTL_GRACE_SECONDS: int = 60
-    #: 单次执行 stdout/stderr 落回工作流的最大字符数。
+    #: 单次执行 stdout/stderr 回传的最大字符数。
     OPENSANDBOX_MAX_OUTPUT_BYTES: int = 1024 * 1024
     #: 技能包上传到沙箱的总大小上限（字节）。
     OPENSANDBOX_MAX_UPLOAD_BYTES: int = 20 * 1024 * 1024
-
-    # 工作流执行引擎：langgraph = LangGraph 调度器（默认）；native = 自研 asyncio DAG 调度器。
-    # 两者对外接口与事件流等价（见 tests/workflow/test_langgraph_engine.py 的 parity 测试），
-    # 该开关用于上线前灰度 / 回退。
-    WORKFLOW_ENGINE: str = "langgraph"
-
-    # 单进程内同时进行的运行数上限（DoS 防护，审计 #11）。
-    # 一次运行会占住一个 asyncio 任务、可能长时间持有 SSE 连接与请求级 DB 会话，
-    # 迭代节点还会再起若干子图 —— 不设上限时，一个账号连点几次「试运行」就能把
-    # 进程压垮。超限的请求会得到 429 + 可读提示，而不是排队把服务拖死。
-    # 注意这是**进程内**计数（与 _ACTIVE_RUNS 同一套前提）：多 worker 部署时
-    # 实际上限 = 该值 × worker 数；跨进程的全局配额需要外部存储，属基础设施范畴。
-    WORKFLOW_MAX_CONCURRENT_RUNS: int = 8
-
-    # ── 运行分派（公开应用调用） ───────────────────────────────────────────
-    # inline: 收到请求的进程自己执行（默认，等价于改造前）
-    # queue : 只写一条「排队中」的运行记录 + 丢进 Redis 待办表，由 runtime-worker 执行
-    # 任何 Redis/队列异常都会**自动回退到 inline**，不会让调用失败。
-    RUN_DISPATCH: str = "inline"
-    # 待办表（Redis Stream）与消费者组
-    RUN_QUEUE_KEY: str = "wf:run:queue"
-    RUN_QUEUE_GROUP: str = "wf-workers"
-    RUN_QUEUE_CONSUMER_PREFIX: str = "worker"
-    # 一次运行的事件日志（Redis Stream）：保留 2 小时 / 最多 2 万条
-    RUN_EVENT_TTL_SECONDS: int = 7200
-    RUN_EVENT_MAXLEN: int = 20000
-    # 全局限额（跨副本）：同时执行的运行数，按租户计。0 = 跟随 WORKFLOW_MAX_CONCURRENT_RUNS
-    RUN_ACTIVE_LIMIT: int = 0
-    # worker 心跳：每 RUN_HEARTBEAT_INTERVAL 秒续一次，TTL 到期说明进程没了
-    RUN_HEARTBEAT_INTERVAL: int = 20
-    RUN_HEARTBEAT_TTL_SECONDS: int = 90
-
-    # 工作流请求的**请求体大小上限**（字节，DoS 防护，审计 #11）。
-    # 图的 DSL 整份来自请求体，一份几百 MB 的 JSON 在 parse_graph 之前就能把
-    # worker 内存打满。只作用于 /api/v1/workflows 前缀 —— 知识库文档上传是同
-    # 进程的 multipart，不能吃这个闸门。0 / 负数表示不限制。
-    WORKFLOW_MAX_REQUEST_BODY_BYTES: int = 4 * 1024 * 1024
-
-    # 运行类操作（整图运行 / 单节点试跑）的频率上限：每 (租户, 用户) 每分钟次数
-    # （滑动窗口，DoS 防护，审计 #11）。这类操作会起子进程、打外部接口、写数据库，
-    # 是最值得限速的一档。0 / 负数表示不限制。
-    # 与 WORKFLOW_MAX_CONCURRENT_RUNS 同理是**进程内**计数：多 worker 时实际
-    # 放行量 ≈ 该值 × worker 数。
-    WORKFLOW_RUN_RATE_LIMIT_PER_MINUTE: int = 60
-    # AI 编排会调用大模型并创建草稿，单独限流，避免一次连点烧掉大量 token。
-    WORKFLOW_COPILOT_RATE_LIMIT_PER_MINUTE: int = 10
-
-    # ── 工作流运行输入的用户上传资产 ──────────────────────────────────────
-    # 文档 / 图片先上传成短期资产，运行输入里只传资产描述（asset://id），
-    # 执行器再按 tenant + workflow 校验后从对象存储读取。这样运行请求体
-    # 仍是小 JSON，不会把 4MB 的 DSL 闸门顶开。
-    #: 单个上传文件上限（原始字节）。
-    WORKFLOW_INPUT_MAX_BYTES: int = 20 * 1024 * 1024
-    #: 上传接口的请求体上限（原始文件 + multipart 边界/字段开销）。
-    WORKFLOW_INPUT_MAX_REQUEST_BYTES: int = 22 * 1024 * 1024
-    #: 上传接口的限流：每 (租户, 用户) 每分钟次数。
-    WORKFLOW_INPUT_UPLOAD_RATE_LIMIT_PER_MINUTE: int = 30
-    #: 资产保留时长（小时）。运行中引用的资产必须在此之前使用；过期后
-    #: 内容接口与执行器都会拒绝，并由后台任务清理对象存储。
-    WORKFLOW_INPUT_ASSET_TTL_HOURS: int = 24
-    #: 图片解码后的像素上限（防 decompression bomb）。
-    WORKFLOW_INPUT_IMAGE_MAX_PIXELS: int = 40_000_000
-    #: 图片重新编码后的目标上限；超过则逐级缩小，仍超过就报错。
-    WORKFLOW_INPUT_IMAGE_OUTPUT_MAX_BYTES: int = 10 * 1024 * 1024
-    #: 单个节点一次可复制进 OpenSandbox 的输入文件数量 / 总字节上限。
-    #: 文件写入 /workspace/inputs/，变量里只保留元数据与沙箱内路径。
-    WORKFLOW_INPUT_SANDBOX_MAX_FILES: int = 10
-    WORKFLOW_INPUT_SANDBOX_MAX_BYTES: int = 20 * 1024 * 1024
-    #: DOCX 解压后的总大小 / 条目数上限（防 zip bomb；不解压到磁盘）。
-    WORKFLOW_INPUT_DOCX_MAX_UNCOMPRESSED_BYTES: int = 200 * 1024 * 1024
-    WORKFLOW_INPUT_DOCX_MAX_ENTRIES: int = 2000
-
-    # ── 钉钉 Stream 机器人通道（app/channels/dingtalk_worker）──────────────
-    # 单条钉钉消息运行工作流后等待最终结果的最长时间；超时会停止运行并回复超时提示。
-    DINGTALK_REPLY_TIMEOUT_SECONDS: int = 300
-    # 单条钉钉文本的字符上限，超出直接拒绝，避免把超长内容塞进工作流运行。
-    DINGTALK_MAX_INPUT_CHARS: int = 8000
-    # 回复给钉钉的最大字符数，超出截断（钉钉会话 webhook 对消息体有大小限制）。
-    DINGTALK_MAX_REPLY_CHARS: int = 15000
-    # AI 卡片流式推送的最小间隔（秒）；太频繁会触发钉钉卡片接口限流。
-    DINGTALK_CARD_UPDATE_INTERVAL_SECONDS: float = 1.5
-    # 通道进程扫描新配置 / 刷新状态的间隔（秒）。
-    DINGTALK_WORKER_POLL_SECONDS: float = 15.0
-    # 心跳超过这个秒数视为通道进程未运行（状态展示为 offline）。
-    DINGTALK_WORKER_STALE_SECONDS: int = 90
-
-    # ── 飞书 Channel 机器人通道（app/channels/feishu_worker）────────────────
-    # 单条飞书消息运行工作流后等待最终结果的最长时间；超时会停止运行并回复超时提示。
-    FEISHU_REPLY_TIMEOUT_SECONDS: int = 300
-    # 单条飞书文本的字符上限，超出直接拒绝。
-    FEISHU_MAX_INPUT_CHARS: int = 8000
-    # 回复给飞书的最大字符数，超出截断。
-    FEISHU_MAX_REPLY_CHARS: int = 15000
-    # 通道进程扫描新配置 / 刷新状态的间隔（秒）。
-    FEISHU_WORKER_POLL_SECONDS: float = 15.0
-    # 心跳超过这个秒数视为通道进程未运行（状态展示为 offline）。
-    FEISHU_WORKER_STALE_SECONDS: int = 90
-
-    # ── 通用渠道（app/services/app_channel_service.py）────────────────────
-    # 企业微信 / 公众号 / 微信客服 / QQ 等平台共用，平台差异在适配器里。
-    # 平台（公众号等）只给 5 秒应答，实际运行在后台任务里，这里限制等待时长。
-    GENERIC_CHANNEL_REPLY_TIMEOUT_SECONDS: int = 300
-    # 回给平台的最大字符数，超出截断。
-    GENERIC_CHANNEL_MAX_REPLY_CHARS: int = 15000
-    # 单条入站文本的字符上限，超出直接拒绝。
-    GENERIC_CHANNEL_MAX_INPUT_CHARS: int = 8000
-    # 连接型渠道 worker 扫描配置变更的间隔（秒）。
-    GENERIC_CHANNEL_WORKER_POLL_SECONDS: float = 15.0
-    # 心跳超过这个秒数视为 worker 未运行（面板展示为 offline）。
-    GENERIC_CHANNEL_WORKER_STALE_SECONDS: int = 90
-
-    # ── 扫码创建钉钉/飞书应用（锦上添花，可选）────────────────────────────
-    # 临时会话放 Redis，状态接口现场轮询平台；只影响扫码入口，不影响手动填写。
-    APP_CREDENTIAL_SESSION_TTL_SECONDS: int = 600
-    # 传给钉钉/飞书注册接口的来源标识。
-    APP_CREDENTIAL_REGISTRATION_SOURCE: str = "enjiu-mind"
-
-    # ── 工作流应用会话记忆（有 LLM 节点的工作流默认启用）────────────────────
-    # 系统级降级开关：关闭后不创建短期会话、不加载历史；不暴露给业务用户。
-    WORKFLOW_LLM_HISTORY_ENABLED: bool = True
-    # 全局携带最近多少轮（一轮 = 用户 + 助手）；节点级配置已移除。
-    WORKFLOW_LLM_HISTORY_TURNS: int = 6
-    # 历史总字符预算；超出后从最旧的一轮开始丢弃。
-    WORKFLOW_LLM_HISTORY_MAX_CHARS: int = 8000
 
     # ── 长期记忆（调用 agent-engine 的 /v1/memory，集中管理）────────────────
     # 无开关：配置了 AGENT_ENGINE_URL 即始终生效（召回失败/未配置时自动降级）。
@@ -391,6 +254,9 @@ class Settings(BaseSettings):
     # 用本地模型时要把它压到 4 以内（见 .env）
     EMBEDDING_BATCH_SIZE: int = 16
     EMBEDDING_TIMEOUT: int = 60
+    # 模型「接入测试」的超时（秒）。测试是同步请求，宁短勿长：
+    # 15 秒没回包就当作不可用，让管理员换地址 / 密钥，而不是把页面转圈到 minutes
+    MODEL_TEST_TIMEOUT: int = 15
     # 单批失败后的重试次数与退避基数（秒）。网络抖动 / 5xx 重试；
     # 422/413 这类“批量太大”的错误会自动把批次对半拆开重发。
     EMBEDDING_MAX_RETRIES: int = 2

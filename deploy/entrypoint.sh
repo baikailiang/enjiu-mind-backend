@@ -116,7 +116,7 @@ case "$ROLE" in
       --forwarded-allow-ips "${FORWARDED_ALLOW_IPS:-*}"
     ;;
   runtime-api)
-    # 只挂对外接口：分享页调用、公开素材、渠道回调
+    # 只挂对外接口：连接器 OAuth 回调
     wait_for_mysql
     prepare_dirs
     export APP_ROLE=runtime
@@ -130,7 +130,7 @@ case "$ROLE" in
     wait_for_redis
     prepare_dirs
     # 导入与维护分队列、分进程：长导入占满 imports worker 时，URL 同步 /
-    # 清理 / 工作流资产过期仍能由 maintenance worker 正常执行。
+    # 清理等维护任务仍能由 maintenance worker 正常执行。
     IMPORT_QUEUE="${CELERY_IMPORT_QUEUE:-imports}"
     MAINT_QUEUE="${CELERY_MAINTENANCE_QUEUE:-maintenance}"
     as_appuser celery -A app.core.celery_app.celery_app worker \
@@ -156,28 +156,6 @@ case "$ROLE" in
     wait_for_redis
     prepare_dirs
     as_appuser celery -A app.core.celery_app.celery_app beat -l info
-    ;;
-  runtime-worker)
-    # 消费运行待办表，执行已发布的工作流（RUN_DISPATCH=queue 时才有单子）
-    wait_for_mysql
-    wait_for_redis
-    prepare_dirs
-    as_appuser python -m app.runtime.worker
-    ;;
-  channel-dingtalk)
-    wait_for_mysql
-    prepare_dirs
-    as_appuser python -m app.channels.dingtalk_worker "$@"
-    ;;
-  channel-feishu)
-    wait_for_mysql
-    prepare_dirs
-    as_appuser python -m app.channels.feishu_worker "$@"
-    ;;
-  channel-generic)
-    wait_for_mysql
-    prepare_dirs
-    as_appuser python -m app.channels.generic.worker "$@"
     ;;
   models)
     prepare_dirs

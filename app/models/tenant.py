@@ -157,12 +157,6 @@ class TenantMember(Base):
         Integer, ForeignKey("users.id"), nullable=False, comment="用户"
     )
     role: Mapped[str] = mapped_column(String(32), nullable=False, default="member", comment="组织内角色：owner / admin / member")
-    #: 成员在本组织持有的「模型角色」（org 域角色的 code）。为空 = 未显式指定，
-    #: 模型权限回落按 role（owner/admin/member）的硬编码映射（见 permission_service）。
-    org_role_code: Mapped[Optional[str]] = mapped_column(
-        String(64), nullable=True,
-        comment="模型（组织域）角色 code；空=回落组织角色映射",
-    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False, comment="加入时间"
     )
@@ -229,7 +223,7 @@ class Permission(Base):
     __tablename__ = "permissions"
 
     code: Mapped[str] = mapped_column(String(64), primary_key=True)
-    #: 资源类型：kb / document / model / workflow / graph
+    #: 资源类型：kb / document / model / graph
     resource: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     #: 动作：read / write / manage / delete / share
     action: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -296,7 +290,7 @@ class Grant(Base):
     subject_type: Mapped[str] = mapped_column(String(16), nullable=False, default="user")
     #: 主体 id（用户 id / 组织 id / 组 id）
     subject_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    #: 资源类型：kb / workflow / model ...（目前只用到 kb）
+    #: 资源类型：kb / model ...（目前只用到 kb）
     resource_type: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     #: 资源 id；NULL 表示「整个租户范围」
     resource_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)

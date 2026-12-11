@@ -28,7 +28,6 @@ from app.api.deps import (
     OrgAdminDep,
     PermissionDep,
     get_current_active_user,
-    get_current_superuser,
     get_db,
 )
 from app.services import permission_service
@@ -126,32 +125,6 @@ async def gap_analysis(
         student_no=body.student_no.strip(),
         kb_ids=permission_service.visible_kb_ids(db, ctx),
     )
-
-
-@router.post("/ontology/seed", summary="导入静态本体并发布到图库（管理员）")
-def seed_ontology(
-    body: SeedRequest,
-    db: Annotated[Session, Depends(get_db)],
-    _: Annotated[Any, Depends(get_current_superuser)],
-) -> dict:
-    """把 seed_data 的平台词表导入 DB（tenant_id=0），再投影到图库静态层。
-
-    幂等；`force=true` 会用当前向量模型整体重算概念向量（换模型后必须做一次）。
-    首次播种允许「结构先上、向量后补」，向量服务恢复后带 `force=true` 再跑一次。
-    """
-    try:
-        return kg_ontology.seed_ontology(db, force=body.force)
-    except OntologyActionError as exc:
-        _raise_review_error(exc)
-
-
-@router.post("/ontology/import", summary="仅导入平台词表到 DB（不发布，管理员）")
-def import_ontology(
-    db: Annotated[Session, Depends(get_db)],
-    _: Annotated[Any, Depends(get_current_superuser)],
-) -> dict:
-    """只写 DB 词表，不动图库；用于先编辑词表、再择机发布。"""
-    return ontology_store.import_seed(db)
 
 
 @router.post("/ontology/publish", summary="把 DB 词表投影到图库静态层（管理员）")
@@ -255,18 +228,13 @@ def _raise_review_error(exc: Exception) -> NoReturn:
 
 
 def _target_tenant(ctx: Any, requested: Optional[int]) -> int:
-    """解析本次操作的范围：组织管理员只能操作本组织，超管可指定平台/任意组织。"""
+    """解析本次操作的范围：只能操作本组织（这个项目只有学校端）。"""
     current = int(ctx.tenant_id)
-    if requested is None:
+    if requested is None or int(requested) == current:
         return current
-    target = int(requested)
-    if target == current:
-        return target
-    if ctx.is_superuser:
-        return target
     raise HTTPException(
         status_code=403,
-        detail="只能管理本组织的词条；跨组织操作需要平台超级管理员权限",
+        detail="只能管理本组织的词条",
     )
 
 
@@ -403,60 +371,3 @@ def reject_alignment(
         _raise_review_error(exc)
 
 
-@router.post("/alignment/{candidate_id}/promote",
-             summary="复核晋升：新建全局标准概念并关联（超级管理员）")
-def promote_alignment(
-    candidate_id: int,
-    body: PromoteAlignmentRequest,
-    db: Annotated[Session, Depends(get_db)],
-    _: Annotated[Any, Depends(get_current_superuser)],
-    ctx: PermissionDep,
-) -> dict:
-    """把一条「标准里没有」的知识点晋升成全局标准概念，再关联到该知识点。
-
-    **限定超级管理员**：静态概念层全平台共享，普通组织管理员晋升等于把自己的
-    课程词汇写进所有租户的本体，必须走平台级审核。向量服务不可用时返回 503，
-    绝不落一个没有 embedding、永远无法参与后续对齐的概念。
-    """
-    try:
-        return alignment_queue.promote_candidate(
-            db, candidate_id=candidate_id, tenant_id=ctx.tenant_id,
-            kb_ids=permission_service.visible_kb_ids(db, ctx),
-            reviewer_id=ctx.user_id, name=body.name,
-            category=body.category, standard_id=body.standard_id,
-            remark=body.remark)
-    except (alignment_queue.AlignmentReviewError, OntologyActionError) as exc:
-        _raise_review_error(exc)
-
-
-@router.get("/health", summary="图存储驱动与健康状态（含概念向量自检，仅超级管理员）")
-def kgraph_health(
-    _: Annotated[Any, Depends(get_current_superuser)],
-    refresh: bool = Query(default=False,
-                          description="跳过缓存，强制重跑概念向量自检"),
-) -> dict:
-    """图存储状态 + **概念向量自检**（平台级，仅超级管理员）。
-
-    权限与同页的 `POST /kgraph/ontology/seed` 保持同一口径：概念向量是**全平台
-    共享**的静态本体层，这张卡只出现在「设置 → 平台运营」，本接口因此也只对平台
-    超级管理员开放，避免前端隐藏入口、后端却能任意登录用户读取。
-
-    `vector_check` 这一段是只读体检：抽几个概念，比对「图里存的向量」与「用当前
-    向量服务现算的向量」的余弦。要防的是「换了本地向量模型 / 改了
-    `LOCAL_EMBEDDING_API_BASE` 之后静默失效」—— 那种情况下维度仍是 1024、
-    接口全 200，只是相似度变成噪声、对齐命中率暴跌，**没有任何地方会报错**，
-    只能靠主动体检看见（见 ontology.concept_vector_health）。
-
-    体检只读、失败降级（`status: unavailable`），绝不让健康检查本身失败；
-    结果缓存 5 分钟（异常态 1 分钟），`refresh=true` 可强制重跑。
-    """
-    status = graph_status()
-    if status.get("ok"):
-        status["vector_check"] = kg_ontology.concept_vector_health(refresh=refresh)
-    else:
-        # 图库都不通，体检没有意义（而且它自己也会去读图库，白等一轮）
-        status["vector_check"] = {
-            "status": "unavailable",
-            "detail": "图存储不可用，跳过概念向量自检",
-        }
-    return status

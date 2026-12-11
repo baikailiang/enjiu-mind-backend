@@ -190,26 +190,22 @@ def _apply_config(server: McpServer, data: McpServerCreate | McpServerUpdate, *,
         server.is_enabled = data.is_enabled
 
 
-def _validate_transport_config(server: McpServer, *, is_superuser: bool) -> None:
+def _validate_transport_config(server: McpServer) -> None:
     if server.transport == "stdio":
-        if not is_superuser:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="stdio 传输只会执行本机命令，仅平台超管可配置。",
-            )
-        if not (server.command or "").strip():
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="stdio 传输必须填写命令")
-    else:
-        url = (server.url or "").strip()
-        if not url.startswith(("http://", "https://")):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="请填写完整的 http(s) 地址",
-            )
-        try:
-            mcp_client.guard_url_sync(url)
-        except mcp_client.McpClientError as exc:
-            raise _http_for_error(exc) from exc
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="stdio 传输会执行本机命令，本系统不开放。",
+        )
+    url = (server.url or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请填写完整的 http(s) 地址",
+        )
+    try:
+        mcp_client.guard_url_sync(url)
+    except mcp_client.McpClientError as exc:
+        raise _http_for_error(exc) from exc
 
 
 # ── 端点 ────────────────────────────────────────────────────────────────────
@@ -246,7 +242,7 @@ def create_server(
     _assert_name_free(db, payload.name.strip(), ctx.tenant_id)
     server = McpServer(tenant_id=ctx.tenant_id, owner_id=ctx.user_id, status=MCP_STATUS_UNKNOWN)
     _apply_config(server, payload, creating=True)
-    _validate_transport_config(server, is_superuser=ctx.is_superuser)
+    _validate_transport_config(server)
     db.add(server)
     db.commit()
     db.refresh(server)
@@ -264,7 +260,7 @@ def update_server(
     if payload.name is not None:
         _assert_name_free(db, payload.name.strip(), ctx.tenant_id, exclude_id=server.id)
     _apply_config(server, payload, creating=False)
-    _validate_transport_config(server, is_superuser=ctx.is_superuser)
+    _validate_transport_config(server)
     db.commit()
     db.refresh(server)
     return _to_out(db, server)

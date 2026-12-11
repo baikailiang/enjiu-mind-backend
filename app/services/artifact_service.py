@@ -396,18 +396,29 @@ def resolve_llm(
 
     record = db.get(AiModel, int(model_id))
     if record is None or record.model_type != MODEL_TYPE_LLM:
-        raise RuntimeError(f"模型中心里找不到这条深度思考模型：id={model_id}")
+        raise RuntimeError(f"找不到这条深度思考模型：id={model_id}")
     if not ai_model_service.usable_by(record, tenant_id):
-        raise RuntimeError(f"模型中心里找不到这条深度思考模型：id={model_id}")
+        raise RuntimeError(f"找不到这条深度思考模型：id={model_id}")
     if not record.enabled:
-        raise RuntimeError(f"模型「{record.name}」已停用，请到模型中心启用或换一个")
+        raise RuntimeError(f"模型「{record.name}」已停用，请到「学校管理端 → 模型」启用或换一个")
+    if not ai_model_service.is_model_usable(db, record, tenant_id):
+        raise RuntimeError(
+            f"模型「{record.name}」尚未授权给本组织，请联系平台管理员"
+        )
+    if str(getattr(record, "deploy_type", "")) == "local":
+        return LlmConfig(
+            provider="custom",
+            model=record.model_name,
+            api_base=record.api_base,
+            api_key=record.api_key,
+        )
     vendor = vlm_client.resolve_vendor(
         record.vendor, model=record.model_name, record=record
     )
     if not vendor.is_ready:
         missing = "、".join(vlm_client.missing_settings(vendor))
         raise RuntimeError(
-            f"模型中心登记的「{record.name}」不完整（缺 {missing}），请先在模型中心补全"
+            f"登记的「{record.name}」不完整（缺 {missing}），请先到「学校管理端 → 模型」补全"
         )
     return LlmConfig(
         provider=vendor.key,

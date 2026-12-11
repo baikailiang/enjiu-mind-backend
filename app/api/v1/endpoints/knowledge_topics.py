@@ -78,8 +78,6 @@ def _task_visibility_conditions(kb: KnowledgeBase, ctx) -> list:
     )
     if not kb_visible:
         return [KnowledgeImportTask.owner_id == ctx.user_id]
-    if ctx.is_superuser:
-        return []
     visible = or_(
         KnowledgeImportTask.visibility.is_(None),
         KnowledgeImportTask.visibility == VISIBILITY_PUBLIC_TENANT,

@@ -68,7 +68,7 @@ def _build_env(tenant_id: int = 1):
     app.include_router(mcp_router.router)
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_permission_context] = lambda: PermissionContext(
-        user_id=1, tenant_id=tenant_id, is_superuser=True, tenant_role="owner"
+        user_id=1, tenant_id=tenant_id, tenant_role="owner"
     )
     return TestClient(app)
 

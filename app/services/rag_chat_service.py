@@ -2,7 +2,7 @@
 
 只做只读检索与提示词组装，不碰任何入库链路（向量写入仍在 worker 的导入路径里）。
 检索复用 `app/haystack/pipelines.search`（它再走 `milvus_client.search`），
-作答复用 workflow 引擎的 `chat_completion` 流式调用（含三家 SDK 分支与
+作答复用共享 LLM 调用层的 `chat_completion` 流式调用（含三家 SDK 分支与
 OpenAI 兼容 SSE 解析），本模块只负责把两边接起来并补齐 Citation 协议。
 
 返回给前端的 `media_url` 是相对路径（`/api/v1/chat/media/{task_id}`）：播放地址
@@ -25,7 +25,7 @@ from typing import Any, Optional
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.ai_model import MODEL_TYPE_LLM
+from app.models.ai_model import DEPLOY_TYPE_LOCAL, MODEL_TYPE_LLM
 from app.services import ai_model_service, vlm_client
 
 log = logging.getLogger(__name__)
@@ -959,7 +959,7 @@ def resolve_chat_llm(
     默认与 RAG_LLM_MODEL 的匹配规则一致（指定模型名优先，其次默认记录）。
     `model_id` 给定时**优先用那一条** —— 导入向导的知识概览会让用户自己挑
     一个深度思考模型，不走全局默认。
-    返回 workflow 引擎的 LlmConfig，直接喂给它的 chat_completion。
+    返回共享 LLM 调用层的 LlmConfig，直接喂给它的 chat_completion。
 
     `tenant_id` 决定归属：解析出的记录必须属于该租户或为平台级。调用方拿不到
     租户时传 None —— 这时只会命中平台级记录，不会落到某个组织的私有模型上。
@@ -975,8 +975,9 @@ def resolve_chat_llm(
         # 不让概览因此失败，也不让它悄悄跨组织取用
         if record is not None and (
             record.model_type != MODEL_TYPE_LLM
-            or not record.enabled
             or not ai_model_service.usable_by(record, tenant_id)
+            # 平台模型还要求本租户有有效授权（停用 / 未授权都回落默认记录）
+            or not ai_model_service.is_model_usable(db, record, tenant_id)
         ):
             log.info("知识概览指定的模型不可用（id=%s），回落到默认记录", model_id)
             record = None
@@ -990,7 +991,16 @@ def resolve_chat_llm(
 
     if record is None:
         raise RuntimeError(
-            "模型中心里没有可用的大语言模型：请到「模型中心 → 深度思考」登记一个并设为默认"
+            "还没有可用的大语言模型：请到「学校管理端 → 模型」登记一个并设为默认"
+        )
+    if str(getattr(record, "deploy_type", "")) == DEPLOY_TYPE_LOCAL:
+        # 学校自建的本地模型：地址 / 模型名 / 密钥都在登记记录里，走 OpenAI 兼容
+        # 协议，不经过厂商目录与 VLM_<厂商>_* 环境变量
+        return LlmConfig(
+            provider="custom",
+            model=record.model_name,
+            api_base=record.api_base,
+            api_key=record.api_key,
         )
     vendor = vlm_client.resolve_vendor(
         record.vendor, model=record.model_name, record=record
@@ -998,7 +1008,7 @@ def resolve_chat_llm(
     if not vendor.is_ready:
         missing = "、".join(vlm_client.missing_settings(vendor))
         raise RuntimeError(
-            f"模型中心登记的「{record.name}」不完整（缺 {missing}），请先在模型中心补全"
+            f"登记的「{record.name}」不完整（缺 {missing}），请先到「学校管理端 → 模型」补全"
         )
     return LlmConfig(
         provider=vendor.key,

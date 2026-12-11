@@ -2,8 +2,8 @@
 v1 API 聚合路由。
 
 按进程角色拆成两组：
-- `admin_router`：管理面（编辑、发布、权限、知识库、模型、渠道配置…）
-- `runtime_router`：运行面（对外可访问的分享页调用、公开素材、渠道回调）
+- `admin_router`：管理面（编辑、发布、权限、知识库、模型…）
+- `runtime_router`：运行面（对外可访问的 OAuth 回跳等）
 
 `APP_ROLE=all` 时两组都挂（等价于改造前的单进程），`admin` / `runtime` 只挂其中一组。
 两组的路径都不变 —— 分流靠部署层的网关，不靠改 URL。
@@ -11,16 +11,12 @@ v1 API 聚合路由。
 from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
-    auth, users, knowledge, knowledge_topics, capture, models, workflows, workflow_inputs,
-    workflow_copilot,
-    workflow_apps, workflow_app_channels, workflow_app_dingtalk, workflow_app_public,
-    workflow_app_assets, workflow_app_feishu, workflow_app_credentials,
-    workflow_app_generic_channels,
-    channel_webhooks,
+    auth, users, knowledge, knowledge_topics, capture, models,
     chat, org, kgraph, global_kgraph, mcp, skill_packs, agent_tools, agent_chat,
-    agent_engine_admin, agent_tasks, agent_task_admin, agent_task_tools, memories,
+    agent_tasks, agent_task_admin, agent_task_tools, memories,
     agent_definitions, plugins, security, desktop_plaza, desktop_media, desktop_dictation,
     expert_market, skill_market, connector_market, collab, library_team,
+    connectors, experts, skills_admin,
 )
 
 # ============================================================
@@ -33,21 +29,6 @@ admin_router.include_router(knowledge.router)
 admin_router.include_router(knowledge_topics.router)
 admin_router.include_router(capture.router)
 admin_router.include_router(models.router)
-# 上传路由必须独立于 workflows.router（后者带 4MB 请求体闸门），且路径在 /workflows
-# 之下，所以放在它前面。路径 /workflows/{id}/inputs 不会被 /workflows/{id} 吞掉。
-admin_router.include_router(workflow_inputs.router)
-# Copilot 的 /workflows/copilot/... 也是静态段，必须排在 /workflows/{workflow_id} 之前
-admin_router.include_router(workflow_copilot.router)
-# /apps 是独立前缀，放在 workflows 之外；应用只读固定发布版本，不暴露编辑器接口。
-admin_router.include_router(workflow_app_channels.router)
-admin_router.include_router(workflow_app_dingtalk.router)
-admin_router.include_router(workflow_app_feishu.router)
-admin_router.include_router(workflow_app_credentials.router)
-# 通用渠道：管理配置（/apps 前缀，管理员）
-admin_router.include_router(workflow_app_generic_channels.router)
-# 应用配置、运行审计、令牌、素材上传（需要登录 + 组织管理员）
-admin_router.include_router(workflow_apps.router)
-admin_router.include_router(workflows.router)
 admin_router.include_router(kgraph.router)
 admin_router.include_router(global_kgraph.router)
 admin_router.include_router(chat.router)
@@ -60,8 +41,6 @@ admin_router.include_router(agent_tasks.router)
 admin_router.include_router(collab.router)
 admin_router.include_router(library_team.router)
 admin_router.include_router(agent_definitions.router)
-# 平台超管维护租户级 agent-engine 实例映射
-admin_router.include_router(agent_engine_admin.router)
 # 文档智能体工具网关：由 agent-engine 携带运行上下文回调，属于内部服务调用
 admin_router.include_router(agent_tools.router)
 # 通用任务智能体工具网关（kb_search）
@@ -83,6 +62,12 @@ admin_router.include_router(expert_market.router)
 admin_router.include_router(skill_market.router)
 # 通用连接器市场：任意 MCP 连接器目录 + OAuth broker；目录全员可读，发布管理员
 admin_router.include_router(connector_market.router)
+# 学校自建只读连接器（与连接器市场无关）
+admin_router.include_router(connectors.router)
+# 学校自建专家（名称 / 说明 / 指令 / 引用技能与知识库 / 启停 / 角色开放）
+admin_router.include_router(experts.router)
+# 学校技能管理：导入 / 版本记录 / 启停 / 角色开放（本体复用 /skill-packs）
+admin_router.include_router(skills_admin.router)
 # 安全中心 P0：只读总览、引擎健康、智能体风险、待审批
 admin_router.include_router(security.router)
 
@@ -90,12 +75,6 @@ admin_router.include_router(security.router)
 # 运行面（对外）
 # ============================================================
 runtime_router = APIRouter()
-# 公开应用只认应用 token，不挂登录依赖；执行身份由应用配置决定。
-runtime_router.include_router(workflow_app_public.router)
-# 分享页品牌素材：公开只读，key 带随机串，无需登录。
-runtime_router.include_router(workflow_app_assets.router)
-# 渠道平台回调：靠平台验签 + 渠道 ID + 幂等键保护，不挂登录依赖。
-runtime_router.include_router(channel_webhooks.router)
 # 连接器 OAuth 回跳：无登录态，靠 state + PKCE 单次性保护
 runtime_router.include_router(connector_market.callback_router)
 

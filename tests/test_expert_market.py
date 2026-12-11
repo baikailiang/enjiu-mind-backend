@@ -107,7 +107,7 @@ def fixture(tmp_path, monkeypatch):
             User(id=1, username="admin", tenant_id=1, hashed_password="unused"),
             User(id=2, username="member", tenant_id=1, hashed_password="unused"),
             User(id=3, username="other", tenant_id=2, hashed_password="unused"),
-            User(id=4, username="root", tenant_id=1, is_superuser=True, hashed_password="unused"),
+            User(id=4, username="root", tenant_id=1, hashed_password="unused"),
         ])
         db.commit()
 
@@ -122,7 +122,6 @@ def fixture(tmp_path, monkeypatch):
         return PermissionContext(
             user_id=int(request.headers.get("x-test-user", "1")),
             tenant_id=int(request.headers.get("x-test-tenant", "1")),
-            is_superuser=request.headers.get("x-test-superuser") == "1",
             tenant_role="admin",
         )
 
@@ -272,18 +271,11 @@ def test_delisted_expert_authorize_requires_installed_device(fixture):
     ).status_code == 404
 
 
-def test_public_visibility_requires_superuser(fixture):
+def test_public_visibility_is_offline(fixture):
+    """公共专家市场已下线：发布 public 可见性一律 403。"""
     client, _ = fixture
-    denied = publish(client, make_package(bundle="public-expert"), visibility="public", superuser=False)
+    denied = publish(client, make_package(bundle="public-expert"), visibility="public")
     assert denied.status_code == 403
-    allowed = publish(
-        client, make_package(bundle="public-expert"), visibility="public",
-        headers={"x-test-superuser": "1"},
-    )
-    assert allowed.status_code == 201
-    other = {"x-test-user": "3", "x-test-tenant": "2"}
-    bundles = [row["bundle"] for row in client.get("", headers=other).json()["items"]]
-    assert bundles == ["public-expert"]
 
 
 @pytest.mark.parametrize(
@@ -302,28 +294,13 @@ def test_rejects_invalid_packages(fixture, kwargs):
     response = publish(client, make_package(**kwargs))
     assert response.status_code == 400, response.text
 
-def test_publish_requires_review_then_approve(fixture):
+def test_publish_takes_effect_immediately(fixture):
+    """学校端自管市场：发布即生效（无平台审核环节）。"""
     client, _ = fixture
-    pending = publish(client, make_package(), superuser=False)
-    assert pending.status_code == 201, pending.text
-    body = pending.json()
-    assert body["item"]["status"] == "draft"
-    assert body["version"]["status"] == "pending"
-    assert client.get("").json()["total"] == 0
-    assert client.get("items/demo-expert").status_code == 404
-
-    reviews = client.get("reviews").json()
-    assert reviews["total"] == 1
-    version_id = reviews["items"][0]["version"]["id"]
-    approved = client.post(f"versions/{version_id}/approve", json={"note": "资料完整"})
-    assert approved.status_code == 200, approved.text
+    res = publish(client, make_package(), superuser=False)
+    assert res.status_code == 201, res.text
+    assert res.json()["item"]["status"] == "published"
     assert client.get("").json()["total"] == 1
-
-    rejected = publish(client, make_package(version="1.1.0"), superuser=False)
-    rejected_id = rejected.json()["version"]["id"]
-    assert client.post(f"versions/{rejected_id}/reject", json={"note": "版本说明不足"}).status_code == 200
-    detail = client.get("items/demo-expert").json()
-    assert [row["semver"] for row in detail["versions"]] == ["1.0.0"]
 
 
 def test_share_code_install_intent_and_limits(fixture):

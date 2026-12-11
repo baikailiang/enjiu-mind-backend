@@ -36,9 +36,9 @@ from app.services.permission_service import (
 
 
 def _ctx(user_id=10, tenant_id=1, scopes=(), superuser=False):
+    # 超管概念已删除：superuser 参数保留只为兼容调用处，不再影响判定
     return PermissionContext(
-        user_id=user_id, tenant_id=tenant_id,
-        is_superuser=superuser, org_scopes=frozenset(scopes),
+        user_id=user_id, tenant_id=tenant_id, org_scopes=frozenset(scopes),
     )
 
 
@@ -68,11 +68,10 @@ class TestCanReadRow:
         resolved_keys = _ctx(scopes={5, 3})
         assert resolved_keys.can_read_row(tenant_id=1, visibility="SCOPE", scope_id=3, owner_id=99)
 
-    def test_private_only_owner_or_superuser(self):
+    def test_private_only_owner(self):
         row = dict(tenant_id=1, visibility="PRIVATE", scope_id=None, owner_id=10)
         assert _ctx(user_id=10).can_read_row(**row)
         assert not _ctx(user_id=11).can_read_row(**row)
-        assert _ctx(user_id=11, superuser=True).can_read_row(**row)
 
     def test_legacy_null_labels_fallback_public(self):
         """存量兼容红线：NULL 标签按「默认租户 + 公开」处理，不抛不拒。"""
@@ -83,15 +82,11 @@ class TestCanReadRow:
         """认不出的可见性值宁可多显示（不能让存量数据不可查）。"""
         assert _ctx().can_read_row(tenant_id=1, visibility="WEIRD", scope_id=None, owner_id=1)
 
-    def test_superuser_sees_all_in_tenant(self):
-        assert _ctx(superuser=True).can_read_row(tenant_id=1, visibility="PRIVATE", scope_id=None, owner_id=99)
-
 
 class TestManageAndPrefilter:
-    def test_can_manage_owner_or_superuser(self):
+    def test_can_manage_owner_only(self):
         assert _ctx(user_id=10).can_manage_row(owner_id=10)
         assert not _ctx(user_id=10).can_manage_row(owner_id=11)
-        assert _ctx(user_id=10, superuser=True).can_manage_row(owner_id=11)
 
     def test_milvus_prefilter_expression(self):
         expr = _ctx(user_id=10, scopes={5, 3}).milvus_prefilter()
@@ -99,9 +94,6 @@ class TestManageAndPrefilter:
             'tenant_id == 1 and (visibility == "PUBLIC_TENANT"'
             " or scope_id in [3, 5] or owner_id == 10)"
         )
-
-    def test_milvus_prefilter_superuser_is_tenant_wide(self):
-        assert _ctx(superuser=True).milvus_prefilter() == "tenant_id == 1"
 
     def test_milvus_prefilter_without_scopes(self):
         assert _ctx(user_id=7).milvus_prefilter() == (
@@ -146,14 +138,14 @@ class TestResolveContext:
                 raise RuntimeError("db down")
 
         ctx = permission_service.resolve_permission_context(
-            ExplodingDB(), SimpleNamespace(id=9, is_superuser=False, tenant_id=2)
+            ExplodingDB(), SimpleNamespace(id=9, tenant_id=2)
         )
         assert ctx.tenant_id == 2 and ctx.org_scopes == frozenset()
 
     def test_tenant_hint_only_used_when_user_has_none(self):
         # 已有租户的用户：hint 不能伪造跨租户
         ctx = permission_service.resolve_permission_context(
-            None, SimpleNamespace(id=1, is_superuser=False, tenant_id=2), tenant_hint=99
+            None, SimpleNamespace(id=1, tenant_id=2), tenant_hint=99
         )
         assert ctx.tenant_id == 2
 
@@ -246,8 +238,7 @@ def _api_env():
             db.close()
 
     def override_user():
-        return SimpleNamespace(id=state["user_id"], is_active=True, is_superuser=False,
-                               tenant_id=None, username="x")
+        return SimpleNamespace(id=state["user_id"], is_active=True, tenant_id=None, username="x")
 
     def override_ctx():
         with SessionFactory() as db:

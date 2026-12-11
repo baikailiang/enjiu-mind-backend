@@ -287,13 +287,13 @@ def publish(
 
     if visibility not in (VISIBILITY_TENANT, VISIBILITY_PUBLIC):
         _fail("EXPERT_BAD_VISIBILITY", "visibility 只能是 tenant / public")
-    if visibility == VISIBILITY_PUBLIC and not ctx.is_superuser:
-        _fail("EXPERT_FORBIDDEN", "平台公共专家只有平台管理员可以发布", 403)
+    if visibility == VISIBILITY_PUBLIC:
+        _fail("EXPERT_FORBIDDEN", "公共专家市场已下线，只支持本组织可见", 403)
     if access_kind not in ACCESS_KIND_VALUES:
         _fail("EXPERT_BAD_ACCESS", "access_kind 无效")
 
     tenant_id = None if visibility == VISIBILITY_PUBLIC else ctx.tenant_id
-    review = not ctx.is_superuser
+    review = False  # 学校端自管市场：发布即生效，无平台审核
     stmt = select(ExpertMarketItem).where(ExpertMarketItem.bundle == package.bundle)
     stmt = stmt.where(
         ExpertMarketItem.tenant_id.is_(None)
@@ -438,7 +438,7 @@ def authorize(
         reason = "" if installed else "专家已下架，仅限已安装用户使用"
         if not installed:
             expires_at = _now() + timedelta(minutes=5)
-    elif kind in (ACCESS_FREE, ACCESS_TENANT) or ctx.is_superuser:
+    elif kind in (ACCESS_FREE, ACCESS_TENANT):
         allowed = True
     else:
         entitlement = _entitled(db, ctx, item, kind)
@@ -536,7 +536,7 @@ def record_install(
 
 def disable_item(db: Session, ctx: PermissionContext, bundle: str) -> dict[str, Any]:
     item = _get_item(db, ctx, bundle, include_disabled=True)
-    if item.tenant_id is not None and item.tenant_id != ctx.tenant_id and not ctx.is_superuser:
+    if item.tenant_id is not None and item.tenant_id != ctx.tenant_id:
         _fail("EXPERT_FORBIDDEN", "无权下架该专家", 403)
     item.status = ITEM_STATUS_DISABLED
     item.updated_at = _now()
@@ -546,8 +546,6 @@ def disable_item(db: Session, ctx: PermissionContext, bundle: str) -> dict[str, 
 
 
 def _ensure_item_admin(ctx: PermissionContext, item: ExpertMarketItem) -> None:
-    if ctx.is_superuser:
-        return
     if item.tenant_id is not None and item.tenant_id == ctx.tenant_id:
         return
     _fail("EXPERT_FORBIDDEN", "无权管理该专家", 403)
@@ -582,8 +580,7 @@ def list_reviews(
         .where(ExpertMarketVersion.status == status)
         .order_by(ExpertMarketVersion.id.desc())
     )
-    if not ctx.is_superuser:
-        stmt = stmt.where(ExpertMarketItem.tenant_id == ctx.tenant_id)
+    stmt = stmt.where(ExpertMarketItem.tenant_id == ctx.tenant_id)
     total = db.scalar(select(func.count()).select_from(stmt.subquery())) or 0
     rows = db.execute(stmt.offset((page - 1) * page_size).limit(page_size)).all()
     items = [
@@ -730,7 +727,7 @@ def resolve_share_code(
     item = db.get(ExpertMarketItem, row.item_id)
     if item is None or item.status != ITEM_STATUS_PUBLISHED:
         _fail("EXPERT_NOT_FOUND", "专家不存在或已下架", 404)
-    if item.tenant_id is not None and item.tenant_id != ctx.tenant_id and not ctx.is_superuser:
+    if item.tenant_id is not None and item.tenant_id != ctx.tenant_id:
         _fail("EXPERT_NOT_FOUND", "专家不存在", 404)
     version = db.scalars(
         select(ExpertMarketVersion).where(

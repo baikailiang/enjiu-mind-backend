@@ -58,26 +58,25 @@ class AiModelBase(BaseModel):
 class AiModelCreate(AiModelBase):
     """新建。云厂商模型必须带密钥，本地部署的可以留空。
 
-    **归属由服务端按请求者决定**，不接受从请求体指定 —— 组织管理员一律落本组织，
-    只有平台超管能通过 `share_platform=true` 建平台级（全平台共享）的模型。
-    把归属做成请求参数就等于让任何一个有 `model.create` 的账号都能往别的组织
-    塞一条带自己密钥的模型。
+    **归属由服务端按请求者决定**，不接受从请求体指定（一律落当前组织）。
     """
 
     api_key: str = Field(default="", max_length=512, description="接口密钥")
-    share_platform: bool = Field(
-        default=False,
-        description="仅平台超管有效：true=建成平台级（全平台所有组织共享），false=本组织私有（默认）",
+    #: 向量维度：只对「本地部署的向量模型」生效——学校自建的模型维度无法从厂商
+    #: 目录查，必须由登记人给出；云厂商模型以目录为准，这里的值会被忽略。
+    #: 留空则运行时回落 EMBEDDING_DIM。
+    dimension: Optional[int] = Field(
+        default=None, ge=1, le=32768, description="向量维度（仅本地向量模型有效）"
     )
 
 
 class AiModelUpdate(BaseModel):
     """更新。只传要改的字段；`api_key` 不传表示不改动原有密钥。
 
-    同样没有 `dimension`：换了模型名，服务端会按目录重算维度；目录里查不到
-    （存量的目录外模型名、未换名）则保留原值。
+    `dimension` 只对「本地部署的向量模型」生效（学校自建模型需要明确维度）；
+    云厂商模型换名时由服务端按目录重算，目录里查不到则保留原值。
 
-    也没有 `tenant_id` / `share_platform`：归属在创建时定了就不再改 —— 改归属
+    也没有 `tenant_id`：归属在创建时定了就不再改 —— 改归属
     等于把一条带密钥的记录搬进别的组织（或反向），语义上是「这条模型换主人了」，
     应该走删除重建，不该是一次普通的字段编辑。
     """
@@ -91,6 +90,7 @@ class AiModelUpdate(BaseModel):
     enabled: Optional[bool] = None
     is_default: Optional[bool] = None
     remark: Optional[str] = Field(default=None, max_length=255)
+    dimension: Optional[int] = Field(default=None, ge=1, le=32768)
 
 
     @field_validator("name", "model_name", "api_base", "remark")
@@ -132,6 +132,26 @@ class AiModel(BaseModel):
     #: 当前请求者能不能改 / 删这一条 —— **归属与权限码都算过**的结果。
     #: 前端据此渲染按钮，不必自己把「平台级只有超管能改」这条规则再实现一遍。
     can_manage: bool = False
+    # ── 模型模块（企业模型 / 校内授权 / 接入测试）────────────────────────────
+    #: 来源：enterprise=企业模型（平台同步）；local=本地模型（本组织自有）
+    source: Literal["enterprise", "local"] = "local"
+    #: 本组织视角的授权状态：本组织模型为 own；平台模型为
+    #: authorized / revoked / none / expired
+    authorization_status: Literal[
+        "own", "authorized", "revoked", "none", "expired"
+    ] = "own"
+    authorization_expires_at: Optional[datetime] = None
+    authorization_remark: str = ""
+    #: 对本组织**实际可用**：启用 + 归属可用（平台模型还要求有效授权）
+    effective_enabled: bool = True
+    #: 能否启停 / 调整校内角色授权（不含平台模型对学校的授权）
+    can_govern: bool = False
+    #: 能否发起接入测试
+    can_test: bool = False
+    #: 最近一次接入测试是否成功；None = 还没测过（只对本地模型有意义）
+    last_test_success: Optional[bool] = None
+    #: 学校侧启用（企业模型）：与平台全局启停、企业授权互相独立；本地模型为 None
+    school_enabled: Optional[bool] = None
     # 思考深度能力（只有 llm 类有）。给前端把「调不了」的档位置灰用，
     # 结构见 thinking_params.describe：{adjustable, levels, note}
     thinking: Optional[dict] = None
@@ -139,11 +159,25 @@ class AiModel(BaseModel):
     model_config = ConfigDict(from_attributes=True, protected_namespaces=())
 
     @classmethod
-    def from_orm_model(cls, record, ctx=None) -> "AiModel":
+    def from_orm_model(
+        cls,
+        record,
+        ctx=None,
+        *,
+        source: Optional[str] = None,
+        authorization_status: Optional[str] = None,
+        authorization_expires_at: Optional[datetime] = None,
+        authorization_remark: str = "",
+        effective_enabled: Optional[bool] = None,
+        can_govern: bool = False,
+        can_test: bool = False,
+        last_test_success: Optional[bool] = None,
+        school_enabled: Optional[bool] = None,
+    ) -> "AiModel":
         """从 ORM 记录转响应体，顺手把密钥脱敏、把归属摊平成 scope。
 
-        顺带带上「思考深度能力」——前端据此把该模型调不了的档位置灰。
-        只有 llm 类需要（向量/视觉模型没有思考深度这个概念）。
+        模型模块的新字段（来源 / 授权 / 实际可用 / 各种 can_*）由调用方按
+        当前用户与租户算好后传进来 —— 这里不查库，避免列表 N+1。
 
         `ctx` 是 PermissionContext：给了就按它算 `can_manage`；不给时**一律 False**
         （安全的默认值，宁可让界面少给几个按钮，也不能因为漏传上下文就把编辑
@@ -159,6 +193,14 @@ class AiModel(BaseModel):
             )
         is_platform = int(record.tenant_id or 0) == PLATFORM_TENANT_ID
         can_manage = bool(ctx.can_manage_model_row(record)) if ctx is not None else False
+        if source is None:
+            source = "enterprise" if is_platform else "local"
+        if authorization_status is None:
+            authorization_status = "none" if is_platform else "own"
+        if effective_enabled is None:
+            effective_enabled = bool(record.enabled) and (
+                is_platform or ctx is None or int(record.tenant_id) == int(ctx.tenant_id)
+            )
         return cls(
             id=record.id,
             name=record.name,
@@ -179,8 +221,47 @@ class AiModel(BaseModel):
             scope="platform" if is_platform else "tenant",
             owner_id=getattr(record, "owner_id", None),
             can_manage=can_manage,
+            source=source,
+            authorization_status=authorization_status,
+            authorization_expires_at=authorization_expires_at,
+            authorization_remark=authorization_remark,
+            effective_enabled=effective_enabled,
+            can_govern=can_govern,
+            can_test=can_test,
+            last_test_success=last_test_success,
+            school_enabled=school_enabled,
             thinking=thinking,
         )
+
+
+class SchoolStatusUpdate(BaseModel):
+    """学校侧启停本组织模型。"""
+
+    enabled: bool
+
+
+class ModelTestResultOut(BaseModel):
+    """一条接入测试记录。"""
+
+    id: int
+    model_id: int
+    success: bool
+    http_status: Optional[int] = None
+    latency_ms: int = 0
+    error: str = ""
+    tested_by: int = 0
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class AiModelDetail(AiModel):
+    """详情：在列表字段之上补充授权统计与校内角色授权。
+
+    - 平台模型：`authorized_tenant_count` 是当前有效授权的学校数；
+    """
+
+    authorized_tenant_count: Optional[int] = None
 
 
 

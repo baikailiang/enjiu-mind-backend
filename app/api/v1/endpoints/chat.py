@@ -3,7 +3,7 @@
 全新独立路由（/chat），不与知识库管理（/knowledge）共状态：检索只读 Milvus，
 不触碰任何解析 / 向量化入库链路。
 
-SSE 事件协议（与前端 components/workflow/sse.ts 的解析规则匹配）：
+SSE 事件协议（与前端 lib/sse.ts 的解析规则匹配）：
 - `sources`：LLM 出字前先推 Top-K 引用源完整元数据（含音视频时间戳）
 - `message`：逐段推送回答增量 `{"delta": "..."}`
 - `done`：结束标记与统计耗时

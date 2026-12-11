@@ -63,11 +63,10 @@ def test_catalog_offers_rerank_only_from_qwen():
     assert [v["name"] for v in vendor["api_base_vars"]] == ["WorkspaceId"]
 
 
-def test_rerank_rejects_local_deployment():
-    with pytest.raises(ai_model_service.ModelValidationError):
-        ai_model_service.validate_payload(
-            rerank_payload(deploy_type=DEPLOY_TYPE_LOCAL, vendor="")
-        )
+def test_rerank_allows_local_deployment():
+    ai_model_service.validate_payload(
+        rerank_payload(deploy_type=DEPLOY_TYPE_LOCAL, vendor="")
+    )
 
 
 def test_rerank_requires_api_key():

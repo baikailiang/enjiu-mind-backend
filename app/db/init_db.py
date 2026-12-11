@@ -1,5 +1,5 @@
 """
-数据库初始化脚本：建表 + 创建初始超级管理员 + 超管绑定默认组织 owner。
+数据库初始化脚本：建表 + 创建初始管理员 + 绑定默认组织 owner。
 
 使用方式：
     python -m app.db.init_db
@@ -24,7 +24,7 @@ log = logging.getLogger("init_db")
 
 
 def _ensure_superuser_tenant_binding(db: Session, user: User) -> None:
-    """把初始超管绑定为默认组织的 owner（幂等）。
+    """把初始管理员绑定为默认组织的 owner（幂等）。
 
     为什么需要：迁移 0021 只在**存量库**上回填 users.tenant_id；全新安装时超管是
     init_db 在迁移之后才创建的——users.tenant_id 留空、tenant_members 没有记录，
@@ -75,23 +75,22 @@ def init_db() -> None:
 
     db = SessionLocal()
     try:
-        admin = db.query(User).filter(User.username == settings.FIRST_SUPERUSER_USERNAME).first()
+        admin = db.query(User).filter(User.username == settings.INITIAL_ADMIN_USERNAME).first()
         if admin:
-            log.info("超级管理员 %s 已存在。", settings.FIRST_SUPERUSER_USERNAME)
+            log.info("初始管理员 %s 已存在。", settings.INITIAL_ADMIN_USERNAME)
         else:
             log.info(
-                "创建初始超级管理员：username=%s",
-                settings.FIRST_SUPERUSER_USERNAME,
+                "创建初始管理员：username=%s",
+                settings.INITIAL_ADMIN_USERNAME,
             )
             admin = User(
-                username=settings.FIRST_SUPERUSER_USERNAME,
-                hashed_password=get_password_hash(settings.FIRST_SUPERUSER_PASSWORD),
+                username=settings.INITIAL_ADMIN_USERNAME,
+                hashed_password=get_password_hash(settings.INITIAL_ADMIN_PASSWORD),
                 is_active=True,
-                is_superuser=True,
             )
             db.add(admin)
             db.commit()
-            log.info("初始超级管理员创建完成。")
+            log.info("初始管理员创建完成（组织角色由下面的绑定步骤设为 owner）。")
 
         # 无论超管是新建的还是已存在的，都要确保组织绑定齐了——
         # 老库升级到加了这一步的版本后重跑 init_db 也能补上缺口。

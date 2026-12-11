@@ -52,12 +52,11 @@ def embedding_payload(**overrides) -> AiModelCreate:
     return AiModelCreate(**data)
 
 
-def test_validate_payload_rejects_model_name_outside_catalog():
-    """手填的向量模型名（目录里查不到）直接被拦：不支持手动填写。"""
-    with pytest.raises(ai_model_service.ModelValidationError):
-        ai_model_service.validate_payload(
-            embedding_payload(model_name="我自己起的名字")
-        )
+def test_validate_payload_accepts_manual_model_name():
+    """手填的向量模型名（目录里查不到）不再被拦。"""
+    ai_model_service.validate_payload(
+        embedding_payload(model_name="我自己起的名字")
+    )
     # 目录里的候选照常放行
     ai_model_service.validate_payload(embedding_payload())
 
@@ -73,21 +72,52 @@ def test_create_takes_dimension_from_catalog(db: Session):
     assert record.dimension > 0
 
 
-def test_local_model_dimension_comes_from_catalog(db: Session):
-    """本地部署这一档：目录里 bge-m3 的维度就是它的值。"""
+def test_local_model_dimension_from_request(db: Session):
+    """本地向量模型的维度由登记人填写；不查厂商目录。"""
     record = ai_model_service.create(
         db,
         embedding_payload(
-            name="本地 bge-m3",
-            deploy_type=DEPLOY_TYPE_LOCAL,
-            vendor="",
-            model_name=model_catalog.LOCAL_EMBEDDING_MODELS[0].value,
-            api_base="http://127.0.0.1:9997/v1",
-            api_key="",
+            name="本地向量模型", deploy_type=DEPLOY_TYPE_LOCAL, vendor="",
+            model_name="my-local-embedding", api_base="http://127.0.0.1:9997/v1",
+            api_key="", dimension=768,
         ),
         tenant_id=TENANT_ID,
     )
-    assert record.dimension == model_catalog.LOCAL_EMBEDDING_MODELS[0].dimension
+    assert record.dimension == 768
+
+
+def test_local_model_dimension_can_be_updated(db: Session):
+    record = ai_model_service.create(
+        db,
+        embedding_payload(
+            name="本地向量模型", deploy_type=DEPLOY_TYPE_LOCAL, vendor="",
+            model_name="my-local-embedding", api_base="http://127.0.0.1:9997/v1",
+            api_key="", dimension=768,
+        ),
+        tenant_id=TENANT_ID,
+    )
+    updated = ai_model_service.update_model(db, record, AiModelUpdate(dimension=512))
+    assert updated.dimension == 512
+
+
+def test_dimension_out_of_range_rejected():
+    with pytest.raises(ValueError):
+        embedding_payload(dimension=0)
+    with pytest.raises(ValueError):
+        embedding_payload(dimension=40000)
+
+
+def test_local_model_can_be_any_type(db: Session):
+    record = ai_model_service.create(
+        db,
+        AiModelCreate(
+            name="本地大模型", model_type=MODEL_TYPE_LLM, deploy_type=DEPLOY_TYPE_LOCAL,
+            vendor="", model_name="my-local-llm", api_base="http://127.0.0.1:8000/v1",
+        ),
+        tenant_id=TENANT_ID,
+    )
+    assert record.model_type == MODEL_TYPE_LLM
+    assert record.dimension is None
 
 
 def test_client_dimension_ignored_for_catalog_models(db: Session):
@@ -148,13 +178,14 @@ def test_update_rederives_dimension_from_new_model_name(db: Session):
     assert updated.dimension == 1536
 
 
-def test_update_rejects_model_name_outside_catalog(db: Session):
-    """换模型名时同样只认目录候选：改成目录外的名字直接被拦。"""
+def test_update_allows_manual_model_name(db: Session):
+    """换模型名时允许目录外的名字；维度查不到时保留原值。"""
     record = ai_model_service.create(db, embedding_payload(), tenant_id=TENANT_ID)
-    with pytest.raises(ai_model_service.ModelValidationError):
-        ai_model_service.update_model(
-            db, record, AiModelUpdate(model_name="another-endpoint-id")
-        )
+    updated = ai_model_service.update_model(
+        db, record, AiModelUpdate(model_name="another-endpoint-id")
+    )
+    assert updated.model_name == "another-endpoint-id"
+    assert updated.dimension == 1024
 
 
 def test_update_keeps_legacy_dimension_and_allows_other_edits(db: Session):

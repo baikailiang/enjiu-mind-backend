@@ -57,17 +57,6 @@ def get_current_active_user(
     return current_user
 
 
-def get_current_superuser(
-    current_user: Annotated[User, Depends(get_current_active_user)],
-) -> User:
-    if not current_user.is_superuser:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="需要超级管理员权限",
-        )
-    return current_user
-
-
 def get_permission_context(
     current_user: Annotated[User, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
@@ -101,7 +90,7 @@ def require_org_admin(ctx: PermissionDep) -> PermissionContext:
     注意各端点自身的**范围过滤**仍要按 ctx.tenant_id 收口：这个守卫只回答
     「你是不是管理员」，不回答「这个目标归不归你管」。
     """
-    if ctx.is_superuser or ctx.tenant_role in ("owner", "admin"):
+    if ctx.tenant_role in ("owner", "admin"):
         return ctx
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,

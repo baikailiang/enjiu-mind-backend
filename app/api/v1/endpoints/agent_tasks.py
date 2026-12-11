@@ -345,9 +345,10 @@ def _member_model(
     record = db.get(AiModel, int(model_id))
     if (
         record is None
-        or not record.enabled
         or record.model_type != "llm"
         or record.tenant_id not in (0, tenant_id)
+        # 平台模型还要求本租户有有效授权；本组织模型要求同租户（上面已判）
+        or not ai_model_service.is_model_usable(db, record, tenant_id)
     ):
         return None
     vendor = (record.vendor or "").strip().lower()

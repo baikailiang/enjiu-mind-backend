@@ -31,9 +31,6 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base_class import Base
 
-#: 平台级词条（全平台共享）
-PLATFORM_TENANT_ID = 0
-
 # 标准状态
 STANDARD_STATUS_DRAFT = "draft"
 STANDARD_STATUS_PUBLISHED = "published"
@@ -76,8 +73,8 @@ class _OntologyMixin:
     id: Mapped[int] = mapped_column(
         Integer, primary_key=True, autoincrement=True, comment="主键")
     tenant_id: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=PLATFORM_TENANT_ID, index=True,
-        comment="租户 id；0=平台级（全平台共享），非 0=租户自定义")
+        Integer, nullable=False, index=True,
+        comment="所属组织；词表只属于本组织")
     created_at: Mapped[datetime] = mapped_column(
         DateTime, nullable=False, server_default=func.now(), comment="创建时间")
     updated_at: Mapped[Optional[datetime]] = mapped_column(
@@ -276,8 +273,7 @@ class KgOntologyRelease(Base):
     id: Mapped[int] = mapped_column(
         Integer, primary_key=True, autoincrement=True, comment="主键")
     tenant_id: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=PLATFORM_TENANT_ID,
-        comment="发布范围；0=平台级（平台词条 + 本租户词条）")
+        Integer, nullable=False, comment="发布范围：本组织")
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default=RELEASE_STATUS_PENDING,
         comment="pending / projected / failed")

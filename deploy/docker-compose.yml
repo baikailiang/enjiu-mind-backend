@@ -12,7 +12,7 @@
 #
 # 可选组件用 profiles 控制（在 .env 的 COMPOSE_PROFILES 中列出）：
 #   storage=MinIO  vector=Milvus+TEI  graph=Neo4j  memory=mem0（两个引擎常驻）
-#   sandbox=OpenSandbox  channels=钉钉/飞书/企微  frontend=Next 前端  proxy=nginx
+#   sandbox=OpenSandbox  frontend=Next 前端  proxy=nginx
 #
 # 安全提醒：OpenSandbox 需要挂载宿主 Docker socket，等同于宿主 root 权限，
 # 只应部署在专用机器上，8090 端口不要暴露公网。
@@ -528,7 +528,7 @@ services:
       start_period: 60s
 
   # 拆分部署（profile=split）：api 之外再起两个只挂对应路由的进程。
-  # 默认不启动，`--profile split` 时才生效；nginx 的 RUNTIME_UPSTREAM 指向 runtime-api。
+  # 默认不启动，`--profile split` 时才生效；nginx 的 RUNTIME_UPSTREAM 指向 runtime-api（连接器 OAuth 回调）。
   admin-api:
     <<: *backend
     profiles: ["split"]
@@ -561,16 +561,6 @@ services:
       retries: 5
       start_period: 60s
 
-  runtime-worker:
-    <<: *backend
-    profiles: ["split"]
-    command: ["runtime-worker"]
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
   worker:
     <<: *backend
     command: ["worker"]
@@ -583,36 +573,6 @@ services:
   beat:
     <<: *backend
     command: ["beat"]
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  channel-dingtalk:
-    <<: *backend
-    profiles: ["channels"]
-    command: ["channel-dingtalk"]
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  channel-feishu:
-    <<: *backend
-    profiles: ["channels"]
-    command: ["channel-feishu"]
-    depends_on:
-      mysql:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-
-  channel-generic:
-    <<: *backend
-    profiles: ["channels"]
-    command: ["channel-generic"]
     depends_on:
       mysql:
         condition: service_healthy

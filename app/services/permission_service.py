@@ -39,21 +39,47 @@ log = logging.getLogger(__name__)
 MAX_SCOPE_ANCESTRY = 8
 
 
+def active_platform_authorization_exists(model, tenant_id: int):
+    """SQL 条件：某条平台模型对某租户是否存在**有效**授权。
+
+    有效 = 行存在、`status='authorized'`、且未过期（`expires_at` 为空表示永久）。
+    列表可见性与运行时解析共用这一段条件，防止出现「列表里看得到、调用时解析
+    不到」或反向的错位。模型删除时授权行由服务层一并清理，这里不做级联判断。
+    """
+    from sqlalchemy import or_, select
+
+    from app.models.ai_model_access import (
+        ACCESS_STATUS_AUTHORIZED,
+        ModelTenantAccess,
+    )
+
+    return (
+        select(ModelTenantAccess.id)
+        .where(
+            ModelTenantAccess.model_id == model.id,
+            ModelTenantAccess.tenant_id == int(tenant_id),
+            ModelTenantAccess.status == ACCESS_STATUS_AUTHORIZED,
+            or_(
+                ModelTenantAccess.expires_at.is_(None),
+                ModelTenantAccess.expires_at > func.now(),
+            ),
+        )
+        .exists()
+    )
+
+
 @dataclass(frozen=True)
 class PermissionContext:
     """一次请求的钥匙包。所有读取路径的过滤都从它派生。"""
 
     user_id: int
     tenant_id: int
-    is_superuser: bool = False
     #: 用户所属组织（含祖先链）的 org_unit id 集合；空列表=无组织钥匙
     org_scopes: frozenset[int] = field(default_factory=frozenset)
     #: 用户在本组织成员表里的角色（owner/admin/member；None=未加入成员表）。
-    #: 组织管理类端点的权限判定读它（见 deps.require_org_admin）
+    #: 组织管理类端点的权限判定读它（见 deps.require_org_admin）；
+    #: 模型模块也按它放行：owner/admin 视为学校管理员。
     tenant_role: Optional[str] = None
-    #: 用户在本组织显式指定的「模型角色」code（tenant_members.org_role_code）。
-    #: 有值时模型权限从该 org 域角色取；为空则回落 tenant_role 硬编码映射。
-    org_role_code: Optional[str] = None
 
     # ── 关系库（SQLAlchemy）过滤条件 ─────────────────────────────────
 
@@ -70,8 +96,6 @@ class PermissionContext:
             kb_model.tenant_id == self.tenant_id,
             kb_model.tenant_id.is_(None),
         )
-        if self.is_superuser:
-            return [tenant_ok]
         visible = or_(
             kb_model.visibility.is_(None),
             kb_model.visibility == VISIBILITY_PUBLIC_TENANT,
@@ -98,8 +122,6 @@ class PermissionContext:
         """单行数据的可见性判定（详情接口 / 任务行用，不进 SQL）。"""
         if tenant_id is not None and tenant_id != self.tenant_id:
             return False
-        if self.is_superuser:
-            return True
         if visibility in (None, VISIBILITY_PUBLIC_TENANT):
             return True
         if visibility == VISIBILITY_SCOPE:
@@ -117,31 +139,35 @@ class PermissionContext:
 
     def can_manage_row(self, *, owner_id: Optional[int]) -> bool:
         """编辑 / 删除权限：所有者或超级管理员。"""
-        return self.is_superuser or owner_id == self.user_id
+        return owner_id == self.user_id
 
     # ── 模型中心的可见性（与知识库同构，归属轴换成「本租户 OR 平台级」）──────
 
     def model_read_conditions(self, model):
         """模型可见行的 WHERE 条件列表（调用方 and_ 起来）。
 
-        - **归属**：本租户的模型 OR 平台级（`PLATFORM_TENANT_ID`）。平台级是超管
-          显式共享出来的那一批，对所有组织可见；其余租户的模型一概看不见。
-        - **超级管理员**：本租户内全可见，**不跨租户** —— 与知识库同一条约定
-          （见 `kb_read_conditions`），跨租户查看属于平台运维，不做成产品功能。
+        - **本租户的模型**：本组织成员可见；
+        - **平台模型**：只对「平台超管」或「已被授权且授权未过期」的学校可见。
+          平台模型默认不授权给任何学校，由平台超管在「企业模型」里逐条授权；
+        - **超级管理员**：本租户内全可见且能看到全部平台模型，**不跨租户** ——
+          与知识库同一条约定（见 `kb_read_conditions`）。
 
-        本组织内**逐人**收窄的那一档（`visibility` 三档）已整体移除：现在
-        本组织的成员看到的就是本组织的全部模型 + 平台级，判定只剩归属这一层。
-        （去掉三档之后，超管与非超管的可见集合一致，两档合并成同一个条件。）
+        平台授权的判据统一在 `active_platform_authorization_exists`，运行时解析
+        （`ai_model_service._tenant_scope`）也用同一段条件，避免列表能看见、
+        实际却调不通（或反过来）。
         """
-        from sqlalchemy import or_
+        from sqlalchemy import and_, or_
 
         from app.models.ai_model import PLATFORM_TENANT_ID
 
-        tenant_ok = or_(
-            model.tenant_id == self.tenant_id,
-            model.tenant_id == PLATFORM_TENANT_ID,
-        )
-        return [tenant_ok]
+        own = model.tenant_id == self.tenant_id
+        platform = model.tenant_id == PLATFORM_TENANT_ID
+        return [
+            or_(
+                own,
+                and_(platform, active_platform_authorization_exists(model, self.tenant_id)),
+            )
+        ]
 
     def can_manage_model_row(self, entity: Any) -> bool:
         """模型的行级可写判定：平台级只有超管能改，其余必须同租户。
@@ -155,7 +181,8 @@ class PermissionContext:
 
         tenant_id = getattr(entity, "tenant_id", None)
         if tenant_id is None or int(tenant_id) == PLATFORM_TENANT_ID:
-            return self.is_superuser
+            # 平台级模型由外部平台同步，本服务内不可编辑
+            return False
         return int(tenant_id) == self.tenant_id
 
     # ── 向量库（Milvus）前置过滤表达式 ────────────────────────────────
@@ -167,8 +194,6 @@ class PermissionContext:
         表达式里的值全部来自 int()/白名单校验后的字段，无注入面。
         """
         tenant_part = f"tenant_id == {int(self.tenant_id)}"
-        if self.is_superuser:
-            return tenant_part
         scopes = sorted(int(s) for s in self.org_scopes)
         visibility_part = (
             f'(visibility == "{VISIBILITY_PUBLIC_TENANT}"'
@@ -219,7 +244,6 @@ def resolve_permission_context(
     以数据库记录为权威（防止前端伪造跨租户）。
     """
     user_id = int(getattr(user, "id", 0) or 0)
-    is_superuser = bool(getattr(user, "is_superuser", False))
     tenant_id = getattr(user, "tenant_id", None)
     if tenant_id is None and tenant_hint:
         try:
@@ -237,59 +261,39 @@ def resolve_permission_context(
             "解析用户组织钥匙失败，按无组织处理：user_id=%s", user_id, exc_info=True
         )
 
-    tenant_role, org_role_code = _load_tenant_roles(db, user_id, tenant_id)
+    tenant_role = _load_tenant_role(db, user_id, tenant_id)
 
     return PermissionContext(
         user_id=user_id,
         tenant_id=tenant_id,
-        is_superuser=is_superuser,
         org_scopes=org_scopes,
         tenant_role=tenant_role,
-        org_role_code=org_role_code,
     )
 
 
-def _load_tenant_roles(
+def _load_tenant_role(
     db: Session, user_id: int, tenant_id: int
-) -> tuple[Optional[str], Optional[str]]:
-    """用户在**本组织**成员表里的 (role, org_role_code)；无记录为 (None, None)。
+) -> Optional[str]:
+    """用户在本组织成员表里的 role（owner/admin/member）；无记录返回 None。
 
-    role 取值 owner / admin / member；org_role_code 是显式指定的模型角色 code
-    （可为 None）。数据源是 tenant_members 表（Tenant.id 体系）。与工作流模块的
-    wf_tenant_members 表完全独立 —— 那张表承载 WfTenant.id 体系下 workflow 内部
-    的租户隔离。任何异常都不外抛，回落 (None, None)。
+    数据源是 tenant_members 表（Tenant.id 体系）。任何异常都不外抛。
     """
     if user_id <= 0:
-        return None, None
+        return None
     try:
         from app.models.tenant import TenantMember
 
-        row = db.execute(
-            select(TenantMember.role, TenantMember.org_role_code).where(
+        return db.scalar(
+            select(TenantMember.role).where(
                 TenantMember.user_id == user_id,
                 TenantMember.tenant_id == tenant_id,
             )
-        ).first()
-        if row is None:
-            return None, None
-        return row[0], row[1]
+        )
     except Exception:  # noqa: BLE001
         log.warning(
             "解析用户组织角色失败，按普通成员处理：user_id=%s", user_id, exc_info=True
         )
-        # org_role_code 列可能尚未迁移（缺列会让上面的双列查询整体失败）：
-        # 退回只读 role，保证组织角色不因缺列而丢失
-        try:
-            from app.models.tenant import TenantMember
-
-            return db.scalar(
-                select(TenantMember.role).where(
-                    TenantMember.user_id == user_id,
-                    TenantMember.tenant_id == tenant_id,
-                )
-            ), None
-        except Exception:  # noqa: BLE001
-            return None, None
+        return None
 
 
 def _load_user_org_scopes(db: Session, user_id: int) -> frozenset[int]:
@@ -439,59 +443,24 @@ KB_PERM_READ = "kb.read"
 KB_PERM_CONTENT_WRITE = "kb.content.write"
 KB_PERM_MANAGE = "kb.manage"
 
-# 角色作用域：把「知识库角色」与「模型角色」拆成两套互不相干的角色。
-# kb 域只承载 kb.*、只在知识库成员管理分配；org 域只承载 model.*、
-# 只在组织成员管理分配。role_permissions 可据此过滤。
+# 角色作用域：kb 域只承载 kb.*、只在知识库成员管理分配。
 ROLE_SCOPE_KB = "kb"
-ROLE_SCOPE_ORG = "org"
 
 #: 无主知识库（`owner_id` 为空）的接管角色：本组织的所有者 / 管理员。
 #: 取值来自 `tenant_members.role`，由 `resolve_permission_context` 填进
 #: `PermissionContext.tenant_role`。见 `has_kb_permission` 里第二道判定。
 KB_TAKEOVER_TENANT_ROLES = ("owner", "admin")
 
-# 模型中心权限码。模型**有自己的归属**（`ai_models.tenant_id`，见 0032 迁移），
-# 所以在归属之上还叠了一层可写判定（`model_read_conditions` /
-# `can_manage_model_row`）；但权限码这一层没有「库成员表」那种逐资源的成员关系
-# 可查 —— 判定轴只能落到用户在本组织的角色（tenant_role / org_role_code）。
-MODEL_PERM_READ = "model.read"
-MODEL_PERM_CREATE = "model.create"
-MODEL_PERM_UPDATE = "model.update"
-MODEL_PERM_DELETE = "model.delete"
-
-#: 模型中心的全部权限码（权限目录 / 角色矩阵 / 超管全量授权共用）
-MODEL_PERMISSIONS: tuple[str, ...] = (
-    MODEL_PERM_READ,
-    MODEL_PERM_CREATE,
-    MODEL_PERM_UPDATE,
-    MODEL_PERM_DELETE,
-)
+#: 学校管理员：模型模块不再有 model.* 权限码，按本组织身份放行。
+SCHOOL_ADMIN_TENANT_ROLES = ("owner", "admin")
 
 #: 内置角色的权限集合 —— **兜底用**。
 #:
 #: 正常情况下从 `role_permissions` 表读；表还没建（迁移未跑）或查询失败时
 #: 回落到这份表，保证权限判定**永远不会因为缺表而放开**。
-#: 内容与 0024（知识库权限）+ 0030/0031（作用域拆分：kb / org 各一套）迁移灌入的一致：
-#: - kb 域（owner/editor）：只承载 kb.* —— 见 KB_ROLE_EDITOR 处关于「没有 viewer 只读档」的说明；
-#: - org 域（org_admin/org_member）：只承载 model.*。
 _BUILTIN_ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
     "owner": frozenset({KB_PERM_READ, KB_PERM_CONTENT_WRITE, KB_PERM_MANAGE}),
     "editor": frozenset({KB_PERM_READ, KB_PERM_CONTENT_WRITE}),
-    "org_admin": frozenset(MODEL_PERMISSIONS),
-    "org_member": frozenset({MODEL_PERM_READ}),
-}
-
-#: 组织角色（tenant_members.role）→ 模型权限，**未指定模型角色时的回落映射**。
-#:
-#: 成员在 `tenant_members.org_role_code` 上显式指定了模型角色时，判定走
-#: `role_permissions(db, org_role_code, scope=ROLE_SCOPE_ORG)`（见
-#: `model_permissions_for`）；为空时才回落到这份硬编码映射，保持改动前行为。
-#: owner / admin 为管理员（模型全量），member 只读；未加入成员名单（tenant_role
-#: 为 None）→ 连 model.read 都没有。
-_TENANT_ROLE_MODEL_PERMISSIONS: dict[str, frozenset[str]] = {
-    "owner": frozenset(MODEL_PERMISSIONS),
-    "admin": frozenset(MODEL_PERMISSIONS),
-    "member": frozenset({MODEL_PERM_READ}),
 }
 
 
@@ -582,7 +551,7 @@ def has_kb_permission(
     `tenant_id IS NULL` 是放行的，那是存量兼容红线），就能直接接管它、
     改它、删它。租户归属拿不准时**不放权**，交给平台超管处理。
     """
-    if ctx.is_superuser or getattr(kb, "owner_id", None) == ctx.user_id:
+    if getattr(kb, "owner_id", None) == ctx.user_id:
         return True
     # 无主库：由**本库所属租户**的所有者 / 管理员代管（tenant_role 来自 tenant_members）
     kb_tenant = getattr(kb, "tenant_id", None)
@@ -619,31 +588,9 @@ def can_manage_kb(db: Session, kb, ctx: "PermissionContext") -> bool:
     return has_kb_permission(db, kb, ctx, KB_PERM_MANAGE)
 
 
-def model_permissions_for(db: Session, ctx: "PermissionContext") -> frozenset[str]:
-    """当前用户对模型中心持有的权限集合。
-
-    - 平台超管：全量（模型是全局资源，超管本就是平台运维角色）；
-    - 显式指定了模型角色（`ctx.org_role_code`）：从该 org 域角色取权限，
-      与 `MODEL_PERMISSIONS` 取交集（org 角色理论上只承载 model.*，取交集是
-      防线，防止误配的 kb.* 混进来当成模型权限）；
-    - 否则：回落 `_TENANT_ROLE_MODEL_PERMISSIONS`（owner/admin 全量、member
-      只读）；无组织角色 = 空集（连查看都没有）。
-    """
-    if ctx.is_superuser:
-        return frozenset(MODEL_PERMISSIONS)
-    org_role_code = str(ctx.org_role_code or "").strip()
-    if org_role_code:
-        return role_permissions(
-            db, org_role_code, scope=ROLE_SCOPE_ORG, tenant_id=ctx.tenant_id
-        ) & frozenset(MODEL_PERMISSIONS)
-    return _TENANT_ROLE_MODEL_PERMISSIONS.get(str(ctx.tenant_role or ""), frozenset())
-
-
-def has_model_permission(
-    db: Session, ctx: "PermissionContext", permission: str
-) -> bool:
-    """模型维度的权限判定 —— 所有模型端点与前端菜单/按钮的统一入口。"""
-    return permission in model_permissions_for(db, ctx)
+def is_school_admin(ctx: "PermissionContext") -> bool:
+    """学校管理员：本组织 owner/admin。模型模块等管理入口按它放行。"""
+    return str(ctx.tenant_role or "") in SCHOOL_ADMIN_TENANT_ROLES
 
 
 def record_audit(

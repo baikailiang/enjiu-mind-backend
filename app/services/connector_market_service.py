@@ -698,8 +698,8 @@ def publish(
 
     if visibility not in VISIBILITY_VALUES:
         _fail("CONNECTOR_MARKET_BAD_VISIBILITY", "visibility 只能是 tenant / public")
-    if visibility == VISIBILITY_PUBLIC and not ctx.is_superuser:
-        _fail("CONNECTOR_MARKET_FORBIDDEN", "平台公共连接器只有平台管理员可以发布", 403)
+    if visibility == VISIBILITY_PUBLIC:
+        _fail("CONNECTOR_MARKET_FORBIDDEN", "公共连接器市场已下线，只支持本组织可见", 403)
 
     tenant_id = None if visibility == VISIBILITY_PUBLIC else ctx.tenant_id
     stmt = select(ConnectorMarketItem).where(ConnectorMarketItem.slug == package.slug)

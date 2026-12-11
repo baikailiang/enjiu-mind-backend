@@ -83,7 +83,7 @@ def capture_env(monkeypatch, tmp_path):
 
 def test_capture_is_idempotent_and_content_duplicate_is_skipped(capture_env):
     SessionFactory = capture_env
-    ctx = PermissionContext(user_id=1, tenant_id=1, is_superuser=True)
+    ctx = PermissionContext(user_id=1, tenant_id=1)
     with SessionFactory() as db:
         first = capture_service.create_capture(
             db,
@@ -142,7 +142,7 @@ def test_capture_is_idempotent_and_content_duplicate_is_skipped(capture_env):
 
 def test_settings_default_target_is_persisted(capture_env):
     SessionFactory = capture_env
-    ctx = PermissionContext(user_id=1, tenant_id=1, is_superuser=True)
+    ctx = PermissionContext(user_id=1, tenant_id=1)
     with SessionFactory() as db:
         result = capture_service.save_settings(
             db,

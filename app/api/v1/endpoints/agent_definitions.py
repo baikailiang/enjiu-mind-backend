@@ -77,7 +77,7 @@ def list_agent_definitions(
     include_prompt: bool = Query(False),
 ) -> dict[str, Any]:
     service.ensure_seed(db, ctx.tenant_id, user_id=user.id)
-    published_only = not (include_drafts and (ctx.is_superuser or ctx.tenant_role in ("owner", "admin")))
+    published_only = not (include_drafts and ctx.tenant_role in ("owner", "admin"))
     rows = service.list_definitions(
         db, ctx.tenant_id, published_only=published_only, team_only=team_only
     )

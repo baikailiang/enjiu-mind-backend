@@ -128,7 +128,7 @@ class Neo4jGraph:
         params: dict[str, Any] = {"limit": limit}
         if tenant_id is not None:
             where.append(
-                "(n.tenant_id = $t OR coalesce(n.tenant_id, 0) = 0)")
+                "n.tenant_id = $t")
             params["t"] = tenant_id
         if label:
             from app.services.knowledge_graph.schema import safe_label
@@ -155,7 +155,7 @@ class Neo4jGraph:
         where = ""
         params: dict[str, Any] = {"limit": limit}
         if tenant_id is not None:
-            where = "WHERE (r.tenant_id = $t OR coalesce(r.tenant_id, 0) = 0)"
+            where = "WHERE r.tenant_id = $t"
             params["t"] = tenant_id
         rows = self.run(
             f"MATCH (a)-[r]->(b) {where} "

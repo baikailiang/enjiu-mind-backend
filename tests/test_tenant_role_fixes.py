@@ -85,7 +85,7 @@ def _env(monkeypatch, tmp_path):
             db.add(User(id=uid, username=name, hashed_password="x", is_active=True,
                         tenant_id=tid))
         db.add(User(id=9, username="root", hashed_password="x", is_active=True,
-                    is_superuser=True, tenant_id=TENANT_A))
+                    tenant_id=TENANT_A))
 
         # 内置 kb 角色（owner / editor）—— 真实库里是数据，所以落到表里。
         for rid, code, name in ((1, "owner", "所有者"), (2, "editor", "可编辑")):
@@ -127,8 +127,7 @@ def _env(monkeypatch, tmp_path):
             d.close()
 
     def override_user():
-        return SimpleNamespace(id=state["user_id"], is_active=True, is_superuser=False,
-                               tenant_id=None, username="x")
+        return SimpleNamespace(id=state["user_id"], is_active=True, tenant_id=None, username="x")
 
     def override_ctx():
         with SessionFactory() as d:
@@ -311,11 +310,11 @@ class TestRolePermissionsTenantScope:
         with env.session_factory() as db:
             # A 租户只读；B 租户全量 —— code 相同（DB 层 uq_role_tenant_code 拦不住）
             db.add(Role(id=100, code="dept_lead", name="A系负责人",
-                        is_builtin=False, scope="org", tenant_id=TENANT_A))
-            db.add(RolePermission(role_id=100, permission_code="model.read"))
+                        is_builtin=False, scope="kb", tenant_id=TENANT_A))
+            db.add(RolePermission(role_id=100, permission_code="kb.read"))
             db.add(Role(id=101, code="dept_lead", name="B系负责人",
-                        is_builtin=False, scope="org", tenant_id=TENANT_B))
-            for perm in ("model.read", "model.create", "model.update", "model.delete"):
+                        is_builtin=False, scope="kb", tenant_id=TENANT_B))
+            for perm in ("kb.read", "kb.content.write", "kb.manage"):
                 db.add(RolePermission(role_id=101, permission_code=perm))
             db.commit()
 
@@ -324,26 +323,10 @@ class TestRolePermissionsTenantScope:
         self._seed_same_code_roles(env)
         with env.session_factory() as db:
             assert permission_service.role_permissions(
-                db, "dept_lead", tenant_id=TENANT_A) == frozenset({"model.read"})
+                db, "dept_lead", tenant_id=TENANT_A) == frozenset({"kb.read"})
             assert permission_service.role_permissions(
                 db, "dept_lead", tenant_id=TENANT_B) == frozenset(
-                {"model.read", "model.create", "model.update", "model.delete"})
-
-    def test_model_permissions_do_not_borrow_other_tenant_role(
-        self, monkeypatch, tmp_path
-    ):
-        """修复前：A 租户成员挂了 `dept_lead` 会拿到 B 租户那份全量模型权限。"""
-        env = _env(monkeypatch, tmp_path)
-        self._seed_same_code_roles(env)
-        with env.session_factory() as db:
-            db.query(TenantMember).filter(
-                TenantMember.tenant_id == TENANT_A, TenantMember.user_id == 4
-            ).update({"org_role_code": "dept_lead"})
-            db.commit()
-        with env.session_factory() as db:
-            ctx = permission_service.resolve_permission_context(db, db.get(User, 4))
-            assert permission_service.model_permissions_for(db, ctx) == frozenset(
-                {"model.read"})
+                {"kb.read", "kb.content.write", "kb.manage"})
 
     def test_builtin_roles_still_resolve_without_tenant_match(self, monkeypatch, tmp_path):
         """内置角色（tenant_id 为空）在任何租户下都照旧可取到权限。"""

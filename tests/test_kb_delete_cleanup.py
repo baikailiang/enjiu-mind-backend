@@ -77,8 +77,7 @@ def env(monkeypatch, tmp_path):
             d.close()
 
     def override_user():
-        return SimpleNamespace(id=state["user_id"], is_active=True, is_superuser=False,
-                               tenant_id=None, username="x")
+        return SimpleNamespace(id=state["user_id"], is_active=True, tenant_id=None, username="x")
 
     def override_ctx():
         with SessionFactory() as d:

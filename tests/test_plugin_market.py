@@ -81,9 +81,8 @@ def db():
 
 
 def _ctx(tenant_id: int = 1, *, role: str | None = "admin",
-         superuser: bool = False, user_id: int = 7) -> PermissionContext:
-    return PermissionContext(user_id=user_id, tenant_id=tenant_id,
-                             is_superuser=superuser, tenant_role=role)
+         user_id: int = 7) -> PermissionContext:
+    return PermissionContext(user_id=user_id, tenant_id=tenant_id, tenant_role=role)
 
 
 def _engine(db, tenant_id: int, url: str, token: str = "t") -> int:
@@ -107,16 +106,13 @@ def test_catalog_search_and_detail(index_file):
     assert e.value.code == "not_found"
 
 
-def test_shared_engine_requires_superuser(index_file, db):
+def test_shared_engine_is_not_installable(index_file, db):
     instance = _engine(db, 1, "http://shared:9000")
     _engine(db, 2, "http://shared:9000/")
 
     with pytest.raises(svc.PluginMarketError) as e:
         svc.resolve_install_target(db, _ctx(1), instance)
     assert e.value.code == "shared_engine"
-
-    _, _, scope = svc.resolve_install_target(db, _ctx(1, superuser=True), instance)
-    assert scope == "shared"
 
 
 def test_exclusive_engine_allows_org_admin_only(index_file, db):
@@ -135,17 +131,13 @@ def test_exclusive_engine_allows_org_admin_only(index_file, db):
     assert e.value.code == "other_tenant"
 
 
-def test_global_engine_requires_superuser(index_file, db, monkeypatch):
+def test_global_engine_is_not_installable(index_file, db, monkeypatch):
     monkeypatch.setattr(settings, "AGENT_TASK_ENGINE_URL", "http://global:9000")
     monkeypatch.setattr(settings, "AGENT_TASK_ENGINE_TOKEN", "global-token")
 
     with pytest.raises(svc.PluginMarketError) as e:
         svc.resolve_install_target(db, _ctx(1), None)
     assert e.value.code == "global_engine"
-
-    _, target, scope = svc.resolve_install_target(db, _ctx(1, superuser=True), None)
-    assert target.base_url == "http://global:9000"
-    assert scope == "global"
 
 
 def test_start_install_records_source_and_dispatches(index_file, db, monkeypatch):

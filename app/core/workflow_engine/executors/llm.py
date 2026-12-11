@@ -21,14 +21,27 @@ from app.core.config import settings
 from app.core.workflow_engine import image_input
 from app.services import dashscope_client, endpoint_router, volces_client, zhipu_client
 from app.core.workflow_engine.errors import ClassifiedError, ErrorCode
-from app.core.workflow_engine.executors.base import (
-    NodeExecutionContext,
-    NodeExecutionResult,
-    NodeExecutor,
-    TokenUsage,
-)
 
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class TokenUsage:
+    """一次 LLM 调用的 token 用量（工作流引擎移除后，这里是唯一出处）。"""
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "total_tokens": self.total_tokens,
+        }
 
 _DEFAULT_TIMEOUT = 120.0
 _MAX_TIMEOUT = 600.0
@@ -153,20 +166,16 @@ def _center_model_config(
     拿别的组织登记的密钥去调别人的端点，两害相权取其轻。
     """
     try:
-        from sqlalchemy import or_, select
+        from sqlalchemy import select
 
         from app.db.session import SessionLocal
-        from app.models.ai_model import PLATFORM_TENANT_ID, AiModel
+        from app.models.ai_model import AiModel
+        from app.services import ai_model_service
     except Exception:  # noqa: BLE001 - 依赖缺失时与查无记录同样处理
         return None
-    scope = (
-        AiModel.tenant_id == PLATFORM_TENANT_ID
-        if tenant_id is None
-        else or_(
-            AiModel.tenant_id == int(tenant_id),
-            AiModel.tenant_id == PLATFORM_TENANT_ID,
-        )
-    )
+    # 归属 + 平台授权条件：平台模型必须已授权给本租户才进入候选。tenant_id
+    # 为 None 时只认平台级，并按记录级 enabled 兜底（无租户可校验授权）。
+    scope = ai_model_service.tenant_model_scope(tenant_id)
     try:
         with SessionLocal() as db:  # type: ignore[call-arg]
             record = db.scalar(
@@ -715,273 +724,6 @@ async def chat_completion(
             usage=usage,
         )
     return text, usage, finish_reason
-
-
-class LlmExecutor(NodeExecutor):
-    node_type = "llm"
-
-    async def execute(self, ctx: NodeExecutionContext) -> NodeExecutionResult:
-        # 1. 连接配置快速失败（错误码 LLM_CONFIG_ERROR）
-        cfg = resolve_llm_config(
-            provider=str(ctx.get("provider") or "custom"),
-            model=str(ctx.get("model") or ""),
-            api_base=str(ctx.get("api_base") or ""),
-            api_key=str(ctx.get("api_key") or ""),
-            model_type=str(ctx.get("model_type") or ""),
-            node_id=ctx.node.id,
-            tenant_id=ctx.tenant_id,
-        )
-        # 2. 解析提示词与图片地址中的变量引用（images 支持数组，resolve_config 递归解析）
-        config = ctx.resolve_config(
-            {
-                "system_prompt": ctx.get("system_prompt") or "",
-                "prompt": ctx.get("prompt") or "",
-                "images": ctx.get("images") or [],
-            }
-        )
-        system_prompt = str(config.get("system_prompt") or "")
-        prompt = str(config.get("prompt") or "")
-
-        # 会话上下文：LLM 节点默认读取最近几轮（节点级开关已移除）；
-        # 轮数由全局配置控制，历史由应用层加载并裁剪。
-        history_messages: list[dict[str, str]] = []
-        if settings.WORKFLOW_LLM_HISTORY_ENABLED:
-            try:
-                turns = int(settings.WORKFLOW_LLM_HISTORY_TURNS or 6)
-            except (TypeError, ValueError):
-                turns = 6
-            turns = max(1, min(turns, 20))
-            for item in (ctx.conversation_history or [])[-(turns * 2):]:
-                if not isinstance(item, dict):
-                    continue
-                role = str(item.get("role") or "")
-                content = str(item.get("content") or "")
-                if role not in ("user", "assistant") or not content.strip():
-                    continue
-                history_messages.append({"role": role, "content": content})
-            if history_messages:
-                ctx.emit_log(
-                    "info",
-                    f"已注入 {len(history_messages)} 条会话历史（最近 {turns} 轮）",
-                )
-
-        # 长期记忆：运行前由应用层召回，这里只格式化注入。
-        # 无节点开关：只要有召回结果就注入；失败/为空时完全不影响。
-        memories = [str(item).strip() for item in (ctx.long_memory or []) if str(item).strip()]
-        if memories:
-            if len(memories) == 1 and "<memory-context>" in memories[0]:
-                # agent-engine 的通用召回内核已经生成完整上下文块与使用规则。
-                prompt = f"{memories[0]}\n\n{prompt}"
-                ctx.emit_log("info", "已注入 1 段长期记忆上下文")
-            else:
-                block = "\n".join(f"- {item}" for item in memories)
-                prompt = (
-                    "<memory-context>\n"
-                    "以下是从过往对话中沉淀的长期记忆（按类别标注）。使用规则：\n"
-                    "- 「当前任务上下文 / 已确认结论」用于衔接进度；遇到「上次、刚才、继续」等指代时"
-                    "据此消解，不要反问用户。\n"
-                    "- 「约束与要求」优先级最高，「用户偏好」次之；与本次输入冲突时以本次输入为准。\n"
-                    "- 「已知用户信息 / 已知知识」当作已有背景直接使用，不要复述，也不要说"
-                    "「我记得你……」「根据我的记忆……」这类话。\n"
-                    "- 「待补充知识」说明用户在这里还没弄懂：先用一两句话解释清楚，再给做法，"
-                    "不要假设用户已经知道。\n"
-                    "- 标有「（待确认）」的条目仅作参考，不确定时自然确认，不要当成事实。\n"
-                    "- 标有「（存在冲突）」的条目说明有多个未确认的说法并存：默认采用与本次输入一致的，"
-                    "必要时向用户说明存在不同说法。\n"
-                    "- 只引用与本次问题相关的内容，不要罗列全部记忆。\n\n"
-                    f"{block}\n"
-                    "</memory-context>\n\n"
-                    f"{prompt}"
-                )
-                ctx.emit_log("info", f"已注入 {len(memories)} 条长期记忆")
-
-        # 图片地址归一化：拍平嵌套数组、去空去重、最多 MAX_IMAGES 张。
-        # 超过上限不报错（用户多半是把数组整个拖进来的），但要说清丢了几张
-        image_refs = image_input.normalize_refs(config.get("images"))
-        dropped = image_input.count_refs(config.get("images")) - len(image_refs)
-        if dropped > 0:
-            ctx.emit_log(
-                "warn",
-                f"图片最多 {image_input.MAX_IMAGES} 张，已忽略多余的 {dropped} 张",
-            )
-
-        if not system_prompt and not prompt and not image_refs:
-            raise ClassifiedError(
-                ErrorCode.LLM_CONFIG_ERROR,
-                f"LLM 节点 {ctx.node.id} 的提示词为空",
-                suggestion="请在节点中填写 system_prompt 或 prompt（支持变量引用），或加入图片输入。",
-            )
-
-        # 3. 图片取值：URL / data URL / 上传资产 → 校验类型与体积 → base64 内联。
-        #    「先取值再拼消息」是有意为之：任何一张取不到都整体失败，避免少喂一张图
-        #    却拿到一个看起来正常的错误结论
-        async def _load_asset(asset_id: int) -> bytes:
-            from app.services import workflow_input_service as assets
-
-            try:
-                data, _info = await asyncio.to_thread(
-                    assets.read_asset_bytes,
-                    asset_id,
-                    tenant_id=ctx.tenant_id,
-                    workflow_id=ctx.workflow_id,
-                    kind=assets.KIND_IMAGE,
-                )
-            except assets.InputAssetError as exc:
-                raise ClassifiedError(
-                    ErrorCode.INPUT_ASSET_INVALID,
-                    str(exc),
-                    suggestion=exc.suggestion,
-                ) from exc
-            except assets.InputAssetStorageError as exc:
-                raise ClassifiedError(
-                    ErrorCode.IMAGE_FETCH_FAILED,
-                    str(exc),
-                    suggestion="稍后重试；若持续失败，请联系管理员检查对象存储。",
-                ) from exc
-            return data
-
-        image_parts: list[image_input.ImagePart] = (
-            await image_input.load_image_parts(image_refs, asset_loader=_load_asset)
-            if image_refs
-            else []
-        )
-        if image_parts:
-            model_type = str(ctx.get("model_type") or "").strip().lower()
-            if model_type and model_type != "vlm":
-                # 软提示不硬拦：model_type 只是用途声明，不是能力证明
-                # （deepseek-flash 登记成 vlm 能识图，qwen3.8-max 在 llm 分组里也能识图）
-                ctx.emit_log(
-                    "warn",
-                    "当前选的是「深度思考」模型。若它不支持图片，会返回 MODEL_NO_VISION 或空正文，"
-                    "可到模型中心换一个「视觉理解」模型。",
-                )
-            ctx.emit_log("info", f"已加载 {len(image_parts)} 张图片（合计 {sum(p.size for p in image_parts) // 1024}KB）")
-
-        image_detail = str(ctx.get("image_detail") or "auto").strip().lower()
-        messages: list[dict] = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.extend(history_messages)
-        if image_parts:
-            # content 数组形态：文字 + 图片分段（OpenAI 兼容结构，各厂商分支自己适配）
-            messages.append(
-                {
-                    "role": "user",
-                    "content": image_input.build_user_content(prompt, image_parts, image_detail),
-                }
-            )
-        elif prompt:
-            messages.append({"role": "user", "content": prompt})
-
-        # 温度：上界取半开区间 [0, 2) 的「最大合法值」1.99。
-        # 为什么不是 2.0：OpenAI 兼容协议上各家约束并不统一 —— 阿里云百炼的
-        # 兼容端点明确要求 [0.0, 2.0)，填满 2.0 会被上游裸 400 拒绝
-        # （真机实测 W5B：`Temperature should be in [0.0, 2.0)`，且是英文原文，
-        # 用户既看不懂也改不动）。钳到 1.99 既不会把合法请求变成非法，
-        # 也不静默吞掉用户意图 —— 真顶到上界时打一条 warn 说清楚。
-        raw_temperature = ctx.get("temperature")
-        temperature = _num(raw_temperature, 0.7, 0.0, _MAX_TEMPERATURE)
-        if _at_temperature_ceiling(raw_temperature):
-            ctx.emit_log(
-                "warn",
-                f"温度超出部分厂商的取值上限（[0, 2) 半开区间），"
-                f"本次按 {_MAX_TEMPERATURE:g} 执行。要更强的发散性建议改提示词，"
-                "继续拉高温度只会被上游拒绝。",
-            )
-        max_tokens = ctx.get("max_tokens")
-        if image_parts and max_tokens:
-            try:
-                budget = int(max_tokens)
-            except (TypeError, ValueError):
-                budget = 0
-            if 0 < budget < _VISION_MIN_MAX_TOKENS:
-                # 只顶「明显会空正文」的配置，并留一条 warn —— 静默改用户的参数
-                # 比空正文更讨厌，所以必须让他看见
-                ctx.emit_log(
-                    "warn",
-                    f"带图请求的 max_tokens={budget} 偏小（思考过程会先吃掉预算），"
-                    f"本次按 {_VISION_MIN_MAX_TOKENS} 执行",
-                )
-                max_tokens = _VISION_MIN_MAX_TOKENS
-        timeout = _clamp_timeout(ctx.get("timeout"))
-        want_stream = ctx.stream_enabled and ctx.get("stream", True) is not False
-
-        # 「输出给最终用户」：生成过程中的增量同时推给 answer 通道（给最终用户看的流）。
-        #
-        # 为什么只有 LLM 节点能做到**真**流式：answer / end 节点都在上游跑完之后才执行，
-        # 手里只有完整文本，只能切块「假装」逐字（首字延迟 = 整个生成时间）。只有这里
-        # 拿得到模型真实的 token 流，所以首字延迟就是模型的第一个 token。
-        #
-        # 注意：下面各条厂商链路（通用 OpenAI 兼容 / dashscope / zhipu / volces）在
-        # **非流式**时也会拿完整文本调一次 emit_delta，所以这里不需要再补一次兜底 ——
-        # 关掉「流式输出」只是变成「一次性推完整文本」。
-        # 「最终结果」是分支级的输出语义：条件分支各自标记一个最终 LLM，
-        # 运行时只执行命中的那条，所以不需要调用方预先知道节点 id。
-        is_result = ctx.get("is_result") is True
-
-        # 思考过程：默认透出（可被节点 show_reasoning=false 关闭）。
-        # 与正文分流：answer 通道只发正文，思考走独立的 reasoning 事件。
-        show_reasoning = ctx.get("show_reasoning") is not False
-        reasoning_parts: list[str] = []
-
-        def _emit_reasoning(chunk: str) -> None:
-            if not show_reasoning:
-                return
-            reasoning_parts.append(chunk)
-            ctx.emit_event("reasoning", {"chunk": chunk})
-
-        def _emit_delta(text_chunk: str) -> None:
-            ctx.emit_delta(text_chunk)  # 画布节点卡片（调试用）
-            if is_result:
-                # emit_event 由引擎补上 run_id / node_id，多个 LLM 节点时调用方可据此区分
-                ctx.emit_event("answer", {"chunk": text_chunk})
-
-        text, usage, finish_reason = await chat_completion(
-            cfg,
-            messages,
-            temperature=temperature,
-            max_tokens=int(max_tokens) if max_tokens else None,
-            timeout=timeout,
-            stream=want_stream,
-            emit_delta=_emit_delta,
-            emit_reasoning=_emit_reasoning,
-        )
-
-        metadata: dict[str, Any] = {
-            "inputs": {"system_prompt": system_prompt, "prompt": prompt},
-            "model": cfg.model,
-            "provider": cfg.provider,
-            "stream": want_stream,
-            "is_result": is_result,
-            "temperature": temperature,
-        }
-        reasoning_text = "".join(reasoning_parts)
-        if reasoning_text:
-            metadata["reasoning_chars"] = len(reasoning_text)
-        if image_parts:
-            # 只记元信息：metadata 是 JSON 落库字段，把 base64 塞进去会让单行涨到
-            # 几 MB，运行记录表与诊断接口一起变慢（缩略图走单独取流端点）
-            metadata["images"] = [
-                {
-                    "source": part.source,
-                    "mime": part.mime,
-                    "bytes": part.size,
-                    "origin": part.origin,
-                }
-                for part in image_parts
-            ]
-            metadata["image_detail"] = image_detail
-        return NodeExecutionResult(
-            outputs={
-                "text": text,
-                "reasoning_content": reasoning_text,
-                "model": cfg.model,
-                "finish_reason": finish_reason or "",
-                "usage": usage.to_dict(),
-            },
-            metadata=metadata,
-            usage=usage,
-        )
 
 
 def _env(key: str, _provider: str) -> str:

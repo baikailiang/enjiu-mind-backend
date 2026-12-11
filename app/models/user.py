@@ -26,9 +26,6 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(
         Boolean, default=True, nullable=False, comment="是否启用"
     )
-    is_superuser: Mapped[bool] = mapped_column(
-        Boolean, default=False, nullable=False, comment="是否为超级管理员"
-    )
     # 多租户归属。可空：存量用户与未分配用户由读取侧兜底为默认租户（id=1），
     # 回填脚本会把历史值补齐
     tenant_id: Mapped[Optional[int]] = mapped_column(

@@ -37,6 +37,7 @@ from app.models.ai_model import (
     PLATFORM_TENANT_ID,
     AiModel,
 )
+from app.models.ai_model_access import ModelTenantAccess
 from app.models.knowledge import KnowledgeBase
 from app.models.tenant import PermissionAudit, Tenant
 from app.models.user import User
@@ -100,6 +101,15 @@ def _seed(db) -> None:
         dimension=1024, is_default=False, enabled=True, remark="",
         tenant_id=PLATFORM_TENANT_ID, owner_id=1,
     ))
+    # 平台模型 3 授权给甲乙两校（新语义：企业模型按校授权后可见）
+    db.add(ModelTenantAccess(
+        tenant_id=TENANT_A, model_id=3, status="authorized",
+        school_enabled=True, remark="", granted_by=1,
+    ))
+    db.add(ModelTenantAccess(
+        tenant_id=TENANT_B, model_id=3, status="authorized",
+        school_enabled=True, remark="", granted_by=1,
+    ))
     # 两个组织的知识库，用于验证「以库为锚点」的模型解析
     db.add(KnowledgeBase(id=7, name="甲库", description="d", tenant_id=TENANT_A,
                          visibility="PUBLIC_TENANT", owner_id=2))
@@ -119,16 +129,15 @@ def _db():
     return session
 
 
-def _ctx(user_id: int, tenant_id: int, role: str, *, superuser: bool = False
-         ) -> PermissionContext:
+def _ctx(user_id: int, tenant_id: int, role: str) -> PermissionContext:
     """直接构造钥匙包，不走 resolve（本文件测的是归属判定，不是成员表解析）。"""
     return PermissionContext(
-        user_id=user_id, tenant_id=tenant_id, is_superuser=superuser,
+        user_id=user_id, tenant_id=tenant_id,
         org_scopes=frozenset(), tenant_role=role,
     )
 
 
-SUPER = _ctx(1, TENANT_A, "owner", superuser=True)
+SUPER = _ctx(1, TENANT_A, "owner")
 ADMIN_A = _ctx(2, TENANT_A, "admin")
 ADMIN_B = _ctx(3, TENANT_B, "admin")
 MEMBER_A = _ctx(4, TENANT_A, "member")
@@ -156,7 +165,7 @@ def _api_env():
 
     def override_user():
         return SimpleNamespace(id=state["user_id"], is_active=True,
-                               is_superuser=state["user_id"] == 1, tenant_id=None,
+                               tenant_id=None,
                                username="x")
 
     def override_ctx():
@@ -182,7 +191,7 @@ class TestVisibility:
         assert {m.id for m in items} == {1, 3, 5}
         assert total == 3
 
-    def test_superuser_does_not_cross_tenant(self):
+    def test_owner_does_not_cross_tenant(self):
         """超管**不跨租户**：他在甲组织，看到的就还是甲组织的 + 平台级的。
 
         跨租户查看是平台运维的事，不做成产品视图（与知识库同一条约定）。
@@ -211,13 +220,13 @@ class TestVisibility:
         assert ai_model_service.get_visible(db, 3, ADMIN_B) is not None  # 平台级
 
     def test_platform_model_visible_but_not_manageable(self):
-        """平台级模型人人可见，但只有超管能改 —— 可见 ≠ 可写。"""
+        """已授权的企业模型可见，但学校端一律只读 —— 可见 ≠ 可写。"""
         db = _db()
         platform = ai_model_service.get_visible(db, 3, ADMIN_A)
         assert platform is not None
         assert ADMIN_A.can_manage_model_row(platform) is False
         assert ADMIN_B.can_manage_model_row(platform) is False
-        assert SUPER.can_manage_model_row(platform) is True
+        assert SUPER.can_manage_model_row(platform) is False
 
     def test_own_tenant_model_manageable(self):
         db = _db()
@@ -261,27 +270,12 @@ class TestApiIsolation:
         env.state["user_id"] = 2
         resp = env.client.put("/models/3", json={"remark": "想改平台级"})
         assert resp.status_code == 403
-        assert "超级管理员" in resp.json()["detail"]
+        assert "外部平台" in resp.json()["detail"]
 
     def test_platform_model_delete_gets_403(self):
         env = _api_env()
         env.state["user_id"] = 2
         assert env.client.delete("/models/3").status_code == 403
-
-    def test_superuser_can_manage_platform_model(self):
-        env = _api_env()
-        env.state["user_id"] = 1  # 超管
-        resp = env.client.put("/models/3", json={"remark": "平台统一维护"})
-        assert resp.status_code == 200
-        assert resp.json()["scope"] == "platform"
-
-    def test_member_cannot_write(self):
-        """member 只有 model.read：改 / 删 / 设默认一律 403。"""
-        env = _api_env()
-        env.state["user_id"] = 4
-        assert env.client.put("/models/1", json={"remark": "x"}).status_code == 403
-        assert env.client.delete("/models/1").status_code == 403
-        assert env.client.post("/models/1/default").status_code == 403
 
     def test_list_response_flags_scope_and_can_manage(self):
         """响应里的 scope / can_manage 由后端算好，前端不必自己再判一遍。"""
@@ -323,34 +317,8 @@ class TestCreateOwnership:
             record = db.get(AiModel, body["id"])
             assert record.tenant_id == TENANT_A and record.owner_id == 2
 
-    def test_org_admin_cannot_share_to_platform(self):
-        """归属不接受请求体指定：普通组织管理员勾「共享给全平台」一律 403。"""
-        env = _api_env()
-        env.state["user_id"] = 2
-        resp = env.client.post("/models", json={
-            "name": "想共享的", "model_type": "llm", "deploy_type": "cloud",
-            "vendor": "zhipu", "model_name": "glm-4",
-            "api_base": "https://open.bigmodel.cn/api/paas/v4", "api_key": "k",
-            "share_platform": True,
-        })
-        assert resp.status_code == 403
-        assert "超级管理员" in resp.json()["detail"]
-
-    def test_superuser_can_share_to_platform(self):
-        env = _api_env()
-        env.state["user_id"] = 1
-        resp = env.client.post("/models", json={
-            "name": "平台公共大模型", "model_type": "llm", "deploy_type": "cloud",
-            "vendor": "zhipu", "model_name": "glm-4-plus",
-            "api_base": "https://open.bigmodel.cn/api/paas/v4", "api_key": "k",
-            "share_platform": True,
-        })
-        assert resp.status_code == 201, resp.text
-        body = resp.json()
-        assert body["tenant_id"] == PLATFORM_TENANT_ID and body["scope"] == "platform"
-
-    def test_superuser_default_is_own_tenant(self):
-        """超管不勾选时同样落**本组织** —— 「默认归本组织 + 显式勾选才能共享」。"""
+    def test_create_always_lands_own_tenant(self):
+        """无论谁建，一律落**本组织**。"""
         env = _api_env()
         env.state["user_id"] = 1
         resp = env.client.post("/models", json={

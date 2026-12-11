@@ -297,7 +297,7 @@ def api_env(tmp_path, monkeypatch):
 
     def override_user():
         return SimpleNamespace(
-            id=1, is_active=True, is_superuser=False, tenant_id=1, username="alice"
+            id=1, is_active=True, tenant_id=1, username="alice"
         )
 
     def override_ctx():

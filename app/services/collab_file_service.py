@@ -42,7 +42,7 @@ def task_file_snapshots(db: Session, project_id: str, ids: list[str]) -> list[di
 
 def task_file_context(db: Session, task: AgentTask) -> str:
     from app.core.workflow_engine.executors.document import _do_extract
-    from app.services.workflow_input_service import KIND_DOCUMENT, prepare_upload
+    from app.services.document_upload import prepare_document
 
     pinned = json.loads(task.collab_files_json or "[]")
     if not pinned:
@@ -59,7 +59,7 @@ def task_file_context(db: Session, task: AgentTask) -> str:
                 data = stream.read(MAX_TASK_BYTES + 1)
             if len(data) != file.size or sha256(data).hexdigest() != file.sha256:
                 raise ValueError("file contents do not match pinned checksum")
-            validated = prepare_upload(KIND_DOCUMENT, file.name, data)
+            validated = prepare_document(file.name, data)
             if validated.ext in {".txt", ".md", ".csv"}:
                 text = validated.data.decode("utf-8")
             else:

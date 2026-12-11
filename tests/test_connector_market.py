@@ -224,7 +224,7 @@ def fixture(tmp_path, monkeypatch):
             User(id=1, username="admin", tenant_id=1, hashed_password="unused"),
             User(id=2, username="member", tenant_id=1, hashed_password="unused"),
             User(id=3, username="other", tenant_id=2, hashed_password="unused"),
-            User(id=4, username="root", tenant_id=1, is_superuser=True, hashed_password="unused"),
+            User(id=4, username="root", tenant_id=1, hashed_password="unused"),
         ])
         db.commit()
 
@@ -247,7 +247,6 @@ def fixture(tmp_path, monkeypatch):
         return PermissionContext(
             user_id=int(request.headers.get("x-test-user", "1")),
             tenant_id=int(request.headers.get("x-test-tenant", "1")),
-            is_superuser=request.headers.get("x-test-superuser") == "1",
             tenant_role="admin",
         )
 
@@ -524,16 +523,6 @@ def test_tenant_isolation_and_public_visibility(fixture):
 
     denied = publish(client, make_package(slug="public-connector"), visibility="public")
     assert denied.status_code == 403, denied.text
-    allowed = publish(
-        client, make_package(slug="public-connector"), visibility="public", superuser=True
-    )
-    assert allowed.status_code == 201, allowed.text
-    assert allowed.json()["item"]["visibility"] == "public"
-    assert client.get("items/public-connector", headers=other).status_code == 200
-    assert client.get("bundles/public-connector/download", headers=other).status_code == 200
-    assert [row["slug"] for row in client.get("", headers=other).json()["items"]] == [
-        "public-connector"
-    ]
     assert client.get("items/demo-connector", headers=other).status_code == 404
 
 

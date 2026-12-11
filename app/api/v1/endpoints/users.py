@@ -31,7 +31,6 @@ from app.api.deps import (
     OrgAdminDep,
     PermissionDep,
     get_current_active_user,
-    get_current_superuser,
     get_db,
 )
 from app.models.tenant import Tenant, TenantMember
@@ -53,16 +52,10 @@ def _effective_tenant_of(user: User) -> int:
 
 
 def _assert_target_in_scope(ctx, user: User) -> None:
-    """组织管理员只能操作**本组织且非超管**的目标；超管不受限。
+    """只能操作**本组织**的成员；边界只在这里。
 
-    统一在读取 / 修改 / 详情三处调用，边界只有这一个出处。
+    统一在读取 / 修改 / 详情三处调用。
     """
-    if ctx.is_superuser:
-        return
-    if user.is_superuser:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="无权操作超级管理员账号"
-        )
     if _effective_tenant_of(user) != ctx.tenant_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="该成员不在你的组织内"
@@ -110,7 +103,7 @@ def _admin_query():
     """
     effective_tenant = func.coalesce(User.tenant_id, DEFAULT_TENANT_ID)
     return (
-        select(User, Tenant.name, TenantMember.role, TenantMember.org_role_code)
+        select(User, Tenant.name, TenantMember.role)
         .outerjoin(Tenant, Tenant.id == effective_tenant)
         .outerjoin(
             TenantMember,
@@ -122,12 +115,11 @@ def _admin_query():
 
 def _rows_to_out(rows) -> List[UserAdminOut]:
     items: List[UserAdminOut] = []
-    for user, tenant_name, tenant_role, org_role_code in rows:
+    for user, tenant_name, tenant_role in rows:
         item = UserAdminOut.model_validate(user)
-        # tenant_name / tenant_role / org_role_code 不是 users 表的列，是 join 查出来的，手动填
+        # tenant_name / tenant_role 不是 users 表的列，是 join 查出来的，手动填
         item.tenant_name = tenant_name
         item.tenant_role = tenant_role
-        item.org_role_code = org_role_code
         items.append(item)
     return items
 
@@ -147,15 +139,10 @@ def list_users(
     limit: int = Query(default=50, ge=1, le=200),
     q: Optional[str] = Query(default=None, description="按用户名模糊搜索"),
 ) -> List[UserAdminOut]:
-    """成员列表，带组织名与组织内角色。
-
-    平台超管看全部（跨组织分配归属要用）；**组织管理员只看本组织成员** ——
-    这是 P1 权限下放后最关键的一处收口，漏了就是横向越权。
-    """
+    """成员列表，带组织名与组织内角色 —— 只看本组织成员。"""
     stmt = _admin_query().order_by(User.id.asc())
-    if not ctx.is_superuser:
-        effective_tenant = func.coalesce(User.tenant_id, DEFAULT_TENANT_ID)
-        stmt = stmt.where(effective_tenant == ctx.tenant_id)
+    effective_tenant = func.coalesce(User.tenant_id, DEFAULT_TENANT_ID)
+    stmt = stmt.where(effective_tenant == ctx.tenant_id)
     if q and q.strip():
         stmt = stmt.where(User.username.like(f"%{q.strip()}%"))
     return _rows_to_out(db.execute(stmt.offset(skip).limit(limit)).all())
@@ -172,43 +159,16 @@ def create_user(
     ctx: OrgAdminDep,
     db: Annotated[Session, Depends(get_db)],
 ) -> UserAdminOut:
-    """新建成员。
-
-    平台超管：可选归属组织。
-    组织管理员：**强制建进自己所在的组织**、角色只能选成员或管理员（owner 只能
-    由平台侧授予）。超级管理员由初始化脚本指定，界面与接口都不再授予。
-    """
-    if body.is_superuser:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="超级管理员由平台初始化指定，不能通过界面创建",
-        )
-    if not ctx.is_superuser:
-        # 组织管理员建人只能给「成员」角色 —— 授予「管理员/所有者」是平台动作，
-        # 否则邀请者可以造出和自己同级的账号，把组织管出去
-        if body.tenant_role in ("owner", "admin"):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="组织管理员新建的成员只能是「成员」角色",
-            )
-        body.tenant_id = ctx.tenant_id
-        body.tenant_role = "member"
-
+    """新建成员：一律建进当前组织，组织角色为「成员」。"""
     if user_service.get_by_username(db, body.username):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"用户名「{body.username}」已存在",
         )
-    if body.tenant_id is not None and db.get(Tenant, body.tenant_id) is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="组织不存在")
 
-    user = user_service.create(db, user_in=body)
-
-    # 查一下组织名，审计里显示名称比 #id 好读
-    tenant_name = None
-    if user.tenant_id is not None:
-        t = db.get(Tenant, user.tenant_id)
-        tenant_name = t.name if t else None
+    user = user_service.create(
+        db, user_in=body, tenant_id=ctx.tenant_id, tenant_role="member"
+    )
 
     permission_service.record_audit(
         db,
@@ -216,12 +176,7 @@ def create_user(
         actor_id=ctx.user_id,
         action="create_user",
         target=f"user:{user.id}",
-        detail={
-            "username": user.username,
-            "tenant_id": user.tenant_id,
-            "tenant_name": tenant_name,
-            "is_superuser": user.is_superuser,
-        },
+        detail={"username": user.username},
     )
     return _load_one(db, user.id)
 
@@ -239,7 +194,7 @@ def update_me(
     用 `model_fields_set` 而不是 `xxx is not None` 来判断「有没有碰这些字段」：
     显式传 `null` 时前者能识别出来、后者会漏过去（然后写库报非空约束）。
     """
-    forbidden = user_in.model_fields_set & {"is_active", "is_superuser", "tenant_id"}
+    forbidden = user_in.model_fields_set & {"is_active", "tenant_id"}
     if forbidden:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -354,31 +309,15 @@ def update_user(
     ctx: OrgAdminDep,
     db: Annotated[Session, Depends(get_db)],
 ) -> UserAdminOut:
-    """改别人的状态 / 超管标记 / 归属组织 / 重置密码。
+    """改别人的状态 / 重置密码。
 
-    平台超管不受限（也是「把 admin 之外的人变成超管」的唯一口子）；
-    组织管理员只能改**本组织且非超管**的目标，且调归属组织（tenant_id）、
-    超管标记（is_superuser）两个字段对组织管理员关闭 —— 那是平台运营动作。
+    只能改**本组织且非超管**的目标；所属组织不可通过接口变更
+    （这个项目只有学校端，成员归属在创建时就定了）。
     """
     user = user_service.get_by_id(db, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="用户不存在")
     _assert_target_in_scope(ctx, user)
-
-    if not ctx.is_superuser:
-        forbidden = body.model_fields_set & {"tenant_id", "is_superuser"}
-        if forbidden:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="调整所属组织与超管标记需要平台管理员",
-            )
-    # 超管标记对所有人关闭：超级管理员由平台初始化指定，界面与接口都不再变更
-    # （防止「不能停用自己的账号」那组防线被绕过的同时，也统一了口径）
-    if "is_superuser" in body.model_fields_set:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="超级管理员由平台初始化指定，不能通过界面变更",
-        )
 
     # 防自锁：把自己停用或摘掉超管，在只有一个超管时等于把系统锁死。
     # 拦住之后「至少还有一个超管」这条不变量天然成立，不用再单独数人头。
@@ -387,26 +326,12 @@ def update_user(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="不能停用自己的账号"
             )
-        if body.is_superuser is False:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="不能取消自己的超级管理员权限",
-            )
-
-    if "tenant_id" in body.model_fields_set and body.tenant_id is not None:
-        if db.get(Tenant, body.tenant_id) is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="组织不存在")
 
     user, changed = user_service.admin_update(db, db_user=user, user_in=body)
 
     # 只记字段名，不记值 —— 其中可能有 password
     if changed:
         detail: dict = {"username": user.username, "fields": changed}
-        # 如果改了组织归属，把新组织名塞进去（历史记录里能直接看到）
-        if "tenant_id" in changed and user.tenant_id is not None:
-            t = db.get(Tenant, user.tenant_id)
-            if t is not None:
-                detail["tenant_name"] = t.name
         permission_service.record_audit(
             db,
             tenant_id=ctx.tenant_id,
@@ -450,8 +375,6 @@ def delete_user(
 
     if user.id == ctx.user_id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="不能删除自己")
-    if user.is_superuser:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="超级管理员不能删除")
 
     # 1. 强依赖表：user_org_units / kb_members / tenant_members
     #    tenant_members 是设置/权限体系（Tenant.id）。工作流模块已不再自建租户

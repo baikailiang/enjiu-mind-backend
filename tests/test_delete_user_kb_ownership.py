@@ -182,7 +182,7 @@ class TestDeleteUserTransfersKbOwnership:
         assert env.client.delete(f"/users/{ADMIN_ACTOR}").status_code == 400  # 自己
         with env.session_factory() as db:
             db.add(User(id=99, username="root", hashed_password="x",
-                        tenant_id=1, is_superuser=True))
+                        tenant_id=1))
             db.commit()
         # 超管目标：非超管执行人被 `_assert_target_in_scope` 挡在 403
         # （超管执行人则会在 is_superuser 分支拿到 400）—— 两条路都拒。

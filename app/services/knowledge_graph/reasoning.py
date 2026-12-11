@@ -42,24 +42,24 @@ log = logging.getLogger(__name__)
 _EVIDENCE_CYPHER = """
 MATCH (jr:JobRole)
   WHERE jr.name CONTAINS $role_kw
-    AND (coalesce(jr.tenant_id, 0) = 0 OR jr.tenant_id = $tenant)
+    AND jr.tenant_id = $tenant
 WITH jr LIMIT 2
 OPTIONAL MATCH (jr)<-[qr:QUALIFIES]-(rs:RequiredSkill)
-  WHERE (coalesce(qr.tenant_id, 0) = 0 OR qr.tenant_id = $tenant)
-    AND (coalesce(rs.tenant_id, 0) = 0 OR rs.tenant_id = $tenant)
+  WHERE qr.tenant_id = $tenant
+    AND rs.tenant_id = $tenant
 OPTIONAL MATCH (std)-[mr:MANDATES]->(rs)
-  WHERE (coalesce(mr.tenant_id, 0) = 0 OR mr.tenant_id = $tenant)
-    AND (coalesce(std.tenant_id, 0) = 0 OR std.tenant_id = $tenant)
+  WHERE mr.tenant_id = $tenant
+    AND std.tenant_id = $tenant
 OPTIONAL MATCH (rs)-[dr:REQUIRES_CONCEPT]->(dc:IndustrySkillConcept)
-  WHERE (coalesce(dr.tenant_id, 0) = 0 OR dr.tenant_id = $tenant)
-    AND (coalesce(dc.tenant_id, 0) = 0 OR dc.tenant_id = $tenant)
+  WHERE dr.tenant_id = $tenant
+    AND dc.tenant_id = $tenant
 WITH jr, rs, std,
      (std IS NULL OR std.status IS NULL OR std.status = 'published') AS std_active,
      [x IN collect(DISTINCT {concept: dc.name, concept_id: dc.id})
       WHERE x.concept IS NOT NULL] AS direct_concepts
 OPTIONAL MATCH (std)<-[ar:ALIGNS_WITH]-(ac:IndustrySkillConcept)
-  WHERE (coalesce(ar.tenant_id, 0) = 0 OR ar.tenant_id = $tenant)
-    AND (coalesce(ac.tenant_id, 0) = 0 OR ac.tenant_id = $tenant)
+  WHERE ar.tenant_id = $tenant
+    AND ac.tenant_id = $tenant
 WITH jr, rs, std, std_active, direct_concepts,
      [x IN collect(DISTINCT {concept: ac.name, concept_id: ac.id})
       WHERE x.concept IS NOT NULL] AS standard_concepts
@@ -139,7 +139,7 @@ def _course_coverage(
             "  WHERE cr.tenant_id = $t AND k.tenant_id = $t "
             "OPTIONAL MATCH (k)-[rr:RESOLVED_TO]->(concept:IndustrySkillConcept)"
             "  WHERE rr.tenant_id = $t "
-            "    AND (coalesce(concept.tenant_id, 0) = 0 OR concept.tenant_id = $t) "
+            "    AND concept.tenant_id = $t "
             "OPTIONAL MATCH (c)-[pr:PRACTICED_BY]->(pp:PracticumProject)"
             "  WHERE pr.tenant_id = $t AND pp.tenant_id = $t "
             "OPTIONAL MATCH (pp)-[ur:USES]->(tool:ToolTechnology)"

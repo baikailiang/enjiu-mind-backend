@@ -178,37 +178,6 @@ def _get_concept_index(tenant_id: Optional[int]) -> _ConceptVectorIndex:
     return index
 
 
-# ── 模块 2：静态本体导入 ─────────────────────────────────────────────────
-
-
-def seed_ontology(db: "Session", *, force: bool = False,
-                  strict_vectors: bool = False) -> dict[str, Any]:
-    """把种子标准导入 DB（平台级），再发布到图库静态层。
-
-    权威源是 MySQL 词表（见 `ontology_store`），这里只做两步编排：
-    `import_seed` 幂等写入平台词表（tenant_id=0），`publish` 投影到 Neo4j
-    并留下发布记录。
-
-    `strict_vectors=False`（默认）允许「结构先上、向量后补」，供首次播种 /
-    离线部署；`force=True` 用当前向量模型整体重算概念向量。
-    """
-    from app.services.knowledge_graph import ontology_store
-    from app.models.kg_ontology import PLATFORM_TENANT_ID
-
-    counts = ontology_store.import_seed(db, tenant_id=PLATFORM_TENANT_ID)
-    release = ontology_store.publish(
-        db, tenant_id=PLATFORM_TENANT_ID, force=force,
-        strict_vectors=strict_vectors)
-    result = {
-        **counts,
-        "release_id": int(release["release_id"]),
-        "vector_status": release.get("vector_status", "ok"),
-        "warning": release.get("warning", ""),
-    }
-    log.info("静态本体导入完成：%s", counts)
-    return result
-
-
 # ── 模块 3：向量对齐桥梁 ─────────────────────────────────────────────────
 
 
@@ -250,7 +219,7 @@ def load_concept_embeddings(tenant_id: Optional[int] = None) -> list[dict[str, A
         return get_graph().run(cypher)
     return get_graph().run(
         "MATCH (c:IndustrySkillConcept) "
-        "WHERE c.tenant_id IS NULL OR c.tenant_id = 0 OR c.tenant_id = $tn "
+        "WHERE c.tenant_id = $tn "
         "RETURN c.id AS id, c.name AS name, c.category AS category, "
         "c.embedding AS embedding",
         tn=int(tenant_id))
@@ -361,7 +330,7 @@ def concept_exists(concept_id: str, tenant_id: Optional[int] = None) -> bool:
     """
     return bool(get_graph().run(
         "MATCH (c:IndustrySkillConcept {id: $cid}) "
-        "WHERE $tn IS NULL OR c.tenant_id IS NULL OR c.tenant_id = 0 "
+        "WHERE c.tenant_id = $tn "
         "OR c.tenant_id = $tn "
         "RETURN c.id AS id LIMIT 1",
         cid=concept_id, tn=tenant_id))
@@ -372,7 +341,7 @@ def link_resolved_to(*, kp_node_id: str, concept_id: str, tenant_id: int,
     """给知识点补一条 RESOLVED_TO；知识点不在图里时返回 False。"""
     rows = get_graph().run(
         "MATCH (c:IndustrySkillConcept {id: $cid}) "
-        "WHERE c.tenant_id IS NULL OR c.tenant_id = 0 OR c.tenant_id = $tn "
+        "WHERE c.tenant_id = $tn "
         "MATCH (k:KnowledgePoint {id: $kid, tenant_id: $tn}) "
         "MERGE (k)-[r:RESOLVED_TO]->(c) "
         "SET r.task_id=$task, r.tenant_id=$tn, r.similarity=$sim, "
@@ -417,40 +386,6 @@ def _sample_evenly(items: list[Any], size: int) -> list[Any]:
         return [items[0]]
     step = (len(items) - 1) / (size - 1)
     return [items[round(index * step)] for index in range(size)]
-
-
-def concept_vector_health(*, sample_size: int = _VECTOR_SAMPLE_SIZE,
-                          refresh: bool = False) -> dict[str, Any]:
-    """只读体检：**存量**概念向量 与 用**当前**向量服务现算的向量 是否同一空间。
-
-    抽 `sample_size` 个概念，取图里存的 embedding，再用当前 `LOCAL_EMBEDDING_API_BASE`
-    现算同名文本的 embedding，逐个算余弦。
-
-    status 取值（**永不抛异常**，健康检查本身不能失败）：
-
-    - `ok`：抽样余弦 >= `_VECTOR_SAME_SPACE_MIN`，存量向量与当前服务同源，正常；
-    - `stale`：明显低于 1.0 —— 存量向量是**别的模型**算的，需要
-      `seed_ontology(force=True)` 重算（见 docs/knowledge-graph-construction.md 运维步骤）；
-    - `empty`：图里一个带向量的概念都没有 —— 对齐必然退化成精确名称匹配；
-    - `unavailable`：读图库失败，或向量服务不可用（此时对齐也在降级），无法判定。
-
-    `refresh=True` 跳过缓存强制重跑；否则复用 `_VECTOR_CHECK_TTL` 秒内的结果。
-    """
-    global _vector_check_cache
-
-    now = time.monotonic()
-    if not refresh:
-        with _vector_check_lock:
-            cached = _vector_check_cache
-        if cached is not None and now - cached[0] < cached[1].get("_ttl", _VECTOR_CHECK_TTL):
-            return {k: v for k, v in cached[1].items() if k != "_ttl"}
-
-    report = _run_vector_check(sample_size)
-    ttl = _VECTOR_CHECK_TTL if report["status"] in ("ok", "stale", "empty") \
-        else _VECTOR_CHECK_TTL_BAD
-    with _vector_check_lock:
-        _vector_check_cache = (now, {**report, "_ttl": ttl})
-    return report
 
 
 def _run_vector_check(sample_size: int) -> dict[str, Any]:

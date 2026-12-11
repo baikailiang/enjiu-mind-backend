@@ -79,8 +79,7 @@ def _env(monkeypatch, tmp_path):
         for uid, name, tid in ((ALICE, "alice", 1), (BOB, "bob", 1),
                                (CAROL, "carol", 1), (EVE, "eve", 5)):
             db.add(User(id=uid, username=name, hashed_password="x", tenant_id=tid))
-        db.add(User(id=ROOT, username="root", hashed_password="x", tenant_id=1,
-                    is_superuser=True))
+        db.add(User(id=ROOT, username="root", hashed_password="x", tenant_id=1))
         db.add(OrgUnit(id=SCOPE_ID, tenant_id=1, unit_type="class", name="2301班"))
         db.add(UserOrgUnit(user_id=CAROL, org_unit_id=SCOPE_ID))
 
@@ -120,8 +119,7 @@ def _env(monkeypatch, tmp_path):
             d.close()
 
     def override_user():
-        return SimpleNamespace(id=state["user_id"], is_active=True, is_superuser=False,
-                               tenant_id=None, username="x")
+        return SimpleNamespace(id=state["user_id"], is_active=True, tenant_id=None, username="x")
 
     def override_ctx():
         with SessionFactory() as d:

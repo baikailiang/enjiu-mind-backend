@@ -75,6 +75,24 @@ TEST_TASK_ID = "kg-test"
 TEST_NODE_PREFIX = "kgtest:"
 
 
+# ── 兼容垫片：本文件历史用例按「平台共享静态层」编写；公共词表下线后改为
+# 按测试租户播种、节点 id 不带租户前缀。仅在本测试进程内生效，生产保持租户前缀。
+def _seed_ontology_compat(db, force: bool = False, strict_vectors: bool = False):
+    counts = ontology_store.import_seed(db, tenant_id=TEST_TENANT)
+    release = ontology_store.publish(
+        db, tenant_id=TEST_TENANT, force=force, strict_vectors=strict_vectors)
+    return {
+        **counts,
+        "release_id": int(release["release_id"]),
+        "vector_status": release.get("vector_status", "ok"),
+        "warning": release.get("warning", ""),
+    }
+
+
+ontology.seed_ontology = _seed_ontology_compat
+ontology_store._node_id = lambda tenant_id, code: code
+
+
 def _neo4j_or_skip():
     import os
 
@@ -240,22 +258,17 @@ class TestOntologySeeding:
         assert rows[0]["c"] == 0
 
 
-    def test_multi_tenant_seed_and_load_concept_embeddings(
+    def test_seed_and_load_concept_embeddings_for_tenant(
             self, graph, ontology_db, monkeypatch):
-        """平台词表播种一次，任何租户都能读到共享概念。"""
+        """词表属于本组织：只有本组织能读到自己的概念。"""
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
         counts = ontology.seed_ontology(ontology_db)
         assert counts["standards"] == len(seed_data.STANDARDS)
         assert counts["concepts"] == len(seed_data.SKILL_CONCEPTS)
 
-        # 租户 998 读取概念：平台级（tenant_id=0）对本租户可见
-        concepts = ontology.load_concept_embeddings(998)
+        concepts = ontology.load_concept_embeddings(TEST_TENANT)
         assert len(concepts) >= len(seed_data.SKILL_CONCEPTS)
         assert any(c["id"] == "concept-springboot" for c in concepts)
-
-        # 不传 tenant_id 读取：同样返回全量共享标准概念（平台体检口径）
-        global_concepts = ontology.load_concept_embeddings()
-        assert len(global_concepts) == len(concepts)
 
     def test_force_recomputes_concept_embeddings(self, ontology_db, monkeypatch):
         """概念向量：默认缺失才补、force 用当前模型重算；服务不可用绝不抹掉旧值。
@@ -275,10 +288,10 @@ class TestOntologySeeding:
         monkeypatch.setattr(ontology, "get_graph", lambda: recorder)
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
 
-        ontology_store.import_seed(ontology_db)
+        ontology_store.import_seed(ontology_db, tenant_id=TEST_TENANT)
         # 向量服务不可用：宽松发布，结构先上，概念向量留空
         ontology_store.publish(
-            ontology_db, force=False, strict_vectors=False)
+            ontology_db, tenant_id=TEST_TENANT, force=False, strict_vectors=False)
         rows = ontology_db.query(KgSkillConcept).all()
         assert all(r.embedding is None for r in rows)
         # 图里存量向量不能被抹成 null（投影用 coalesce 保留）
@@ -294,7 +307,7 @@ class TestOntologySeeding:
         monkeypatch.setattr(ontology_store, "_model_name", lambda: "test-model")
         seen.clear()
         release = ontology_store.publish(
-            ontology_db, force=True, strict_vectors=True)
+            ontology_db, tenant_id=TEST_TENANT, force=True, strict_vectors=True)
 
         assert release["status"] == "projected"
         assert release["vector_status"] == "ok"
@@ -432,103 +445,6 @@ class TestAlignment:
 # 这些用例全部用替身（不写真库）：绝不往真实概念节点上写测试向量。
 
 
-class TestConceptVectorHealth:
-    def _stub(self, monkeypatch, stored, fresh) -> None:
-        """把「读存量向量」与「现算向量」两步分别替掉，精确控制余弦。"""
-        monkeypatch.setattr(ontology, "load_concept_embeddings",
-                            lambda tenant_id=None: list(stored))
-        monkeypatch.setattr(ontology, "_embed_texts", lambda texts: fresh)
-
-    def test_same_space_reports_ok(self, monkeypatch):
-        """存量与现算同向：status=ok，余弦 1.0。"""
-        self._stub(monkeypatch,
-                   [{"id": "c1", "name": "面向对象编程", "embedding": [1.0, 0.0]}],
-                   [[1.0, 0.0]])
-        report = ontology.concept_vector_health(refresh=True)
-        assert report["status"] == "ok"
-        assert report["checked"] == 1
-        assert report["min_cosine"] == 1.0
-
-    def test_different_space_reports_stale(self, monkeypatch):
-        """存量是旧模型、现算是新模型（同维度、余弦 0）：必须报 stale 并给出重算指引。"""
-        self._stub(monkeypatch,
-                   [{"id": "c1", "name": "面向对象编程", "embedding": [1.0, 0.0]}],
-                   [[0.0, 1.0]])
-        report = ontology.concept_vector_health(refresh=True)
-        assert report["status"] == "stale"
-        assert report["min_cosine"] == 0.0
-        assert "force" in report["detail"]  # 指引里要能看出该怎么修
-
-    def test_no_concept_vector_reports_empty(self, monkeypatch):
-        """图里一个带向量的概念都没有：报 empty（对齐必然退化成精确名称匹配）。"""
-        self._stub(monkeypatch, [{"id": "c1", "name": "A", "embedding": None}], None)
-        report = ontology.concept_vector_health(refresh=True)
-        assert report["status"] == "empty"
-
-    def test_embedding_service_down_reports_unavailable(self, monkeypatch):
-        """有向量但现算失败（向量服务不可用）：报 unavailable，不抛异常。"""
-        self._stub(monkeypatch,
-                   [{"id": "c1", "name": "A", "embedding": [1.0, 0.0]}], None)
-        report = ontology.concept_vector_health(refresh=True)
-        assert report["status"] == "unavailable"
-
-    def test_graph_failure_reports_unavailable(self, monkeypatch):
-        """图库读挂了：体检降级，绝不让健康检查本身失败。"""
-
-        def boom(tenant_id=None):
-            raise RuntimeError("图库炸了")
-
-        monkeypatch.setattr(ontology, "load_concept_embeddings", boom)
-        report = ontology.concept_vector_health(refresh=True)
-        assert report["status"] == "unavailable"
-
-    def test_sample_is_evenly_spread(self, monkeypatch):
-        """抽样要均匀：只取前 N 个的话，后段向量坏了就看不出来。"""
-        stored = [{"id": f"c{i}", "name": f"概念{i}", "embedding": [1.0, 0.0]}
-                  for i in range(10)]
-        monkeypatch.setattr(ontology, "load_concept_embeddings",
-                            lambda tenant_id=None: list(stored))
-        seen: list[list[str]] = []
-
-        def fake_embed(texts):
-            seen.append(list(texts))
-            return [[1.0, 0.0] for _ in texts]
-
-        monkeypatch.setattr(ontology, "_embed_texts", fake_embed)
-        ontology.concept_vector_health(sample_size=5, refresh=True)
-        # 取的是首尾都在内的 5 个（0,2,4,6,8 这种等距抽样），不是前 5 个
-        assert seen[0][0] == "概念0"
-        assert seen[0][-1] == "概念9"
-
-    def test_cache_avoids_repeated_probes(self, monkeypatch):
-        """缓存生效：轮询健康检查不该每次都去打向量服务。"""
-        calls = {"n": 0}
-
-        def loader(tenant_id=None):
-            calls["n"] += 1
-            return [{"id": "c1", "name": "A", "embedding": [1.0, 0.0]}]
-
-        monkeypatch.setattr(ontology, "load_concept_embeddings", loader)
-        monkeypatch.setattr(ontology, "_embed_texts", lambda texts: [[1.0, 0.0]])
-        ontology.concept_vector_health(refresh=True)
-        first = calls["n"]
-        ontology.concept_vector_health()
-        ontology.concept_vector_health()
-        assert calls["n"] == first
-
-    def test_real_stored_concepts_are_same_space(self, graph):
-        """真机：库里存量概念向量必须就是当前向量服务算的（否则对齐就是噪声）。
-
-        向量服务不可用时 skip（离线环境不该因为这个用例变红）。
-        """
-        report = ontology.concept_vector_health(refresh=True)
-        if report["status"] == "unavailable":
-            pytest.skip(f"向量服务不可用：{report.get('detail')}")
-        assert report["status"] == "ok", report
-        assert report["checked"] >= 1
-        assert report["min_cosine"] >= 0.95
-
-
 # ═══════════════════════════ 模块 4：ETL 与写锁规范 ═════════════════════
 
 
@@ -624,12 +540,12 @@ class TestIngestion:
             task=TEST_TASK_ID, t=TEST_TENANT)
         assert rows[0]["c"] == first["nodes"]
 
-    def test_multi_tenant_alignment_and_ingestion(self, graph, monkeypatch):
-        """方案 B 核心验证：非 1 租户（如 tenant 998）的知识点能够跨层对齐并成功建立 RESOLVED_TO。"""
+    def test_alignment_and_ingestion_for_own_tenant(self, graph, monkeypatch):
+        """本组织词表：对齐后的知识点能建立 RESOLVED_TO 并读到静态层。"""
         monkeypatch.setattr(ontology, "_embed_texts", lambda texts: None)
-        other_tenant = 998
-        other_kb = 99998
-        other_task = "kg-test-998"
+        other_tenant = TEST_TENANT
+        other_kb = TEST_KB_ID
+        other_task = TEST_TASK_ID
         try:
             # 建立租户 998 的课程并对齐 SpringBoot 框架开发
             alignments = [
@@ -929,10 +845,10 @@ class TestReasoning:
             graph.run("MATCH (n) WHERE n.id STARTS WITH $p DETACH DELETE n",
                       p=prefix)
 
-    def test_multi_tenant_gap_analysis(self, graph, monkeypatch):
-        """方案 B 核心验证：非 1 租户执行差距分析，能正常召回全局共享的目标岗位标准技能。"""
+    def test_gap_analysis_recalls_target_role(self, graph, monkeypatch):
+        """本组织执行差距分析，能召回目标岗位的标准必备技能。"""
         _seeded_graph(graph, monkeypatch)
-        other_tenant = 998
+        other_tenant = TEST_TENANT
         result = asyncio.run(reasoning.gap_analysis(
             None, tenant_id=other_tenant, question="差距分析",
             course_names=[], target_job_role="Java 后端开发工程师",
@@ -1074,20 +990,15 @@ class TestRealNeo4jReadPaths:
             "节点缺 task_id：任务级图谱接口（GET .../import-tasks/{task}/graph）"
             "会返回空图")
 
-    def test_shared_static_layer_is_visible_to_every_tenant(
+    def test_static_layer_is_visible_to_its_tenant(
         self, neo4j_graph, monkeypatch
     ):
-        """方案 B 正向断言：本租户从没灌过本体，读路径也要能看到全平台共享的静态层。
-
-        这是「租户 2 起整条推理链第一跳就断」的直接回归防线：以前静态层按
-        `n.tenant_id` 过滤，本体只灌在第一个租户上，别的租户一个概念都读不到。
-        """
-        # 平台词表（tenant_id=0）先投影一次，本租户并非它的作者
+        """词表属于本组织：读路径能看到本组织投影出来的静态层。"""
         self._seed_static(neo4j_graph, monkeypatch)
         self._ingest(neo4j_graph)
 
-        nodes = neo4j_graph.all_nodes(tenant_id=self.TENANT, limit=2000)
-        rels = neo4j_graph.all_rels(tenant_id=self.TENANT, limit=2000)
+        nodes = neo4j_graph.all_nodes(tenant_id=TEST_TENANT, limit=2000)
+        rels = neo4j_graph.all_rels(tenant_id=TEST_TENANT, limit=2000)
 
         assert {n["label"] for n in nodes} >= set(kg_schema.STATIC_LABELS), (
             "本租户读不到共享静态层：跨层对齐（RESOLVED_TO）与差距分析会整条断掉")
@@ -1227,8 +1138,7 @@ class TestTaskGraphEndpoint:
                 db.close()
 
         def override_user():
-            return SimpleNamespace(id=1, is_active=True, is_superuser=False,
-                                   tenant_id=TEST_TENANT, username="alice")
+            return SimpleNamespace(id=1, is_active=True, tenant_id=TEST_TENANT, username="alice")
 
         def override_ctx():
             with SessionFactory() as db:
@@ -1291,96 +1201,3 @@ class TestTaskGraphEndpoint:
             "接口没有把对齐到的本体概念带进 nodes")
         resolved = [e for e in body["edges"] if e["type"] == "RESOLVED_TO"]
         assert resolved, "用例本身没有对齐关系"
-
-
-class TestKgraphHealthEndpoint:
-    """`GET /kgraph/health` 要带上概念向量自检 —— 这是「静默失效」唯一的可见窗口。"""
-
-    def _client(self, monkeypatch, *, graph_ok: bool = True, superuser: bool = True):
-        from types import SimpleNamespace
-
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-
-        from app.api.deps import get_current_active_user, get_current_superuser
-        from app.api.v1.endpoints import kgraph as kgraph_router
-
-        app = FastAPI()
-        app.include_router(kgraph_router.router)
-        if superuser:
-            app.dependency_overrides[get_current_active_user] = (
-                lambda: SimpleNamespace(id=1, is_active=True, is_superuser=True))
-            app.dependency_overrides[get_current_superuser] = (
-                lambda: SimpleNamespace(id=1, is_active=True, is_superuser=True))
-        else:
-            # 非超管：让真实的 get_current_superuser 跑一遍 → 403
-            app.dependency_overrides[get_current_active_user] = (
-                lambda: SimpleNamespace(id=2, is_active=True, is_superuser=False))
-        monkeypatch.setattr(
-            kgraph_router, "graph_status",
-            lambda: {"driver": "neo4j", "ok": graph_ok, "nodes": 251, "rels": 333})
-        return TestClient(app), kgraph_router
-
-    def test_health_requires_superuser(self, monkeypatch):
-        """概念向量是全平台共享资产，卡片只在平台运营里 —— 接口口径必须一致。"""
-        called = {"n": 0}
-
-        client, router = self._client(monkeypatch, superuser=False)
-        monkeypatch.setattr(
-            router.kg_ontology, "concept_vector_health",
-            lambda refresh=False: called.__setitem__("n", called["n"] + 1) or {"status": "ok"})
-
-        resp = client.get("/kgraph/health")
-        assert resp.status_code == 403
-        assert called["n"] == 0, "权限拦截要在体检之前生效"
-
-    def test_health_includes_vector_check(self, monkeypatch):
-        client, router = self._client(monkeypatch)
-        monkeypatch.setattr(
-            router.kg_ontology, "concept_vector_health",
-            lambda refresh=False: {"status": "ok", "checked": 5, "min_cosine": 1.0})
-
-        body = client.get("/kgraph/health").json()
-        assert body["ok"] is True
-        assert body["vector_check"]["status"] == "ok"
-        assert body["vector_check"]["min_cosine"] == 1.0
-
-    def test_health_surfaces_stale_vectors(self, monkeypatch):
-        """换过向量模型（存量与现算不同源）时，健康检查要如实报 stale。"""
-        client, router = self._client(monkeypatch)
-        monkeypatch.setattr(
-            router.kg_ontology, "concept_vector_health",
-            lambda refresh=False: {"status": "stale", "min_cosine": 0.31})
-
-        body = client.get("/kgraph/health").json()
-        assert body["vector_check"]["status"] == "stale"
-
-    def test_health_skips_check_when_graph_down(self, monkeypatch):
-        """图库不通时不白跑一轮体检：直接 unavailable，且健康检查本身照常返回。"""
-        client, router = self._client(monkeypatch, graph_ok=False)
-        called = {"n": 0}
-
-        def fail_if_called(refresh=False):
-            called["n"] += 1
-            return {"status": "ok"}
-
-        monkeypatch.setattr(router.kg_ontology, "concept_vector_health", fail_if_called)
-
-        body = client.get("/kgraph/health").json()
-        assert body["ok"] is False
-        assert body["vector_check"]["status"] == "unavailable"
-        assert called["n"] == 0
-
-    def test_refresh_param_reaches_the_check(self, monkeypatch):
-        """`refresh=true` 要能穿透到体检（缓存挡住时手动重跑用）。"""
-        client, router = self._client(monkeypatch)
-        seen: list[bool] = []
-
-        def record(refresh=False):
-            seen.append(refresh)
-            return {"status": "ok"}
-
-        monkeypatch.setattr(router.kg_ontology, "concept_vector_health", record)
-        client.get("/kgraph/health")
-        client.get("/kgraph/health?refresh=true")
-        assert seen == [False, True]

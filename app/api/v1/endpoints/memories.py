@@ -9,11 +9,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_active_user, get_db
-from app.api.v1.endpoints.workflows import get_tenant_context
 from app.models.user import User
 from app.services import platform_memory_service as memory_service
 from app.services import workflow_memory_service as memory_format
-from app.services.workflow_service import TenantContext
+from app.services.tenant_context import TenantContext, get_tenant_context
 
 router = APIRouter(prefix="/memory", tags=["长期记忆"])
 

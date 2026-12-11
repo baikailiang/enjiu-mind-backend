@@ -15,7 +15,6 @@ from app.api.deps import (
     OrgAdminDep,
     PermissionDep,
     get_current_active_user,
-    get_current_superuser,
     get_db,
 )
 from app.models.tenant import (
@@ -30,11 +29,10 @@ from app.services import permission_service
 
 router = APIRouter(prefix="/org", tags=["组织与租户"])
 
-#: 每个角色作用域允许承载的资源类型。用于建/改角色时校验权限不越域
-#: （kb 域只能放 kb / document，org 域只能放 model）。
+#: 每个角色作用域允许承载的资源类型。用于建/改角色时校验权限不越域。
+#: 模型管理权限已下线，当前只剩 kb 域（kb / document）。
 _SCOPE_RESOURCES: dict[str, tuple[str, ...]] = {
     permission_service.ROLE_SCOPE_KB: ("kb", "document"),
-    permission_service.ROLE_SCOPE_ORG: ("model",),
 }
 
 
@@ -45,22 +43,17 @@ def _scope_allowed_resources(scope: str) -> tuple[str, ...]:
 class OrgContextResponse(BaseModel):
     """当前用户的钥匙包快照。"""
 
-    # 字段名以 model_ 开头（model_permissions），与 pydantic 的保护命名空间撞车会刷
-    # UserWarning；这里显式放开，字段名沿用业务叫法不改
     model_config = ConfigDict(protected_namespaces=())
 
     user_id: int
     tenant_id: int
-    is_superuser: bool
+    # 本组织名称（tenants.name），界面面包屑首段展示用；组织不存在时为 None
+    tenant_name: Optional[str] = None
     # 用户在本组织成员表里的角色（owner/admin/member；None=未加入成员表）。
     # 设置页据此决定渲染「组织管理」分区（超管或 owner/admin 可见）
     tenant_role: Optional[str] = None
     # 用户持有的组织钥匙（含祖先链），组织 id 集合
     org_scopes: list[int]
-    # 用户对模型中心持有的权限码（model.read / create / update / delete）。
-    # 模型是全局资源，判定轴是本组织角色，前端据此渲染侧边栏「模型中心」
-    # 与页面内的新增 / 编辑 / 删除按钮
-    model_permissions: list[str] = []
     visibility_choices: list[dict[str, str]]
 
 
@@ -84,37 +77,9 @@ class OrgUnitCreate(BaseModel):
     parent_id: Optional[int] = Field(default=None, ge=1)
 
 
-class TenantCreate(BaseModel):
-    name: str = Field(..., min_length=1, max_length=128)
-    #: 备注：组织的用途 / 归属说明（如「继续教育学院 · 2026 级试点」）
-    description: str = Field(default="", max_length=512)
-
-
-class TenantOut(BaseModel):
-    id: int
-    name: str
-    description: str = ""
-    is_default: bool
-
-    class Config:
-        from_attributes = True
-
-
 class MemberAssign(BaseModel):
     user_id: int = Field(..., ge=1)
     org_unit_id: int = Field(..., ge=1)
-
-
-class UserTenantAssign(BaseModel):
-    user_id: int = Field(..., ge=1)
-    tenant_id: int = Field(..., ge=1)
-
-
-class TenantMemberRoleUpdate(BaseModel):
-    """设置成员在本组织的「模型角色」（org 域角色 code）。空 = 清除，回落默认映射。"""
-
-    user_id: int = Field(..., ge=1)
-    org_role_code: Optional[str] = Field(default=None, max_length=64)
 
 
 @router.get("/context", response_model=OrgContextResponse, summary="当前用户的钥匙包")
@@ -123,13 +88,13 @@ def get_org_context(
     db: Annotated[Session, Depends(get_db)],
 ) -> OrgContextResponse:
     """前端启动时拉一次：X-Tenant-Id 请求头的值与可见范围选择器的默认项都来自这里。"""
+    tenant = db.get(Tenant, ctx.tenant_id)
     return OrgContextResponse(
         user_id=ctx.user_id,
         tenant_id=ctx.tenant_id,
-        is_superuser=ctx.is_superuser,
+        tenant_name=str(tenant.name) if tenant else None,
         tenant_role=ctx.tenant_role,
         org_scopes=sorted(ctx.org_scopes),
-        model_permissions=sorted(permission_service.model_permissions_for(db, ctx)),
         visibility_choices=permission_service.visibility_choices(),
     )
 
@@ -176,114 +141,6 @@ def list_org_units(
 
 
 # ── 管理接口（超级管理员） ──────────────────────────────────────────────────
-
-
-@router.get("/tenants", response_model=list[TenantOut], summary="组织列表（管理员）")
-def list_tenants(
-    _: Annotated[User, Depends(get_current_superuser)],
-    db: Annotated[Session, Depends(get_db)],
-) -> list[TenantOut]:
-    return [TenantOut.model_validate(t) for t in db.scalars(select(Tenant)).all()]
-
-
-@router.post("/tenants", response_model=TenantOut, status_code=201, summary="创建组织（管理员）")
-def create_tenant(
-    body: TenantCreate,
-    _: Annotated[User, Depends(get_current_superuser)],
-    db: Annotated[Session, Depends(get_db)],
-) -> TenantOut:
-    tenant = Tenant(name=body.name, description=body.description)
-    db.add(tenant)
-    db.commit()
-    db.refresh(tenant)
-    return TenantOut.model_validate(tenant)
-
-
-@router.delete(
-    "/tenants/{tenant_id}",
-    status_code=204,
-    summary="删除组织（管理员）",
-)
-def delete_tenant(
-    tenant_id: int,
-    user: Annotated[User, Depends(get_current_superuser)],
-    db: Annotated[Session, Depends(get_db)],
-) -> None:
-    """删除一个组织（租户）。**仅平台超管可用，且不可恢复。**
-
-    防误删：组织是所有业务数据的顶层隔离边界，任何下游数据存在都拒绝删除。
-    清理完以下所有依赖后才能删：
-    - 不能是默认组织（`is_default=True`）；
-    - 不能还有成员（`users.tenant_id = ?`）；
-    - 不能还有知识库（`knowledge_bases.tenant_id = ?`）；
-    - 不能还有部门（`org_units.tenant_id = ?`）；
-    - 不能还有工作流（`wf_workflows.tenant_id = ?`）；
-    - 不能还有导入任务（`import_tasks.tenant_id = ?`）。
-    """
-    from app.models.knowledge import KnowledgeBase
-    from app.models.workflow import WfWorkflow
-    from app.models.import_task import KnowledgeImportTask
-
-    tenant = db.get(Tenant, tenant_id)
-    if tenant is None:
-        raise HTTPException(status_code=404, detail="组织不存在")
-    if tenant.is_default:
-        raise HTTPException(status_code=400, detail="默认组织不能删除")
-
-    # 6 个下游表的清理检查：任一非空即 409，提示条数让前端好展示
-    blockers: list[str] = []
-
-    member_count = db.scalar(
-        select(func.count()).select_from(User).where(User.tenant_id == tenant_id)
-    ) or 0
-    if member_count > 0:
-        blockers.append(f"还有 {member_count} 个成员")
-
-    kb_count = db.scalar(
-        select(func.count()).select_from(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id)
-    ) or 0
-    if kb_count > 0:
-        blockers.append(f"还有 {kb_count} 个知识库")
-
-    unit_count = db.scalar(
-        select(func.count()).select_from(OrgUnit).where(OrgUnit.tenant_id == tenant_id)
-    ) or 0
-    if unit_count > 0:
-        blockers.append(f"还有 {unit_count} 个部门")
-
-    wf_count = db.scalar(
-        select(func.count()).select_from(WfWorkflow).where(WfWorkflow.tenant_id == tenant_id)
-    ) or 0
-    if wf_count > 0:
-        blockers.append(f"还有 {wf_count} 个工作流")
-
-    task_count = db.scalar(
-        select(func.count())
-        .select_from(KnowledgeImportTask)
-        .where(KnowledgeImportTask.tenant_id == tenant_id)
-    ) or 0
-    if task_count > 0:
-        blockers.append(f"还有 {task_count} 个导入任务")
-
-    if blockers:
-        raise HTTPException(
-            status_code=409,
-            detail=f"该组织还存在依赖数据，无法删除：{', '.join(blockers)}。请先清理所有成员、知识库、部门、工作流和导入任务。",
-        )
-
-    db.delete(tenant)
-    db.commit()
-
-    # 审计归属用被删组织的 id（审计记录需要 tenant_id，超管自己的 tenant_id
-    # 通常是默认组织，但这次操作属于被删组织的生命周期，归属给它更合理）
-    permission_service.record_audit(
-        db,
-        tenant_id=tenant_id,
-        actor_id=user.id,
-        action="delete_tenant",
-        target=f"tenant:{tenant_id}",
-        detail={"name": tenant.name, "is_default": tenant.is_default},
-    )
 
 
 @router.post("/units", response_model=OrgUnitOut, status_code=201, summary="创建组织（管理员）")
@@ -409,21 +266,6 @@ def remove_member(
         db.commit()
 
 
-@router.post("/users/tenant", summary="分配用户所属组织（管理员）")
-def assign_user_tenant(
-    body: UserTenantAssign,
-    _: Annotated[User, Depends(get_current_superuser)],
-    db: Annotated[Session, Depends(get_db)],
-) -> dict:
-    user = db.get(User, body.user_id)
-    if user is None:
-        raise HTTPException(status_code=404, detail="用户不存在")
-    if not db.get(Tenant, body.tenant_id):
-        raise HTTPException(status_code=404, detail="组织不存在")
-    user.tenant_id = body.tenant_id
-    db.commit()
-    return {"ok": True, "user_id": user.id, "tenant_id": user.tenant_id}
-
 # ── 角色与权限目录 ──────────────────────────────────────────────────────────
 #
 # 内置角色（tenant_id 为 NULL）只读，租户可以建自己的角色。
@@ -436,7 +278,7 @@ class RoleOut(BaseModel):
     name: str
     description: str
     is_builtin: bool
-    #: 作用域：kb=知识库角色（只承载 kb.*），org=模型角色（只承载 model.*）
+    #: 作用域：当前只剩 kb=知识库角色（只承载 kb.*）
     scope: str = "kb"
     permissions: list[str] = Field(default_factory=list)
     #: 有多少条授权在用这个角色。界面靠它回答「这个角色能不能删」
@@ -449,8 +291,8 @@ class RoleCreate(BaseModel):
                       description="角色标识，同一租户内唯一")
     name: str = Field(..., min_length=1, max_length=64)
     description: str = Field(default="", max_length=255)
-    #: 角色作用域，决定能承载哪类权限、在哪个入口被分配。默认 kb（知识库角色）
-    scope: Literal["kb", "org"] = "kb"
+    #: 角色作用域（模型管理权限已下线，只剩知识库角色）
+    scope: Literal["kb"] = "kb"
     permissions: list[str] = Field(default_factory=list,
                                    description="权限码列表，取自 GET /org/permissions")
 
@@ -480,21 +322,18 @@ def list_permissions(
     _: Annotated[User, Depends(get_current_active_user)],
     db: Annotated[Session, Depends(get_db)],
     scope: Optional[str] = Query(
-        default=None, description="按作用域过滤：kb（含 document）/ org（model）"
+        default=None, description="按作用域过滤：kb（含 document）"
     ),
 ) -> list[PermissionOut]:
     """系统里一共有哪些权限。前端做「角色 → 权限」勾选矩阵的数据源。
 
-    `scope=kb` → 只回 kb / document 资源；`scope=org` → 只回 model 资源；
-    不传 → 全部。
+    `scope=kb` → 只回 kb / document 资源；不传 → 全部（当前也只剩这一域）。
     """
     from app.models.tenant import Permission
 
     stmt = select(Permission)
     if scope == permission_service.ROLE_SCOPE_KB:
         stmt = stmt.where(Permission.resource.in_(("kb", "document")))
-    elif scope == permission_service.ROLE_SCOPE_ORG:
-        stmt = stmt.where(Permission.resource == "model")
 
     return [
         PermissionOut(code=p.code, resource=p.resource, action=p.action,
@@ -532,7 +371,6 @@ def list_roles(
             select(Grant.role_id, func.count()).group_by(Grant.role_id)
         ).all()
     }
-
     return [
         RoleOut(
             id=int(r.id), code=str(r.code), name=str(r.name),
@@ -574,23 +412,25 @@ def create_role(
             detail=f"以下权限不属于该角色作用域（{body.scope}）：{'、'.join(out_of_scope)}",
         )
 
+    effective_permissions = set(body.permissions)
+
     role = Role(tenant_id=ctx.tenant_id, code=body.code, name=body.name,
                 description=body.description, is_builtin=False, scope=body.scope)
     db.add(role)
     db.commit()
     db.refresh(role)
-    for code in set(body.permissions):
+    for code in effective_permissions:
         db.add(RolePermission(role_id=int(role.id), permission_code=code))
     db.commit()
 
     permission_service.record_audit(
         db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id, action="create_role",
         target=f"role:{role.id}", detail={"code": body.code, "scope": body.scope,
-                                          "permissions": sorted(set(body.permissions))},
+                                          "permissions": sorted(effective_permissions)},
     )
     return RoleOut(id=int(role.id), code=str(role.code), name=str(role.name),
                    description=str(role.description or ""), is_builtin=False,
-                   scope=str(role.scope), permissions=sorted(set(body.permissions)))
+                   scope=str(role.scope), permissions=sorted(effective_permissions))
 
 
 @router.patch("/roles/{role_id}", response_model=RoleOut, summary="编辑自定义角色（管理员）")
@@ -686,9 +526,8 @@ def delete_role(
     if role is None or role.tenant_id != ctx.tenant_id:
         raise HTTPException(status_code=404, detail="角色不存在或不可删除")
     # 还有授权在用这个角色：先拒绝，避免出现「指向不存在角色」的授权行。
-    # 两张表都要查 —— grants 按 role_id 关联，而 kb_members 是**按角色 code**
-    # 存的字符串（没有外键），只查 grants 会漏掉知识库成员那头，删完之后
-    # 那些成员的角色 code 就成了孤儿，权限静默变空。
+    # 两张表都要查 —— grants 按 role_id 关联，kb_members 是**按角色 code**
+    # 存的字符串（没有外键）。
     in_use = db.scalar(select(Grant).where(Grant.role_id == role_id))
     if in_use is None:
         in_use = db.scalar(select(KbMember).where(KbMember.role == str(role.code)))
@@ -756,57 +595,11 @@ def list_org_tenant_members(
             "user_id": int(u.id),
             "username": str(u.username),
             "role": str(m.role),
-            "org_role_code": m.org_role_code,
             "created_at": m.created_at.isoformat() if m.created_at else None,
         }
         for m, u in rows
     ]
 
-
-@router.patch("/tenant-members", summary="设置成员的模型（组织域）角色（管理员）")
-def set_tenant_member_org_role(
-    body: TenantMemberRoleUpdate,
-    ctx: OrgAdminDep,
-    db: Annotated[Session, Depends(get_db)],
-) -> dict:
-    """给本组织成员指定「模型角色」（org 域角色的 code）。
-
-    - `org_role_code` 为空 → 清除，模型权限回落 `tenant_role` 硬编码映射；
-    - 非空 → 必须是存在且 `scope='org'` 的角色（内置或本租户自定义），否则 400；
-    - 目标用户不在本组织成员表 → 404（跨组织一律看不到）。
-    """
-    from app.models.tenant import Role, TenantMember
-
-    code = (body.org_role_code or "").strip()
-    if code:
-        role = db.scalar(
-            select(Role).where(
-                Role.code == code,
-                Role.scope == permission_service.ROLE_SCOPE_ORG,
-                or_(Role.tenant_id.is_(None), Role.tenant_id == ctx.tenant_id),
-            )
-        )
-        if role is None:
-            raise HTTPException(status_code=400, detail="模型角色不存在或不属于本组织")
-
-    member = db.scalar(
-        select(TenantMember).where(
-            TenantMember.user_id == body.user_id,
-            TenantMember.tenant_id == ctx.tenant_id,
-        )
-    )
-    if member is None:
-        raise HTTPException(status_code=404, detail="该用户不在本组织成员名单中")
-
-    member.org_role_code = code or None
-    db.commit()
-    permission_service.record_audit(
-        db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id,
-        action="set_org_role", target=f"tenant_member:{body.user_id}",
-        detail={"org_role_code": member.org_role_code},
-    )
-    return {"ok": True, "user_id": int(body.user_id),
-            "org_role_code": member.org_role_code}
 
 @router.get("/permission-audit", summary="权限变更审计（管理员）")
 def list_permission_audit(

@@ -15,7 +15,6 @@ celery_app = Celery(
     include=[
         "app.tasks.import_tasks",
         "app.tasks.desktop_media_tasks",
-        "app.tasks.workflow_input_tasks",
         "app.tasks.topic_tasks",
     ],
 )
@@ -25,10 +24,6 @@ celery_app.conf.beat_schedule = {
     "sync-due-url-sources": {
         "task": "import_tasks.sync_due_url_sources",
         "schedule": 60.0,
-    },
-    "cleanup-expired-workflow-inputs": {
-        "task": "workflow_inputs.cleanup_expired",
-        "schedule": 1800.0,
     },
 }
 
@@ -99,9 +94,6 @@ celery_app.conf.update(
         },
         # 专题整理是批次后的后台聚类：同样不占导入队列
         "topic_tasks.organize_topics": {
-            "queue": settings.CELERY_MAINTENANCE_QUEUE
-        },
-        "workflow_inputs.cleanup_expired": {
             "queue": settings.CELERY_MAINTENANCE_QUEUE
         },
     },

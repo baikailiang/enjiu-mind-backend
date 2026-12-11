@@ -7,9 +7,6 @@
 - `users.tenant_id`       —— 后端权限判定读它（如 `add_kb_member` 的跨租户防线）；
 - `tenant_members`        —— 组织内自治权的成员表（设置页选人下拉、权限判定都读它）。
 
-workflow 模块的 wf_tenant_members 表与本服务无关，由 workflow_service 懒初始化，
-各用各的 tenant_id 体系（Tenant.id vs WfTenant.id）。
-
 凡是要动租户归属的地方（建人、改租户），都走这里的函数 —— 调用方不需要记得写两遍。
 """
 from typing import Optional, Tuple
@@ -49,51 +46,32 @@ def _ensure_tenant_member(
         db.add(TenantMember(tenant_id=tenant_id, user_id=user_id, role=role))
 
 
-def _move_tenant(db: Session, *, db_user: User, new_tenant: Optional[int]) -> None:
-    """把用户搬到另一个组织，或从组织里搬出来（new_tenant 为 None）。
-
-    **必须清掉旧组织的成员记录**：否则他会一直留在旧组织的选人下拉里，
-    而权限判定（读 `tenant_members`）已经不认他了 —— 界面和后端各说各话。
-
-    只清 `users.tenant_id` 指向的那一个组织的记录。若该用户在别的组织
-    还有成员记录，那些是独立的归属，不动。
-    """
-    old_tenant = db_user.tenant_id
-    if old_tenant is not None:
-        for row in db.scalars(
-            select(TenantMember).where(
-                TenantMember.user_id == db_user.id,
-                TenantMember.tenant_id == old_tenant,
-            )
-        ).all():
-            db.delete(row)
-    db_user.tenant_id = new_tenant
-    if new_tenant is not None:
-        _ensure_tenant_member(db, tenant_id=new_tenant, user_id=db_user.id, role="member")
-
-
-def create(db: Session, user_in: UserCreate) -> User:
+def create(
+    db: Session,
+    user_in: UserCreate,
+    *,
+    tenant_id: Optional[int] = None,
+    tenant_role: str = "member",
+) -> User:
     """创建用户。
 
-    给了 `tenant_id` 就一并落租户归属（`users.tenant_id` + `tenant_members`），
-    省得建完还要再走一遍「加成员」。`tenant_role` 只在写成员表时用。
+    `tenant_id` 由接口层按当前组织传入，一并落 `users.tenant_id` 与
+    `tenant_members`（权限判定与选人候选都读这两处）。
     """
     user = User(
         username=user_in.username,
         hashed_password=get_password_hash(user_in.password),
         is_active=user_in.is_active,
-        is_superuser=user_in.is_superuser,
-        tenant_id=user_in.tenant_id,
+        tenant_id=tenant_id,
     )
     db.add(user)
-    # 先 flush 拿到自增 id，才能写成员表；这一步不落库，后面一起 commit
     db.flush()
-    if user_in.tenant_id is not None:
+    if tenant_id is not None:
         _ensure_tenant_member(
             db,
-            tenant_id=user_in.tenant_id,
+            tenant_id=tenant_id,
             user_id=user.id,
-            role=user_in.tenant_role,
+            role=tenant_role,
         )
     db.commit()
     db.refresh(user)
@@ -136,13 +114,6 @@ def admin_update(
         db_user.hashed_password = get_password_hash(data["password"])
         changed.append("password")
     data.pop("password", None)
-
-    # 租户变更必须先摘出来单独处理：它要连带维护成员表，不是简单 setattr
-    if "tenant_id" in data:
-        new_tenant = data.pop("tenant_id")
-        if new_tenant != db_user.tenant_id:
-            _move_tenant(db, db_user=db_user, new_tenant=new_tenant)
-            changed.append("tenant_id")
 
     for field, value in data.items():
         if getattr(db_user, field) != value:

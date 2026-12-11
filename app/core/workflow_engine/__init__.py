@@ -1,45 +1,7 @@
 """
-工作流图引擎（workflow engine）。
+工作流引擎的共享执行件。
 
-纯 asyncio 调度内核 + 各节点执行器。不依赖数据库：
-- 引擎通过 EventSink 回调对外发事件；
-- 持久化由 app/core/workflow_engine/runner.py 负责。
-
-节点变量引用语法：{{#node_id.var.path#}}
+工作流业务功能已移除，这里只保留被聊天、知识库、协作与沙箱复用的模块：
+LLM 调用（executors/llm.py）、文档解析（executors/document.py）、
+SSRF 守卫（executors/http.py）以及它们依赖的错误类型。
 """
-from app.core.workflow_engine.dsl import (
-    EdgeSpec,
-    GraphSpec,
-    NodeSpec,
-    WorkflowDSLError,
-    detect_cycle,
-    node_output_schema,
-    parse_graph,
-    topological_order,
-    upstream_variables,
-    validate_graph,
-)
-from app.core.workflow_engine.engine import GraphEngine, NodeState, RunResult
-from app.core.workflow_engine.langgraph_engine import LangGraphEngine
-from app.core.workflow_engine.events import WorkflowEvent, WorkflowEventType
-from app.core.workflow_engine.variables import VariablePool
-
-__all__ = [
-    "EdgeSpec",
-    "GraphEngine",
-    "GraphSpec",
-    "LangGraphEngine",
-    "NodeSpec",
-    "NodeState",
-    "RunResult",
-    "VariablePool",
-    "WorkflowDSLError",
-    "WorkflowEvent",
-    "WorkflowEventType",
-    "detect_cycle",
-    "node_output_schema",
-    "parse_graph",
-    "topological_order",
-    "upstream_variables",
-    "validate_graph",
-]

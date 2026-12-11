@@ -33,7 +33,7 @@ _FILE_TOOLS = {"str_replace_editor", "office_create"}
 
 
 def is_admin(ctx: PermissionContext) -> bool:
-    return bool(ctx.is_superuser) or ctx.tenant_role in ("owner", "admin")
+    return ctx.tenant_role in ("owner", "admin")
 
 
 def _risk(agent: dict[str, Any]) -> tuple[str, list[str], int]:

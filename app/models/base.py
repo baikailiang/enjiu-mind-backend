@@ -42,16 +42,24 @@ from app.models.knowledge_plaza import (  # noqa: F401
     KnowledgePlazaView,
 )
 from app.models.ai_model import AiModel  # noqa: F401
-from app.models.url_source import UrlPage, UrlSource  # noqa: F401
-from app.models.workflow import (  # noqa: F401
-    WfNodeExecution,
-    WfNodeExecutionLog,
-    WfTenant,
-    WfTenantMember,
-    WfWorkflow,
-    WfWorkflowRun,
-    WfWorkflowVersion,
+from app.models.ai_model_access import (  # noqa: F401
+    ModelTenantAccess,
+    ModelTestResult,
 )
+from app.models.model_role_grant import ModelRoleGrant  # noqa: F401
+from app.models.school_connector import (  # noqa: F401
+    SchoolConnector,
+    SchoolConnectorRoleGrant,
+)
+from app.models.school_expert import (  # noqa: F401
+    SchoolExpert,
+    SchoolExpertRoleGrant,
+)
+from app.models.school_skill import (  # noqa: F401
+    SchoolSkillRoleGrant,
+    SchoolSkillVersion,
+)
+from app.models.url_source import UrlPage, UrlSource  # noqa: F401
 from app.models.tenant import OrgUnit, Tenant, TenantMember, UserOrgUnit  # noqa: F401
 from app.models.kg_alignment import KgAlignmentCandidate  # noqa: F401
 from app.models.kg_ontology import (  # noqa: F401
@@ -91,27 +99,3 @@ from app.models.connector_market import (  # noqa: F401
 )
 from app.models.security_policy import SecurityPolicy, SecurityPolicyAudit  # noqa: F401
 from app.models.rag_chat import RagConversation, RagMessage  # noqa: F401
-from app.models.workflow_input_asset import WfInputAsset  # noqa: F401
-from app.models.workflow_app import WfWorkflowApp  # noqa: F401
-from app.models.app_channel import (  # noqa: F401
-    WfAppChannel,
-    WfAppChannelMessage,
-)
-from app.models.dingtalk_channel import (  # noqa: F401
-    WfAppDingTalkChannel,
-    WfDingTalkMessage,
-)
-from app.models.feishu_channel import (  # noqa: F401
-    WfAppFeishuChannel,
-    WfFeishuMessage,
-)
-from app.models.workflow_conversation import (  # noqa: F401
-    WfAppConversation,
-    WfAppConversationTurn,
-)
-from app.models.workflow_copilot import (  # noqa: F401
-    WfCopilotEvent,
-    WfCopilotMessage,
-    WfCopilotSession,
-    WfCopilotTurn,
-)

@@ -27,7 +27,6 @@ from app.models.kg_alignment import (
     ALIGNMENT_STATUSES,
     KgAlignmentCandidate,
 )
-from app.models.kg_ontology import PLATFORM_TENANT_ID
 from app.services.knowledge_graph import ontology as kg_ontology
 from app.services.knowledge_graph import ontology_store
 from app.services.knowledge_graph.ontology import AlignmentResult
@@ -244,34 +243,3 @@ def reject_candidate(db: Session, *, candidate_id: int, tenant_id: int,
     return _finish_review(
         db, row, status=ALIGNMENT_STATUS_REJECTED, concept_id=None,
         promoted=False, remark=remark, reviewer_id=reviewer_id)
-
-
-def promote_candidate(db: Session, *, candidate_id: int, tenant_id: int,
-                      kb_ids: Sequence[int], reviewer_id: int,
-                      name: str, category: str = "通用",
-                      standard_id: Optional[str] = None,
-                      remark: str = "") -> dict[str, Any]:
-    """晋升：新建（或同名复用）一个全局标准概念，并关联到这条知识点。
-
-    静态概念层全平台共享，所以这是平台级写操作（接口层限定超级管理员）。
-    权威源在 DB（`kg_skill_concept`），写 DB 与图投影同一个事务语义；
-    向量服务不可用时 `promote_concept` 会抛 503 —— 绝不落一个没有向量的概念。
-    """
-    row = _get_row(db, candidate_id, tenant_id=tenant_id, kb_ids=kb_ids)
-    _ensure_pending(row)
-    try:
-        concept = ontology_store.promote_concept(
-            db, name=name, category=category, standard_id=standard_id,
-            tenant_id=PLATFORM_TENANT_ID, operator_id=reviewer_id)
-    except GraphError as exc:
-        raise AlignmentReviewError(
-            f"图库写入失败：{exc}", status_code=503) from exc
-
-    _link_or_fail(row, concept["concept_id"], tenant_id=tenant_id,
-                  similarity=1.0)
-    item = _finish_review(
-        db, row, status=ALIGNMENT_STATUS_APPROVED,
-        concept_id=concept["concept_id"], promoted=True, remark=remark,
-        reviewer_id=reviewer_id)
-    item["concept"] = concept
-    return item
