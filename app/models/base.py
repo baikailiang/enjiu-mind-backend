@@ -4,6 +4,7 @@
 from app.db.base_class import Base  # noqa: F401
 from app.models.user import User  # noqa: F401
 from app.models.desktop_media import DesktopMediaJob  # noqa: F401
+from app.models.desktop_session import DesktopSession  # noqa: F401
 from app.models.knowledge import KnowledgeBase  # noqa: F401
 from app.models.import_task import KnowledgeImportTask  # noqa: F401
 from app.models.knowledge_chunk import KnowledgeChunk  # noqa: F401

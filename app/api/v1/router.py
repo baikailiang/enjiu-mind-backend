@@ -11,7 +11,7 @@ v1 API 聚合路由。
 from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
-    auth, users, knowledge, knowledge_topics, capture, models,
+    auth, desktop_auth, users, knowledge, knowledge_topics, capture, models,
     chat, org, kgraph, global_kgraph, mcp, skill_packs, agent_tools, agent_chat,
     agent_tasks, agent_task_admin, agent_task_tools, memories,
     agent_definitions, plugins, security, desktop_plaza, desktop_media, desktop_dictation,
@@ -24,6 +24,7 @@ from app.api.v1.endpoints import (
 # ============================================================
 admin_router = APIRouter()
 admin_router.include_router(auth.router)
+admin_router.include_router(desktop_auth.router)
 admin_router.include_router(users.router)
 admin_router.include_router(knowledge.router)
 admin_router.include_router(knowledge_topics.router)

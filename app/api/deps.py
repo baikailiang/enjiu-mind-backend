@@ -1,6 +1,7 @@
 """
 API 公共依赖。
 """
+import time
 from typing import Annotated, Optional
 
 from fastapi import Depends, Header, HTTPException, status
@@ -10,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.security import decode_access_token
 from app.db.session import get_db
 from app.models.user import User
+from app.models.desktop_session import DesktopSession
 from app.services import permission_service, user_service
 from app.services.permission_service import PermissionContext
 
@@ -31,7 +33,7 @@ def get_current_user(
     )
 
     payload = decode_access_token(token)
-    if not payload:
+    if not payload or payload.get("type") != "access":
         raise credentials_exception
 
     sub = payload.get("sub")
@@ -42,6 +44,12 @@ def get_current_user(
         user_id = int(sub)
     except (TypeError, ValueError):
         raise credentials_exception
+
+    if "desktop_session" in payload:
+        session = db.get(DesktopSession, payload["desktop_session"])
+        if (not session or session.user_id != user_id or session.code_digest is not None or
+                session.revoked_at is not None or session.expires_at <= int(time.time())):
+            raise credentials_exception
 
     user = user_service.get_by_id(db, user_id)
     if not user:
