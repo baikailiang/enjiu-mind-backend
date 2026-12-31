@@ -61,6 +61,8 @@ class ModelTenantAccess(Base):
     )
     #: 到期时间；NULL = 永久有效
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    #: 企业端模型授权同步租约到期时间；NULL = 不启用租约（本地平台模型）
+    lease_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     remark: Mapped[str] = mapped_column(
         String(255), nullable=False, default="", comment="授权备注"
     )

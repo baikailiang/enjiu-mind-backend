@@ -808,7 +808,7 @@ def draft_manifest_from_text(
     db: Session, *, tenant_id: Optional[int], source_text: str, hints: str = "", model_id: Optional[int] = None
 ) -> SkillManifest:
     """用大模型把一段「过程说明/示例」反推成 SKILL.md。"""
-    from app.services.rag_chat_service import resolve_chat_llm
+    from app.services.chat_model_service import resolve_chat_llm
     from app.services.summary_service import chat_text
 
     if not (source_text or "").strip():

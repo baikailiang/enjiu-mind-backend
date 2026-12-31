@@ -4,6 +4,7 @@
 - `GET /org/units`：本租户的组织列表（可见范围选择器的数据源）；
 - 管理接口（建租户 / 建组织 / 分配归属 / 用户归属租户）只对超级管理员开放。
 """
+from datetime import datetime
 from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -25,7 +26,7 @@ from app.models.tenant import (
     OrgUnit,
 )
 from app.models.user import User
-from app.services import permission_service
+from app.services import permission_service, school_audit_service as audit
 
 router = APIRouter(prefix="/org", tags=["组织与租户"])
 
@@ -111,7 +112,10 @@ def list_org_units(
     顺带把每个组织的**直接成员数**一次查出来（一条 group by，不在循环里查）。
     组织树上的徽标要靠它，逐节点拉成员会变成 N 次请求。
     """
-    stmt = select(OrgUnit).where(OrgUnit.tenant_id == ctx.tenant_id)
+    stmt = select(OrgUnit).where(
+        OrgUnit.tenant_id == ctx.tenant_id,
+        OrgUnit.archived_at.is_(None),
+    )
     if unit_type:
         stmt = stmt.where(OrgUnit.unit_type == unit_type)
     units = db.scalars(stmt.order_by(OrgUnit.id.asc())).all()
@@ -156,13 +160,24 @@ def create_org_unit(
         )
     if body.parent_id:
         parent = db.get(OrgUnit, body.parent_id)
-        if parent is None or parent.tenant_id != ctx.tenant_id:
-            raise HTTPException(status_code=400, detail="上级组织不存在或不属于本组织")
+        if parent is None or parent.tenant_id != ctx.tenant_id or parent.archived_at is not None:
+            raise HTTPException(status_code=400, detail="上级组织不存在或已删除")
     unit = OrgUnit(tenant_id=ctx.tenant_id, unit_type=body.unit_type,
                    name=body.name, parent_id=body.parent_id)
     db.add(unit)
     db.commit()
     db.refresh(unit)
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="创建组织",
+        target_type="org_unit",
+        target_id=unit.id,
+        target_name=unit.name,
+        detail={"unit_type": unit.unit_type, "parent_id": unit.parent_id},
+    )
     return OrgUnitOut.model_validate(unit)
 
 
@@ -181,12 +196,14 @@ def delete_org_unit(
     权限只给本租户的组织管理员 —— 别家组织的 unit_id 一律 404。
     """
     unit = db.get(OrgUnit, unit_id)
-    if unit is None or unit.tenant_id != ctx.tenant_id:
+    if unit is None or unit.tenant_id != ctx.tenant_id or unit.archived_at is not None:
         raise HTTPException(status_code=404, detail="部门不存在")
 
-    # 1. 有没有下级部门？
+    # 1. 有没有**有效**下级部门？（已归档的下级组织不阻止上级归档）
     has_children = db.scalar(
-        select(OrgUnit.id).where(OrgUnit.parent_id == unit_id).limit(1)
+        select(OrgUnit.id)
+        .where(OrgUnit.parent_id == unit_id, OrgUnit.archived_at.is_(None))
+        .limit(1)
     )
     if has_children is not None:
         raise HTTPException(status_code=409, detail="该部门还有下级部门，请先删除或迁移")
@@ -198,19 +215,27 @@ def delete_org_unit(
     if has_members is not None:
         raise HTTPException(status_code=409, detail="该部门还有成员，请先移出后再删除")
 
-    # 3. 真删：先清 user_org_units，再删 org_units（虽然后面已经判空了，但双保险）
+    # 3. 软删除归档：组织从有效组织树移除，资料保留在原组织资料库
     for row in db.scalars(
         select(UserOrgUnit).where(UserOrgUnit.org_unit_id == unit_id)
     ).all():
         db.delete(row)
-    db.delete(unit)
+    unit.archived_at = datetime.now()
+    unit_name = str(unit.name)
+    unit_type = str(unit.unit_type)
     db.commit()
-
-    permission_service.record_audit(
-        db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id,
-        action="delete_org_unit", target=f"org_unit:{unit_id}",
-        detail={"name": str(unit.name), "unit_type": str(unit.unit_type)},
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="删除组织",
+        target_type="org_unit",
+        target_id=unit_id,
+        target_name=unit_name,
+        detail={"unit_type": unit_type, "archived": True},
     )
+
 
 
 @router.post("/members", status_code=201, summary="把用户加入组织（管理员）")
@@ -220,7 +245,7 @@ def assign_member(
     db: Annotated[Session, Depends(get_db)],
 ) -> dict:
     unit = db.get(OrgUnit, body.org_unit_id)
-    if unit is None or unit.tenant_id != ctx.tenant_id:
+    if unit is None or unit.tenant_id != ctx.tenant_id or unit.archived_at is not None:
         raise HTTPException(status_code=404, detail="组织不存在")
     # 目标用户也必须属于本组织：原实现只校验了「组织归本租户」，没管「人是谁」，
     # 于是管理员能把别家组织的用户塞进自己的组织树 —— 该用户从此出现在本组织
@@ -239,6 +264,18 @@ def assign_member(
     if existing is None:
         db.add(UserOrgUnit(user_id=body.user_id, org_unit_id=body.org_unit_id))
         db.commit()
+        audit.record(
+            db,
+            tenant_id=ctx.tenant_id,
+            actor_id=ctx.user_id,
+            category=audit.CATEGORY_ROLE_PERMISSION,
+            action="加入组织",
+            target_type="user",
+            target_id=body.user_id,
+            target_name=member_user.username,
+            related_name=unit.name,
+            detail={"org_unit_id": body.org_unit_id},
+        )
     return {"ok": True}
 
 
@@ -262,8 +299,23 @@ def remove_member(
         )
     )
     if row is not None:
+        member_user = db.get(User, user_id)
+        member_name = member_user.username if member_user else f"用户 {user_id}"
+        unit_name = unit.name
         db.delete(row)
         db.commit()
+        audit.record(
+            db,
+            tenant_id=ctx.tenant_id,
+            actor_id=ctx.user_id,
+            category=audit.CATEGORY_ROLE_PERMISSION,
+            action="移出组织",
+            target_type="user",
+            target_id=user_id,
+            target_name=member_name,
+            related_name=unit_name,
+            detail={"org_unit_id": org_unit_id},
+        )
 
 
 # ── 角色与权限目录 ──────────────────────────────────────────────────────────
@@ -422,12 +474,18 @@ def create_role(
     for code in effective_permissions:
         db.add(RolePermission(role_id=int(role.id), permission_code=code))
     db.commit()
-
-    permission_service.record_audit(
-        db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id, action="create_role",
-        target=f"role:{role.id}", detail={"code": body.code, "scope": body.scope,
-                                          "permissions": sorted(effective_permissions)},
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_ROLE_PERMISSION,
+        action="创建角色",
+        target_type="role",
+        target_id=role.id,
+        target_name=role.name,
+        detail={"scope": body.scope, "permissions": sorted(effective_permissions)},
     )
+
     return RoleOut(id=int(role.id), code=str(role.code), name=str(role.name),
                    description=str(role.description or ""), is_builtin=False,
                    scope=str(role.scope), permissions=sorted(effective_permissions))
@@ -490,20 +548,25 @@ def update_role(
             db.add(RolePermission(role_id=role_id, permission_code=code))
         db.commit()
 
-    permission_service.record_audit(
-        db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id, action="update_role",
-        target=f"role:{role_id}",
-        detail={
-            "code": str(role.code),
-            "permissions": sorted(set(body.permissions)) if body.permissions is not None else None,
-        },
-    )
-
     codes = sorted(
         str(rp.permission_code)
         for rp in db.scalars(
             select(RolePermission).where(RolePermission.role_id == role_id)
         ).all()
+    )
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_ROLE_PERMISSION,
+        action="修改角色",
+        target_type="role",
+        target_id=role_id,
+        target_name=role.name,
+        detail={
+            "scope": str(getattr(role, "scope", "kb") or "kb"),
+            "permissions": codes if body.permissions is not None else [],
+        },
     )
     return RoleOut(
         id=int(role.id), code=str(role.code), name=str(role.name),
@@ -534,14 +597,23 @@ def delete_role(
     if in_use is not None:
         raise HTTPException(status_code=409, detail="还有授权在用这个角色，先解除再删")
 
+    role_name = str(role.name)
+    role_code = str(role.code)
     for rp in db.scalars(select(RolePermission).where(
             RolePermission.role_id == role_id)).all():
         db.delete(rp)
     db.delete(role)
     db.commit()
-    permission_service.record_audit(
-        db, tenant_id=ctx.tenant_id, actor_id=ctx.user_id, action="delete_role",
-        target=f"role:{role_id}", detail={"code": str(role.code)},
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_ROLE_PERMISSION,
+        action="删除角色",
+        target_type="role",
+        target_id=role_id,
+        target_name=role_name,
+        detail={"code": role_code},
     )
 
 @router.get("/units/{unit_id}/members", summary="某组织的成员列表")
@@ -599,88 +671,3 @@ def list_org_tenant_members(
         }
         for m, u in rows
     ]
-
-
-@router.get("/permission-audit", summary="权限变更审计（管理员）")
-def list_permission_audit(
-    ctx: OrgAdminDep,
-    db: Annotated[Session, Depends(get_db)],
-    action: Annotated[Optional[str], Query(description="按动作过滤：grant/revoke/…")] = None,
-    actor_id: Annotated[Optional[int], Query(ge=1, description="按操作者过滤")] = None,
-    target: Annotated[Optional[str], Query(description="按对象模糊过滤，如 user:3")] = None,
-    since: Annotated[
-        Optional[str], Query(description="起始时间，ISO8601 或 YYYY-MM-DD，含当天")
-    ] = None,
-    limit: Annotated[int, Query(ge=1, le=200)] = 50,
-    offset: Annotated[int, Query(ge=0)] = 0,
-) -> dict:
-    """权限变更留痕：谁、什么时候、给谁、做了什么。
-
-    **只写不读等于没有审计** —— 之前 record_audit 已经在写，
-    但没有接口看，出事时翻不到。这个端点补上读取侧。
-
-    按 `created_at` 倒序（最新的在前），支持按动作/操作者/对象/时间过滤。
-    """
-    import json as _json
-    from datetime import datetime, time
-
-    from app.models.tenant import PermissionAudit
-
-    conditions = [PermissionAudit.tenant_id == ctx.tenant_id]
-    if action:
-        conditions.append(PermissionAudit.action == action)
-    if actor_id is not None:
-        conditions.append(PermissionAudit.actor_id == actor_id)
-    # 模糊匹配：界面上的搜索框允许只输「user:3」或「role:5」这类片段
-    if target and target.strip():
-        conditions.append(PermissionAudit.target.like(f"%{target.strip()}%"))
-    if since and since.strip():
-        raw = since.strip()
-        try:
-            # 只给日期时按当天 00:00 起算 —— 用户选「近 7 天」时直觉是含今天的
-            start = datetime.fromisoformat(raw) if "T" in raw else datetime.combine(
-                datetime.fromisoformat(raw).date(), time.min
-            )
-        except ValueError:
-            raise HTTPException(status_code=400, detail=f"since 不是合法时间：{raw}")
-        conditions.append(PermissionAudit.created_at >= start)
-
-    total = db.scalar(
-        select(func.count()).select_from(PermissionAudit).where(*conditions)
-    ) or 0
-    rows = db.scalars(
-        select(PermissionAudit)
-        .where(*conditions)
-        .order_by(PermissionAudit.created_at.desc(), PermissionAudit.id.desc())
-        .limit(limit)
-        .offset(offset)
-    ).all()
-
-    # 操作者用户名：列表页只显示 id 没法看，这里一次性查出来（不在循环里查，避免 N+1）
-    actor_ids = {int(r.actor_id) for r in rows}
-    name_by_id: dict[int, str] = {}
-    if actor_ids:
-        for uid, uname in db.execute(
-            select(User.id, User.username).where(User.id.in_(actor_ids))
-        ).all():
-            name_by_id[int(uid)] = str(uname)
-
-    items = []
-    for r in rows:
-        try:
-            detail = _json.loads(str(r.detail or "{}"))
-        except (TypeError, ValueError):
-            # 明细解析失败不该让整页打不开 —— 原样带回去，前端自己决定怎么显示
-            detail = {"_raw": str(r.detail or "")}
-        actor = int(r.actor_id)
-        items.append({
-            "id": int(r.id),
-            "actor_id": actor,
-            # 用户被删了就退回 id，不让列表出现空名字
-            "actor_name": name_by_id.get(actor, f"用户 {actor}"),
-            "action": str(r.action),
-            "target": str(r.target or ""),
-            "detail": detail,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
-        })
-    return {"items": items, "total": int(total)}

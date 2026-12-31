@@ -29,6 +29,7 @@ from urllib.parse import urlsplit
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.services.school_market_access import pool_dedupe, require_direct_publish, require_if_managed, visible
 from app.models.connector_market import (
     INSTALL_STATUS_INSTALLED,
     INSTALL_STATUS_UNINSTALLED,
@@ -165,6 +166,9 @@ def _item_out(item: ConnectorMarketItem) -> dict[str, Any]:
         "latest_version": item.latest_version,
         "install_count": item.install_count,
         "publisher_name": item.publisher_name,
+        "source": "pool" if getattr(item, "origin_kind", "local") == "pool" else "local",
+        "source_school_code": getattr(item, "source_school_code", ""),
+        "source_school_name": getattr(item, "source_school_name", ""),
         "created_at": item.created_at,
         "updated_at": item.updated_at,
     }
@@ -204,6 +208,7 @@ def _get_item(
     *,
     include_disabled: bool = False,
 ) -> ConnectorMarketItem:
+    require_if_managed(db, ctx, "connector", slug)
     stmt = select(ConnectorMarketItem).where(
         ConnectorMarketItem.slug == slug,
         _visible_items(ctx),
@@ -267,6 +272,8 @@ def list_items(
     stmt = select(ConnectorMarketItem).where(
         ConnectorMarketItem.status == ITEM_STATUS_PUBLISHED,
         _visible_items(ctx),
+        pool_dedupe(ConnectorMarketItem),
+        visible(ctx, "connector", ConnectorMarketItem.slug),
     )
     keyword = q.strip()
     if keyword:
@@ -693,8 +700,11 @@ def publish(
     publisher_name: str = "",
     slug: str = "",
     version: str = "",
+    managed: bool = False,
 ) -> dict[str, Any]:
     package = _parse_package(data, slug_override=slug, version_override=version)
+
+    require_direct_publish(package.slug, managed)
 
     if visibility not in VISIBILITY_VALUES:
         _fail("CONNECTOR_MARKET_BAD_VISIBILITY", "visibility 只能是 tenant / public")
@@ -776,7 +786,7 @@ def publish(
     if not item.latest_version or _version_key(package.semver) >= _version_key(item.latest_version):
         item.latest_version = package.semver
     item.updated_at = _now()
-    db.commit()
+    db.flush() if managed else db.commit()
     db.refresh(item)
     db.refresh(version_row)
     return _publish_result(item, version_row, created=created, repeated=False)

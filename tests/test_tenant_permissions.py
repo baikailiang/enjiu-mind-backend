@@ -274,34 +274,6 @@ class TestKnowledgeApiIsolation:
         assert env.client.get("/knowledge/4").status_code == 404  # 租户2的库
         assert env.client.get("/knowledge/2").status_code == 404  # 无钥匙的 SCOPE 库
 
-    def test_graph_endpoint_requires_kb_visibility(self):
-        """整库图谱接口与其它知识库接口同一道闸：不可见一律 404。
-
-        以前它只判「库是否存在」，任何登录用户换个 id 就能读到别人租户的课程图谱
-        （任务级图谱接口一直是有校验的，只有整库这个漏了）。
-        """
-        env = _api_env()
-        env.state["user_id"] = 1  # alice：可见 公开库A(1)，看不到班级库B(2)/私有库C(3)/租户2的库(4)
-        assert env.client.get("/knowledge/2/graph").status_code == 404
-        assert env.client.get("/knowledge/3/graph").status_code == 404
-        assert env.client.get("/knowledge/4/graph").status_code == 404
-        # 可见的那个库不该被权限挡住（图库连不上是 503，那是另一回事）
-        assert env.client.get("/knowledge/1/graph").status_code != 404
-
-    def test_graph_endpoint_requires_kb_visibility(self):
-        """整库图谱接口与其它知识库接口同一道闸：不可见一律 404。
-
-        以前它只判「库是否存在」，任何登录用户换个 id 就能读到别人租户的课程图谱
-        （任务级图谱接口一直是有校验的，只有整库这个漏了）。
-        """
-        env = _api_env()
-        env.state["user_id"] = 1  # alice：可见 公开库A(1)，看不到班级库B(2)/私有库C(3)/租户2的库(4)
-        assert env.client.get("/knowledge/2/graph").status_code == 404
-        assert env.client.get("/knowledge/3/graph").status_code == 404
-        assert env.client.get("/knowledge/4/graph").status_code == 404
-        # 可见的那个库不该被权限挡住（图库连不上是 503，那是另一回事）
-        assert env.client.get("/knowledge/1/graph").status_code != 404
-
     def test_owner_can_manage_others_cannot(self):
         """可见但不可管 → 403；不可见 → 404（不暴露存在性，404 优先）。"""
         env = _api_env()

@@ -460,6 +460,19 @@ class Settings(BaseSettings):
     # 解析管线只认本地 Path，产物落齐后整目录上传到对象存储并删除该目录
     PARSED_WORK_ROOT: str = ""
 
+    # ── 企业端公共能力池 ───────────────────────────────────────────────────
+    # 学校后端把已发布专家/技能/连接器上传到企业端公共池，并从中同步公共池目录。
+    # 地址、学校租户标识与凭证全部通过环境变量配置；未配置时上传与同步不启用。
+    ENTERPRISE_API_BASE_URL: str = ""
+    ENTERPRISE_TENANT_CODE: str = ""
+    ENTERPRISE_TENANT_SECRET: str = ""
+    # 内网测试环境用 http 访问企业端时打开；公网部署必须保持 False（强制 HTTPS）
+    ENTERPRISE_ALLOW_INSECURE_HTTP: bool = False
+    ENTERPRISE_POOL_SYNC_TTL_SECONDS: int = 60
+    ENTERPRISE_HTTP_TIMEOUT_SECONDS: float = 10.0
+    ENTERPRISE_MODEL_SYNC_INTERVAL_SECONDS: float = 5.0
+    ENTERPRISE_MODEL_LEASE_SECONDS: int = 30
+
     # 智能问答（多模态 RAG 流式接口，见 app/services/rag_chat_service.py）
     # 注入 prompt 的历史轮数（一轮 = 一问一答，超出的旧轮次丢弃）
     RAG_CHAT_HISTORY_TURNS: int = 6

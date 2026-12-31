@@ -1,12 +1,16 @@
 import base64
 import hashlib
+import json
+import os
 import secrets
 import time
+from pathlib import Path
 from datetime import timedelta
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, update
 from sqlalchemy.exc import IntegrityError
@@ -44,6 +48,55 @@ class Exchange(Request):
 
 def _no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
+
+
+def _school_config() -> dict | None:
+    raw = (os.getenv("DESKTOP_SCHOOL_CONFIG_PATH") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_file():
+        return None
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    payload = value.get("payload") if isinstance(value, dict) else None
+    signature = value.get("signature") if isinstance(value, dict) else None
+    if not isinstance(payload, dict) or payload.get("format") != "steplume-school-config-1":
+        return None
+    if not isinstance(payload.get("schoolName"), str) or not isinstance(payload.get("tenantCode"), str):
+        return None
+    if not isinstance(signature, dict) or signature.get("alg") != "Ed25519":
+        return None
+    if not isinstance(signature.get("keyId"), str) or not isinstance(signature.get("value"), str):
+        return None
+    return value
+
+
+@router.get("/health")
+def health(response: Response):
+    _no_store(response)
+    config = _school_config()
+    version = None
+    if config:
+        try:
+            version = int(config["payload"].get("configVersion"))
+        except (TypeError, ValueError):
+            version = None
+    result = {"ok": True, "desktopLoginEnabled": True}
+    if version is not None:
+        result["configVersion"] = version
+    return result
+
+
+@router.get("/config")
+def school_config(response: Response):
+    _no_store(response)
+    config = _school_config()
+    if not config:
+        raise HTTPException(404, "学校桌面配置尚未下发")
+    return JSONResponse(config, headers={"Cache-Control": "no-store"})
 
 
 def _digest(value: str) -> str:

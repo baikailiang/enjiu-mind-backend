@@ -341,7 +341,7 @@ def summarize_document(
             "",
         )
 
-    from app.services.rag_chat_service import resolve_chat_llm
+    from app.services.chat_model_service import resolve_chat_llm
 
     try:
         llm = resolve_chat_llm(db, model_id, tenant_id=tenant_id)

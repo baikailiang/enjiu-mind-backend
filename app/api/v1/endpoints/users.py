@@ -17,9 +17,8 @@
    删掉、`knowledge.owner_id` **转交**给本组织所有者（`grants.granted_by` 用哨兵值 0
    兜底，它定义为 NOT NULL）。`owner_id` 不能置空 —— 置空会把该库对所有人锁死，
    连加成员自救都做不到（见 `_kb_owner_successor`）。
-   审计记录 `permission_audit` 保留不动（历史真实性优先）。
 
-写接口全部限超级管理员，关键变更写 `permission_audit`。
+写接口全部限超级管理员。
 """
 from typing import Annotated, List, Optional
 
@@ -37,7 +36,7 @@ from app.models.tenant import Tenant, TenantMember
 from app.models.user import User
 from app.schemas.user import User as UserSchema
 from app.schemas.user import UserAdminOut, UserCreate, UserUpdate
-from app.services import permission_service, user_service
+from app.services import permission_service, school_audit_service as audit, user_service
 
 router = APIRouter(prefix="/users", tags=["用户管理"])
 
@@ -72,7 +71,7 @@ def _kb_owner_successor(
 
     为什么优先给组织所有者：知识库的所有权语义是「谁建的库谁说了算」，
     建库人离开后把它交给组织的负责人，比交给「恰好点了删除的那个管理员」
-    更稳定、也更好追责。两者都会写进 `permission_audit`。
+    更稳定、也更好追责。
 
     为什么兜底给执行人：这个端点由组织管理员守卫（`OrgAdminDep`），执行人一定
     是组织所有者 / 管理员或平台超管，所以兜底值必然存在 —— 这一步保证
@@ -169,15 +168,18 @@ def create_user(
     user = user_service.create(
         db, user_in=body, tenant_id=ctx.tenant_id, tenant_role="member"
     )
-
-    permission_service.record_audit(
+    audit.record(
         db,
         tenant_id=ctx.tenant_id,
         actor_id=ctx.user_id,
-        action="create_user",
-        target=f"user:{user.id}",
-        detail={"username": user.username},
+        category=audit.CATEGORY_ROLE_PERMISSION,
+        action="创建成员",
+        target_type="user",
+        target_id=user.id,
+        target_name=user.username,
+        detail={"tenant_role": "member"},
     )
+
     return _load_one(db, user.id)
 
 
@@ -213,16 +215,12 @@ def get_user_access(
     ctx: OrgAdminDep,
     db: Annotated[Session, Depends(get_db)],
 ) -> dict:
-    """给「成员详情抽屉」用：一次把这个人**散落在三个页面的信息**收齐。
+    """给「成员详情抽屉」用：一次把这个人散落在组织管理和知识库成员页面的信息收齐。
 
-    为什么要合成一个端点：这三块数据分别属于组织管理、知识库成员、审计三个页面，
-    抽屉里要同时展示。分成三个请求不但多两次往返，还会出现「一部分加载好了、
-    另一部分还在转」的半截状态。组织管理员只能看本组织成员的详情。
+    组织管理员只能看本组织成员的详情。
     """
-    import json as _json
-
     from app.models.knowledge import KnowledgeBase
-    from app.models.tenant import KbMember, OrgUnit, PermissionAudit, UserOrgUnit
+    from app.models.tenant import KbMember, OrgUnit, UserOrgUnit
 
     user = user_service.get_by_id(db, user_id)
     if user is None:
@@ -262,30 +260,10 @@ def get_user_access(
         .order_by(KnowledgeBase.id)
     ).all()
 
-    audit_rows = db.scalars(
-        select(PermissionAudit)
-        .where(PermissionAudit.target == f"user:{user_id}")
-        .order_by(PermissionAudit.created_at.desc(), PermissionAudit.id.desc())
-        .limit(10)
-    ).all()
-    recent_audit = []
-    for row in audit_rows:
-        try:
-            detail = _json.loads(str(row.detail or "{}"))
-        except (TypeError, ValueError):
-            detail = {"_raw": str(row.detail or "")}
-        recent_audit.append({
-            "id": int(row.id),
-            "action": str(row.action),
-            "detail": detail,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        })
-
     return {
         "orgs": orgs,
         "kb_grants": kb_grants,
         "owned_kbs": [{"kb_id": int(kid), "name": str(name)} for kid, name in owned],
-        "recent_audit": recent_audit,
     }
 
 
@@ -328,18 +306,19 @@ def update_user(
             )
 
     user, changed = user_service.admin_update(db, db_user=user, user_in=body)
-
-    # 只记字段名，不记值 —— 其中可能有 password
     if changed:
-        detail: dict = {"username": user.username, "fields": changed}
-        permission_service.record_audit(
+        audit.record(
             db,
             tenant_id=ctx.tenant_id,
             actor_id=ctx.user_id,
-            action="update_user",
-            target=f"user:{user.id}",
-            detail=detail,
+            category=audit.CATEGORY_ROLE_PERMISSION,
+            action="修改成员",
+            target_type="user",
+            target_id=user.id,
+            target_name=user.username,
+            detail={"fields": list(changed)},
         )
+
     return _load_one(db, user.id)
 
 
@@ -352,11 +331,9 @@ def delete_user(
     """从系统移除一个成员。
 
     **不是 `is_active=false` 的停用** —— 是物理删除：该用户从所有归属里清掉，
-    从 `users` 表移除。**审计记录保留**（历史真实性优先）。
+    从 `users` 表移除。
 
-    防误删：
-    - 不能删自己；
-    - 不能删超级管理员（由平台初始化脚本管理，防止锁死系统）。
+    防误删：不能删自己。
 
     外键清理顺序（参考 Experience 2115542）：
     1. 先清**强依赖表**（user_id 不可置空）→ 删掉这张表里指向该用户的所有行；
@@ -415,19 +392,19 @@ def delete_user(
     db.query(Grant).where(Grant.granted_by == user_id).update({"granted_by": 0})
 
     # 3. 删主表
+    removed_id = int(user.id)
+    removed_name = str(user.username)
     db.delete(user)
     db.commit()
-
-    permission_service.record_audit(
+    audit.record(
         db,
         tenant_id=ctx.tenant_id,
         actor_id=ctx.user_id,
-        action="delete_user",
-        target=f"user:{user_id}",
-        detail={
-            "username": user.username,
-            # 把「知识库转交给了谁」写进审计：事后有人问「库怎么到他名下」才有据可查
-            "kb_transferred": len(owned_kbs),
-            "kb_successor": sorted(set(successor.values())) if owned_kbs else [],
-        },
+        category=audit.CATEGORY_ROLE_PERMISSION,
+        action="删除成员",
+        target_type="user",
+        target_id=removed_id,
+        target_name=removed_name,
+        detail={"transferred_knowledge_bases": len(owned_kbs)},
     )
+

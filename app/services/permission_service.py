@@ -63,6 +63,10 @@ def active_platform_authorization_exists(model, tenant_id: int):
                 ModelTenantAccess.expires_at.is_(None),
                 ModelTenantAccess.expires_at > func.now(),
             ),
+            or_(
+                ModelTenantAccess.lease_expires_at.is_(None),
+                ModelTenantAccess.lease_expires_at > func.now(),
+            ),
         )
         .exists()
     )
@@ -593,32 +597,6 @@ def is_school_admin(ctx: "PermissionContext") -> bool:
     return str(ctx.tenant_role or "") in SCHOOL_ADMIN_TENANT_ROLES
 
 
-def record_audit(
-    db: Session, *, tenant_id: int, actor_id: int, action: str,
-    target: str = "", detail: Optional[dict] = None,
-) -> None:
-    """写一条权限变更审计。
-
-    **审计失败不能拖垮主流程** —— 权限本身已经改成功了，记不下日志是次要问题，
-    所以这里吞异常只记 warning。但**调用方不该省这一步**：
-    这是出了安全问题后唯一能追溯的东西，写入成本极低。
-    """
-    import json as _json
-
-    try:
-        from app.models.tenant import PermissionAudit
-
-        db.add(PermissionAudit(
-            tenant_id=int(tenant_id), actor_id=int(actor_id), action=str(action),
-            target=str(target or "")[:255],
-            detail=_json.dumps(detail or {}, ensure_ascii=False),
-        ))
-        db.commit()
-    except Exception:  # noqa: BLE001
-        db.rollback()
-        log.warning("写权限审计失败：action=%s target=%s", action, target, exc_info=True)
-
-
 def grant_kb_role(
     db: Session, *, kb_id: int, user_id: int, role: str,
     tenant_id: int, granted_by: int,
@@ -679,11 +657,6 @@ def grant_kb_role(
                 granted_by=int(granted_by),
             ))
             db.commit()
-            record_audit(
-                db, tenant_id=int(tenant_id), actor_id=int(granted_by),
-                action="grant", target=f"kb:{kb_id}:user:{user_id}",
-                detail={"role": role},
-            )
         else:
             db.commit()
     except Exception:  # noqa: BLE001 - 新表写失败不影响旧表已生效的权限
@@ -717,11 +690,6 @@ def revoke_kb_role(
             for row in rows:
                 db.delete(row)
             db.commit()
-            record_audit(
-                db, tenant_id=tenant,
-                actor_id=int(actor_id if actor_id is not None else user_id),
-                action="revoke", target=f"kb:{kb_id}:user:{user_id}",
-            )
         else:
             db.commit()
     except Exception:  # noqa: BLE001

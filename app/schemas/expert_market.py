@@ -22,6 +22,9 @@ class ExpertMarketItemOut(BaseModel):
     version_count: int = 0
     install_count: int = 0
     publisher_name: str = ""
+    source: str = "local"
+    source_school_code: str = ""
+    source_school_name: str = ""
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -57,6 +60,7 @@ class ExpertMarketListOut(BaseModel):
     total: int
     page: int
     page_size: int
+    categories: list[str] = Field(default_factory=list)
 
 
 class ExpertMarketAuthorizeIn(BaseModel):

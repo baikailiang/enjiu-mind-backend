@@ -64,3 +64,37 @@ def test_desktop_approval_exchanges_once_with_pkce_and_revocation(monkeypatch):
         assert client.get("/desktop-auth/session", headers=migrated).status_code == 200
         assert client.post("/desktop-auth/adopt", headers=migrated).status_code == 400
     engine.dispose()
+
+
+def test_desktop_health_and_signed_config_snapshot(tmp_path, monkeypatch):
+    config = {
+        "payload": {
+            "format": "steplume-school-config-1",
+            "schoolName": "测试学校",
+            "tenantCode": "tenant-test",
+            "serviceBaseUrl": "https://school.example.edu.cn",
+            "updateUrl": "https://school.example.edu.cn/steplume/updates",
+            "updateChannel": "tenant-test",
+            "configVersion": 3,
+            "issuedAt": "2026-12-16T10:00:00Z",
+        },
+        "signature": {"alg": "Ed25519", "keyId": "school-config-2026-01", "value": "sig"},
+    }
+    path = tmp_path / "school-config.json"
+    path.write_text(__import__("json").dumps(config), encoding="utf-8")
+    app = FastAPI()
+    app.include_router(desktop_auth.router)
+    with TestClient(app) as client:
+        monkeypatch.delenv("DESKTOP_SCHOOL_CONFIG_PATH", raising=False)
+        health = client.get("/desktop-auth/health")
+        assert health.status_code == 200
+        assert health.json() == {"ok": True, "desktopLoginEnabled": True}
+        assert client.get("/desktop-auth/config").status_code == 404
+        monkeypatch.setenv("DESKTOP_SCHOOL_CONFIG_PATH", str(path))
+        health = client.get("/desktop-auth/health")
+        assert health.status_code == 200
+        assert health.json()["configVersion"] == 3
+        snapshot = client.get("/desktop-auth/config")
+        assert snapshot.status_code == 200
+        assert snapshot.json() == config
+        assert snapshot.headers["Cache-Control"] == "no-store"

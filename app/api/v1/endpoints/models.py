@@ -30,6 +30,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import PermissionDep, get_db
 from app.models.ai_model import MODEL_TYPES, PLATFORM_TENANT_ID
 from app.models.tenant import Tenant
+from app.services import school_audit_service as audit
 from app.schemas.ai_model import (
     AiModel,
     AiModelCreate,
@@ -45,6 +46,7 @@ from app.services import (
     model_role_grant_service,
     model_test_service,
     permission_service,
+    school_model_sync,
 )
 from app.services.permission_service import PermissionContext
 
@@ -87,29 +89,6 @@ def _assert_can_manage(ctx: "PermissionContext", record) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="平台级模型由外部平台同步维护，这里不能修改",
         )
-
-
-def _audit(db: Session, ctx: "PermissionContext", action: str, record, **extra) -> None:
-    """把模型配置的变动写进权限审计。
-
-    加这一步之前模型的增删改**没有任何审计**（建角色都有）：模型记录里带着
-    API Key 与接口地址，被谁改过、改成什么，是出事以后唯一能追的东西。
-    """
-    permission_service.record_audit(
-        db,
-        tenant_id=ctx.tenant_id,
-        actor_id=ctx.user_id,
-        action=action,
-        target=f"ai_model:{record.id}",
-        detail={
-            "name": record.name,
-            "model_type": record.model_type,
-            "scope": (
-                "platform" if int(record.tenant_id) == PLATFORM_TENANT_ID else "tenant"
-            ),
-            **extra,
-        },
-    )
 
 
 def _model_response(
@@ -217,6 +196,7 @@ def list_models(
     接口地址与名称。来源 / 授权 / 实际可用三个筛选都在服务层按同一套授权口径算。
     """
     _require_model_admin(ctx)
+    school_model_sync.ensure_synced(db, ctx.tenant_id)
     if model_type and model_type not in MODEL_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -276,6 +256,7 @@ def get_model_detail(
 ) -> AiModelDetail:
     """详情：列表字段 + 授权统计（平台模型）/ 校内角色勾选（本组织模型）。"""
     _require_model_admin(ctx)
+    school_model_sync.ensure_synced(db, ctx.tenant_id)
     record = _get_visible_or_404(db, model_id, ctx)
     is_platform = _is_platform(record)
     base = _model_response(
@@ -352,7 +333,22 @@ def create_model(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
-    _audit(db, ctx, "create_model", record)
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="创建模型",
+        target_type="ai_model",
+        target_id=record.id,
+        target_name=record.name,
+        detail={
+            "model_type": record.model_type,
+            "deploy_type": record.deploy_type,
+            "vendor": record.vendor,
+            "model_name": record.model_name,
+        },
+    )
     return _model_response(db, ctx, record)
 
 
@@ -399,12 +395,16 @@ def update_model(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
-    _audit(
+    audit.record(
         db,
-        ctx,
-        "update_model",
-        record,
-        changed=sorted(payload.model_dump(exclude_unset=True).keys()),
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="修改模型",
+        target_type="ai_model",
+        target_id=record.id,
+        target_name=record.name,
+        detail={"fields": sorted(payload.model_fields_set)},
     )
     return _model_response(db, ctx, record)
 
@@ -424,7 +424,17 @@ def set_default_model(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
-    _audit(db, ctx, "set_default_model", record)
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="切换默认模型",
+        target_type="ai_model",
+        target_id=record.id,
+        target_name=record.name,
+        detail={"model_type": record.model_type},
+    )
     return _model_response(db, ctx, record)
 
 
@@ -439,24 +449,24 @@ def delete_model(
     _require_model_admin(ctx)
     record = _get_visible_or_404(db, model_id, ctx)
     _assert_can_manage(ctx, record)
-    snapshot = (record.id, record.name, record.model_type, int(record.tenant_id))
+    model_id, model_name = int(record.id), str(record.name)
+    model_type = str(record.model_type)
     try:
         ai_model_service.delete(db, record)
     except ai_model_service.ModelValidationError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=str(exc)
         ) from exc
-    permission_service.record_audit(
+    audit.record(
         db,
         tenant_id=ctx.tenant_id,
         actor_id=ctx.user_id,
-        action="delete_model",
-        target=f"ai_model:{snapshot[0]}",
-        detail={
-            "name": snapshot[1],
-            "model_type": snapshot[2],
-            "scope": "platform" if snapshot[3] == PLATFORM_TENANT_ID else "tenant",
-        },
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="删除模型",
+        target_type="ai_model",
+        target_id=model_id,
+        target_name=model_name,
+        detail={"model_type": model_type},
     )
 
 
@@ -491,12 +501,16 @@ def set_school_status(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
-    _audit(
+    audit.record(
         db,
-        ctx,
-        "enable_model" if payload.enabled else "disable_model",
-        record,
-        enabled=bool(payload.enabled),
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="启用模型" if payload.enabled else "停用模型",
+        target_type="ai_model",
+        target_id=record.id,
+        target_name=record.name,
+        detail={"model_type": record.model_type, "enabled": bool(payload.enabled)},
     )
     return _model_response(db, ctx, record)
 
@@ -566,6 +580,18 @@ def grant_model_role(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_OPEN_SCOPE,
+        action="开放给角色",
+        target_type="ai_model",
+        target_id=record.id,
+        target_name=record.name,
+        related_name=str(item.get("name") or payload.role_ref),
+        detail={"role_ref": payload.role_ref},
+    )
     return RoleGrantOut(**item)
 
 
@@ -583,6 +609,18 @@ def revoke_model_role(
     _require_model_admin(ctx)
     record = _get_visible_or_404(db, model_id, ctx)
     model_role_grant_service.revoke(db, ctx.tenant_id, int(record.id), role_ref)
+    audit.record(
+        db,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_OPEN_SCOPE,
+        action="撤回授权",
+        target_type="ai_model",
+        target_id=record.id,
+        target_name=record.name,
+        related_name=role_ref,
+        detail={"role_ref": role_ref},
+    )
 
 
 # ── 接入测试 ─────────────────────────────────────────────────────────────────
@@ -614,14 +652,16 @@ def test_model(
     row = model_test_service.execute_and_record(
         db, record, tenant_id=ctx.tenant_id, tested_by=ctx.user_id
     )
-    _audit(
+    audit.record(
         db,
-        ctx,
-        "test_model",
-        record,
-        success=bool(row.success),
-        latency_ms=int(row.latency_ms),
-        http_status=row.http_status,
+        tenant_id=ctx.tenant_id,
+        actor_id=ctx.user_id,
+        category=audit.CATEGORY_RESOURCE_CONFIG,
+        action="测试模型",
+        target_type="ai_model",
+        target_id=record.id,
+        target_name=record.name,
+        detail={"model_type": record.model_type},
     )
     return ModelTestResultOut.model_validate(row)
 

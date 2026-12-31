@@ -89,6 +89,10 @@ class ConnectorMarketItem(Base):
     latest_version: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     install_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     publisher_name: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    origin_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="local")
+    source_school_code: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    source_school_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    origin_slug: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False

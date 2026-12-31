@@ -110,6 +110,10 @@ class AiModel(Base):
     owner_id: Mapped[Optional[int]] = mapped_column(
         Integer, nullable=True, index=True, comment="创建人（用户删除后置空）"
     )
+    #: 企业端模型标识（仅企业端同步的平台模型使用，本地模型为空）
+    external_model_id: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True, comment="企业端模型标识"
+    )
     # 注：`visibility` / `scope_id` 两列（迁移 0032 加入）曾承载本组织内的
     # 「组织内可见性」三档，该配置项已整体移除，故这里不再映射。库里的列保留
     # 未删（不做破坏性 DDL），只是不再读写。

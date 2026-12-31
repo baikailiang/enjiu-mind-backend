@@ -388,9 +388,6 @@ def _validate_embedding_model(
 def create(
     db: Session, kb_in: KnowledgeBaseCreate, *, tenant_id: Optional[int] = None
 ) -> KnowledgeBase:
-    _validate_embedding_model(
-        db, kb_in.embedding_model_id, tenant_id=tenant_id, required=True
-    )
     kb = KnowledgeBase(
         name=kb_in.name,
         description=kb_in.description,
@@ -415,9 +412,10 @@ def update(db: Session, db_kb: KnowledgeBase, kb_in: KnowledgeBaseUpdate) -> Kno
     上两个值本来就该一致，用库上的那份更稳（这个字段是资源的属性，不该随
     谁来调它而变）。
     """
-    _validate_embedding_model(
-        db, kb_in.embedding_model_id, tenant_id=getattr(db_kb, "tenant_id", None)
-    )
+    if kb_in.embedding_model_id is not None:
+        _validate_embedding_model(
+            db, kb_in.embedding_model_id, tenant_id=getattr(db_kb, "tenant_id", None)
+        )
     db_kb.name = kb_in.name
     db_kb.description = kb_in.description
     db_kb.category = (kb_in.category or "").strip() or None

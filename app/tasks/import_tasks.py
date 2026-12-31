@@ -63,31 +63,8 @@ def run_import_task(self: Task, task_id: str) -> str:
     worker_id = f"{self.request.hostname or 'unknown'}:{os.getpid()}"
     outcome = import_task_service.process_task(task_id, worker_id=worker_id)
     log.info("导入任务执行结束：task_id=%s outcome=%s", task_id, outcome)
-    _maybe_schedule_topics(task_id)
     return outcome
 
-
-def _maybe_schedule_topics(task_id: str) -> None:
-    """批次全部终态后投递专题整理；失败只记日志，不影响导入结果。"""
-    db = SessionLocal()
-    try:
-        task = import_task_service.get_by_task_id(db, task_id)
-        if task is None or not task.batch_id or not task.kb_id:
-            return
-        if task.task_type in ("reindex", "url_source"):
-            return
-        batch = import_task_service.get_batch_summary(db, task.kb_id, task.batch_id)
-        if batch.get("pending_tasks") or batch.get("processing_tasks"):
-            return
-        if not batch.get("success_tasks"):
-            return
-        from app.services import knowledge_topic_service
-
-        knowledge_topic_service.enqueue_batch(task.kb_id, task.batch_id)
-    except Exception:  # noqa: BLE001 - 专题整理绝不能影响导入
-        log.warning("专题整理投递检查失败：task_id=%s", task_id, exc_info=True)
-    finally:
-        db.close()
 
 
 @celery_app.task(name="import_tasks.build_document_map", bind=True)
@@ -112,17 +89,6 @@ def build_document_map_task(self: Task, task_id: str) -> str:
         db.close()
 
 
-@celery_app.task(name="import_tasks.run_reindex_task", bind=True)
-def run_reindex_task(self: Task, task_id: str) -> str:
-    """跑一条「按知识库重建索引」任务（用当前向量模型重新向量化一份文档）。
-
-    与导入任务共用同一张表与状态机，只是执行体换成 `process_reindex_task`：
-    它不重新解析，直接拿原任务的解析产物重新分块 + 向量化。
-    """
-    worker_id = f"{self.request.hostname or 'unknown'}:{os.getpid()}"
-    outcome = import_task_service.process_reindex_task(task_id, worker_id=worker_id)
-    log.info("重建索引任务执行结束：task_id=%s outcome=%s", task_id, outcome)
-    return outcome
 
 
 def _create_parent_task(

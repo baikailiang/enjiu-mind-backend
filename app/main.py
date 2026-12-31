@@ -3,7 +3,7 @@ FastAPI 应用入口。
 """
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -12,6 +12,7 @@ from app import __version__
 from app.api.v1.router import admin_router, runtime_router
 from app.core.config import settings
 from app.core.errors import install_error_handling
+from app.services import enterprise_pool_client, school_model_sync
 
 # 让本项目的 log.info 真的打出来。
 #
@@ -28,35 +29,48 @@ if not logging.getLogger().handlers:
     )
 
 
+log = logging.getLogger(__name__)
+
+
+async def _report_enterprise_connected_loop() -> None:
+    delays = (0, 10, 20, 40, 60)
+    attempt = 0
+    while True:
+        delay = delays[min(attempt, len(delays) - 1)]
+        if delay:
+            await asyncio.sleep(delay)
+        ok = await asyncio.to_thread(
+            enterprise_pool_client.report_connected,
+            client_version=__version__,
+        )
+        if ok:
+            log.info("企业端学校接入回执上报成功")
+            return
+        attempt += 1
+
+
+async def _enterprise_model_sync_loop() -> None:
+    interval = max(1.0, float(settings.ENTERPRISE_MODEL_SYNC_INTERVAL_SECONDS or 5.0))
+    while True:
+        await asyncio.to_thread(school_model_sync.sync_all_tenants)
+        await asyncio.sleep(interval)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    task_service = None
-    reconcile_task: asyncio.Task | None = None
-    watchdog_task: asyncio.Task | None = None
-    collab_task: asyncio.Task | None = None
-    if settings.AGENT_TASK_ENABLED:
-        from app.services import agent_task_service, collab_service
-
-        task_service = agent_task_service
-        # 启动时全量对账一次：收掉引擎已结束但 DB 还停在 running 的任务
-        reconcile_task = asyncio.create_task(
-            agent_task_service.reconcile_running_tasks()
-        )
-        # 运行期周期回收过期租约：某个 worker 崩溃后由其他 worker 接管
-        watchdog_task = asyncio.create_task(
-            agent_task_service.reclaim_stale_tasks_loop()
-        )
-        collab_task = asyncio.create_task(collab_service.dispatch_loop())
+    tasks: list[asyncio.Task[None]] = []
+    if enterprise_pool_client.configured():
+        tasks.append(asyncio.create_task(_report_enterprise_connected_loop()))
+        tasks.append(asyncio.create_task(_enterprise_model_sync_loop()))
     try:
         yield
     finally:
-        tasks = [task for task in (collab_task, watchdog_task, reconcile_task) if task is not None]
         for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if task_service is not None:
-            # 下线时主动释放租约，让其他 worker 立即接管在跑任务
-            await task_service.shutdown_watchers()
+            if not task.done():
+                task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 app = FastAPI(

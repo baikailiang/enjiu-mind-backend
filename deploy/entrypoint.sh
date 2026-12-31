@@ -1,10 +1,19 @@
 #!/bin/sh
 # 容器统一入口：等待依赖 -> 降权 -> 按角色启动。
-# 角色通过第一个参数指定：api / worker / beat / migrate / channel-* / models / shell
+# 角色通过第一个参数指定：api / admin-api / runtime-api / worker / beat / migrate / models / shell
 set -e
 
 ROLE="${1:-api}"
 shift || true
+
+# 后端源码是挂载进容器的（改代码不用重打镜像）。目录没挂上时给明确报错，
+# 否则只会看到难以理解的 ModuleNotFoundError: No module named 'app'。
+if [ ! -f /app/app/main.py ]; then
+  echo "[entrypoint] 缺少后端源码：/app/app/main.py 不存在。" >&2
+  echo "[entrypoint] 请把源码（app/、alembic/、alembic.ini）放到宿主机目录，" >&2
+  echo "[entrypoint] 并在 .env 里设置 BACKEND_SOURCE_DIR 指向该目录。" >&2
+  exit 1
+fi
 
 DB_WAIT_SECONDS="${DB_WAIT_SECONDS:-180}"
 export DB_WAIT_SECONDS

@@ -24,6 +24,7 @@ from typing import Any, BinaryIO, Optional
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.services.school_market_access import pool_dedupe, require_direct_publish, require_if_managed, visible
 from app.models.skill_market import (
     INSTALL_STATUS_INSTALLED,
     INSTALL_STATUS_UNINSTALLED,
@@ -121,6 +122,9 @@ def _item_out(item: SkillMarketItem) -> dict[str, Any]:
         "latest_version": item.latest_version,
         "install_count": item.install_count,
         "publisher_name": item.publisher_name,
+        "source": "pool" if getattr(item, "origin_kind", "local") == "pool" else "local",
+        "source_school_code": getattr(item, "source_school_code", ""),
+        "source_school_name": getattr(item, "source_school_name", ""),
         "created_at": item.created_at,
         "updated_at": item.updated_at,
     }
@@ -163,6 +167,7 @@ def _get_item(
     *,
     include_disabled: bool = False,
 ) -> SkillMarketItem:
+    require_if_managed(db, ctx, "skill", slug)
     stmt = select(SkillMarketItem).where(
         SkillMarketItem.slug == slug,
         _visible_items(ctx),
@@ -212,10 +217,25 @@ def list_items(
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
-    stmt = select(SkillMarketItem).where(
+    base = select(SkillMarketItem).where(
         SkillMarketItem.status == ITEM_STATUS_PUBLISHED,
         _visible_items(ctx),
+        pool_dedupe(SkillMarketItem),
+        visible(ctx, "skill", SkillMarketItem.slug),
     )
+    category_rows = db.scalars(
+        select(SkillMarketItem.category).where(
+            SkillMarketItem.status == ITEM_STATUS_PUBLISHED,
+            _visible_items(ctx),
+            pool_dedupe(SkillMarketItem),
+            visible(ctx, "skill", SkillMarketItem.slug),
+        )
+    ).all()
+    categories = sorted({
+        str(value).strip() for value in category_rows
+        if value and str(value).strip()
+    })
+    stmt = base
     keyword = q.strip()
     if keyword:
         like = f"%{keyword}%"
@@ -242,6 +262,7 @@ def list_items(
         "total": int(total),
         "page": page,
         "page_size": page_size,
+        "categories": categories,
     }
 
 
@@ -332,6 +353,7 @@ def _parse_package(
     *,
     slug_override: str = "",
     version_override: str = "",
+    allow_wrapped: bool = False,
 ) -> SkillPackage:
     if not data:
         _fail("SKILL_PACKAGE_EMPTY", "技能包为空")
@@ -396,6 +418,14 @@ def _parse_package(
             OSError, EOFError, RuntimeError, ValueError) as exc:
         _fail("SKILL_PACKAGE_BAD_ARCHIVE", f"技能包不是有效的 ZIP：{str(exc)[:120]}")
 
+    if allow_wrapped and "SKILL.md" not in files:
+        candidates = [name for name in files if posixpath.basename(name).lower() == "skill.md"]
+        if len(candidates) == 1:
+            skill_path = candidates[0]
+            prefix = skill_path.rpartition("/")[0]
+            prefix = prefix + "/" if prefix else ""
+            files = {name[len(prefix):]: content for name, content in files.items() if name.startswith(prefix)}
+            files["SKILL.md"] = files.pop(skill_path[len(prefix):])
     if ACTION_FILE in files:
         try:
             validate_skill_actions(files[ACTION_FILE])
@@ -481,8 +511,11 @@ def publish(
     publisher_name: str = "",
     slug: str = "",
     version: str = "",
+    managed: bool = False,
 ) -> dict[str, Any]:
     package = _parse_package(data, slug_override=slug, version_override=version)
+
+    require_direct_publish(package.slug, managed)
 
     if visibility not in VISIBILITY_VALUES:
         _fail("SKILL_MARKET_BAD_VISIBILITY", "visibility 只能是 tenant / public")
@@ -551,8 +584,7 @@ def publish(
 
     item.name = package.name
     item.description = package.description
-    if category.strip() or package.category:
-        item.category = (category or package.category).strip()[:40]
+    item.category = (category.strip() or package.category).strip()[:40]
     if package.tags:
         item.tags_json = json.dumps(package.tags, ensure_ascii=False)
     if publisher_name.strip():
@@ -561,7 +593,7 @@ def publish(
     if not item.latest_version or _version_key(package.semver) >= _version_key(item.latest_version):
         item.latest_version = package.semver
     item.updated_at = _now()
-    db.commit()
+    db.flush() if managed else db.commit()
     db.refresh(item)
     db.refresh(version)
     return _publish_result(item, version, created=created, repeated=False)

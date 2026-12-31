@@ -32,6 +32,9 @@ class ConnectorMarketItemOut(BaseModel):
     latest_version: str = ""
     install_count: int = 0
     publisher_name: str = ""
+    source: str = "local"
+    source_school_code: str = ""
+    source_school_name: str = ""
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 

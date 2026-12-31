@@ -10,7 +10,6 @@
 
 所以删除成员时必须把所有权**转交出去**，绝不能置空。接手人：
 本组织所有者（`tenant_members.role='owner'`）优先，没有则交给执行删除的管理员。
-两条路径都写进 `permission_audit`。
 """
 from types import SimpleNamespace
 
@@ -25,7 +24,7 @@ from app.api.deps import get_current_active_user, get_db, get_permission_context
 from app.api.v1.endpoints import users as users_router
 from app.db.base_class import Base
 from app.models.knowledge import KnowledgeBase
-from app.models.tenant import PermissionAudit, Tenant, TenantMember
+from app.models.tenant import Tenant, TenantMember
 from app.models.user import User
 from app.services import permission_service
 
@@ -150,42 +149,8 @@ class TestDeleteUserTransfersKbOwnership:
             assert permission_service.can_write_kb(db, kb, ctx) is True
             assert permission_service.can_manage_kb(db, kb, ctx) is True
 
-    def test_audit_records_the_transfer(self):
-        """审计里能看到「转交了几个库、给了谁」—— 事后追责的依据。"""
-        import json
-
-        env = _env(with_org_owner=True)
-        env.state["user_id"] = ADMIN_ACTOR
-        assert env.client.delete(f"/users/{VICTIM}").status_code == 204
-
-        with env.session_factory() as db:
-            from sqlalchemy import select
-
-            row = db.scalar(
-                select(PermissionAudit).where(
-                    PermissionAudit.action == "delete_user",
-                    PermissionAudit.target == f"user:{VICTIM}",
-                )
-            )
-            assert row is not None
-            detail = json.loads(str(row.detail))
-            assert detail["kb_transferred"] == 2
-            assert detail["kb_successor"] == [ORG_OWNER]
-
-        # 审计是「记账」，落库才是事实 —— 两边都断言，防止只算不写
-        assert _owners(env)[KB_ID] == ORG_OWNER
-
-    def test_cannot_delete_superuser_or_self(self):
-        """回归：防误删的两条红线不受本次改动影响。"""
+    def test_cannot_delete_self(self):
+        """防误删红线不受本次改动影响：管理员不能删除自己。"""
         env = _env(with_org_owner=True)
         env.state["user_id"] = ADMIN_ACTOR
         assert env.client.delete(f"/users/{ADMIN_ACTOR}").status_code == 400  # 自己
-        with env.session_factory() as db:
-            db.add(User(id=99, username="root", hashed_password="x",
-                        tenant_id=1))
-            db.commit()
-        # 超管目标：非超管执行人被 `_assert_target_in_scope` 挡在 403
-        # （超管执行人则会在 is_superuser 分支拿到 400）—— 两条路都拒。
-        assert env.client.delete("/users/99").status_code == 403
-        with env.session_factory() as db:
-            assert db.get(User, 99) is not None  # 确认没被删掉

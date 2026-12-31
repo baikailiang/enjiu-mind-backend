@@ -61,6 +61,28 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # 桌面端静态分发：由 deploy/data/packages、deploy/data/updates 挂载而来。
+    location /steplume/packages/ {
+        alias /var/www/steplume/packages/;
+        autoindex off;
+        add_header Cache-Control "no-cache" always;
+        types {
+            application/octet-stream exe pkg blockmap zip;
+        }
+        default_type application/octet-stream;
+    }
+
+    location /steplume/updates/ {
+        alias /var/www/steplume/updates/;
+        autoindex off;
+        add_header Cache-Control "no-cache" always;
+        types {
+            text/yaml yml yaml;
+            application/octet-stream exe blockmap zip pkg;
+        }
+        default_type application/octet-stream;
+    }
+
     location /api/ {
         proxy_pass http://enjiu_api;
         proxy_buffering off;

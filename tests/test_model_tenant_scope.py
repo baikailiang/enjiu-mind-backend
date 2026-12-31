@@ -39,7 +39,7 @@ from app.models.ai_model import (
 )
 from app.models.ai_model_access import ModelTenantAccess
 from app.models.knowledge import KnowledgeBase
-from app.models.tenant import PermissionAudit, Tenant
+from app.models.tenant import Tenant
 from app.models.user import User
 from app.services import ai_model_service
 from app.services.permission_service import PermissionContext
@@ -365,23 +365,6 @@ class TestCreateOwnership:
         })
         assert resp.status_code == 409
 
-    def test_model_mutation_is_audited(self):
-        """模型的变动要留痕：记录里带着 API Key，出事以后这是唯一能追的东西。"""
-        env = _api_env()
-        env.state["user_id"] = 2
-        created = env.client.post("/models", json={
-            "name": "留痕用向量", "model_type": "embedding", "deploy_type": "cloud",
-            "vendor": "zhipu", "model_name": "embedding-2",
-            "api_base": "https://open.bigmodel.cn/api/paas/v4", "api_key": "sk-a",
-        })
-        assert created.status_code == 201
-        with env.session_factory() as db:
-            actions = db.scalars(
-                select(PermissionAudit.action).where(
-                    PermissionAudit.target == f"ai_model:{created.json()['id']}"
-                )
-            ).all()
-        assert "create_model" in actions
 
 
 # ═════════════════════════ 默认模型：互不踩踏 ═════════════════════════════

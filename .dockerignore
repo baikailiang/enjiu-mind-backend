@@ -23,6 +23,8 @@ docs/
 deploy/.env
 deploy/nginx/default.conf
 deploy/nginx/certs/
+deploy/data/
+deploy/offline-bundle/
 *.log
 logs/
 .DS_Store

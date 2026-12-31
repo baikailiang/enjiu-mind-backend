@@ -14,6 +14,7 @@ from typing import Any, BinaryIO, Optional
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
+from app.services.school_market_access import pool_dedupe, require_direct_publish, require_if_managed, visible
 from app.models.expert_market import (
     ACCESS_FREE,
     ACCESS_KIND_VALUES,
@@ -139,6 +140,9 @@ def _item_out(
         "version_count": version_count,
         "install_count": item.install_count,
         "publisher_name": item.publisher_name,
+        "source": "pool" if getattr(item, "origin_kind", "local") == "pool" else "local",
+        "source_school_code": getattr(item, "source_school_code", ""),
+        "source_school_name": getattr(item, "source_school_name", ""),
         "created_at": item.created_at,
         "updated_at": item.updated_at,
     }
@@ -158,6 +162,7 @@ def _get_item(
     *,
     include_disabled: bool = False,
 ) -> ExpertMarketItem:
+    require_if_managed(db, ctx, "expert", bundle)
     stmt = select(ExpertMarketItem).where(
         ExpertMarketItem.bundle == bundle,
         _visible_items(ctx),
@@ -197,10 +202,29 @@ def list_items(
     page: int = 1,
     page_size: int = 20,
 ) -> dict[str, Any]:
-    stmt = select(ExpertMarketItem).where(
+    base = select(ExpertMarketItem).where(
         ExpertMarketItem.status == ITEM_STATUS_PUBLISHED,
         _visible_items(ctx),
+        pool_dedupe(ExpertMarketItem),
+        visible(ctx, "expert", ExpertMarketItem.bundle),
     )
+    category_expr = func.coalesce(
+        func.nullif(ExpertMarketItem.category, ""),
+        ExpertMarketItem.profession,
+    )
+    category_rows = db.scalars(
+        select(category_expr).where(
+            ExpertMarketItem.status == ITEM_STATUS_PUBLISHED,
+            _visible_items(ctx),
+            pool_dedupe(ExpertMarketItem),
+            visible(ctx, "expert", ExpertMarketItem.bundle),
+        )
+    ).all()
+    categories = sorted({
+        str(value).strip() for value in category_rows
+        if value and str(value).strip()
+    })
+    stmt = base
     keyword = q.strip()
     if keyword:
         like = f"%{keyword}%"
@@ -213,7 +237,7 @@ def list_items(
             )
         )
     if category.strip():
-        stmt = stmt.where(ExpertMarketItem.category == category.strip())
+        stmt = stmt.where(category_expr == category.strip())
     if sort == "installs":
         stmt = stmt.order_by(ExpertMarketItem.install_count.desc(), ExpertMarketItem.id.desc())
     elif sort == "name":
@@ -244,6 +268,7 @@ def list_items(
         "total": int(total),
         "page": page,
         "page_size": page_size,
+        "categories": categories,
     }
 
 
@@ -279,11 +304,14 @@ def publish(
     changelog: str = "",
     access_kind: str = ACCESS_FREE,
     publisher_name: str = "",
+    managed: bool = False,
 ) -> dict[str, Any]:
     try:
         package = expert_package.parse_expert_package(data)
     except ExpertPackageError as exc:
         _fail(exc.code, exc.message)
+
+    require_direct_publish(package.bundle, managed)
 
     if visibility not in (VISIBILITY_TENANT, VISIBILITY_PUBLIC):
         _fail("EXPERT_BAD_VISIBILITY", "visibility 只能是 tenant / public")
@@ -325,7 +353,7 @@ def publish(
                 existing.status = "pending" if review else "published"
                 existing.review_note = ""
                 existing.published_at = None if review else _now()
-                db.commit()
+                db.flush() if managed else db.commit()
             return _publish_result(item, existing, created=False, repeated=True)
         _fail("EXPERT_VERSION_EXISTS", "同版本号已存在且内容不同，请提升版本号", 409)
 
@@ -351,9 +379,10 @@ def publish(
     db.flush()
     if not review or item.status == ITEM_STATUS_DRAFT:
         item.display_name = package.display_name
-        item.profession = package.profession
+        category = (package.category or package.profession or "").strip()[:40]
+        item.profession = category
         item.description = package.description
-        item.category = package.category
+        item.category = category
         item.tags_json = json.dumps(package.tags, ensure_ascii=False)
         item.resource_id = package.resource_id or (item.resource_id or f"ex_{package.fingerprint[:16]}")
         item.visibility = visibility
@@ -366,7 +395,7 @@ def publish(
         if current is None or _version_key(package.semver) >= _version_key(current.semver):
             item.latest_version_id = version.id
     item.updated_at = _now()
-    db.commit()
+    db.flush() if managed else db.commit()
     db.refresh(item)
     db.refresh(version)
     return _publish_result(item, version, created=created, repeated=False)
@@ -535,7 +564,10 @@ def record_install(
 
 
 def disable_item(db: Session, ctx: PermissionContext, bundle: str) -> dict[str, Any]:
+    require_direct_publish(bundle, False)
     item = _get_item(db, ctx, bundle, include_disabled=True)
+    if getattr(item, "origin_kind", "local") == "pool":
+        _fail("EXPERT_FORBIDDEN", "公共池能力由企业端公共池管理", 403)
     if item.tenant_id is not None and item.tenant_id != ctx.tenant_id:
         _fail("EXPERT_FORBIDDEN", "无权下架该专家", 403)
     item.status = ITEM_STATUS_DISABLED
@@ -557,9 +589,10 @@ def _apply_version_metadata(item: ExpertMarketItem, version: ExpertMarketVersion
     except Exception:  # noqa: BLE001
         plugin = {}
     item.display_name = str(plugin.get("displayName") or item.display_name or item.bundle)
-    item.profession = str(plugin.get("profession") or "")
+    category = str(plugin.get("category") or plugin.get("profession") or "").strip()[:40]
+    item.profession = category
     item.description = str(plugin.get("displayDescription") or "")
-    item.category = str(plugin.get("category") or item.profession or "")
+    item.category = category
     tags = plugin.get("tags") if isinstance(plugin.get("tags"), list) else []
     item.tags_json = json.dumps([str(tag) for tag in tags], ensure_ascii=False)
     if plugin.get("resourceId"):

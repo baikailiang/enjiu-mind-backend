@@ -52,6 +52,7 @@ global_workspace/
 deploy/.env
 deploy/nginx/default.conf
 deploy/nginx/certs/
+deploy/data/
 deploy/sandbox/sandbox.toml
 deploy/mem0/config.yaml
 deploy/offline-bundle/

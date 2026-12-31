@@ -36,7 +36,6 @@ from app.models.tenant import (
     Grant,
     KbMember,
     OrgUnit,
-    PermissionAudit,
     Role,
     RolePermission,
     TenantMember,
@@ -240,33 +239,6 @@ class TestKbMemberRoleChange:
         assert _upload(env, KB_A, 4) in (200, 202)
         env.state["user_id"] = 4
         assert env.client.get(f"/knowledge/{KB_A}/members").status_code == 200
-
-
-class TestRevokeAuditActor:
-    """问题 4：撤销授权的审计必须记**操作者**，否则事后无法追溯。"""
-
-    def test_remove_member_audits_the_operator(self, monkeypatch, tmp_path):
-        """修复前 `revoke_kb_role` 把 actor 记成被撤销者，看起来像「自己撤自己」。"""
-        env = _env(monkeypatch, tmp_path)
-        with env.session_factory() as db:
-            db.add(KbMember(kb_id=KB_A, user_id=2, role="editor"))
-            db.add(Grant(tenant_id=TENANT_A, subject_type="user", subject_id=2,
-                         resource_type="kb", resource_id=KB_A, role_id=2,
-                         granted_by=1))
-            db.commit()
-
-        env.state["user_id"] = 1  # owner 亲自移除 user2
-        assert env.client.delete(f"/knowledge/{KB_A}/members/2").status_code == 204
-
-        with env.session_factory() as db:
-            row = db.scalars(
-                select(PermissionAudit)
-                .where(PermissionAudit.action == "revoke")
-                .order_by(PermissionAudit.id.desc())
-            ).first()
-            assert row is not None
-            assert int(row.actor_id) == 1, "审计应记操作者(1)，不是被撤销者(2)"
-            assert row.target == f"kb:{KB_A}:user:2"
 
 
 class TestOwnerlessTakeoverTenantGuard:

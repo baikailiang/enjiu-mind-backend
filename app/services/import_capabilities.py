@@ -54,50 +54,6 @@ IMPORT_CAPABILITIES: tuple[dict[str, Any], ...] = (
         "description": "表格块的最大字数；表头过宽或单行超长时自动改用「列名：值」的自描述行。",
     },
     {
-        "key": "enable_kg",
-        "status": "implemented",
-        "value_type": "boolean",
-        "default": True,
-        "applies_to": ["document", "image", "audio", "video"],
-        "description": "导入完成后用大模型抽取知识图谱（文档正文 / 图片 OCR /"
-                       "音视频转写文本均可参与）。",
-        "limitations": (
-            "默认开启；不传按开启处理，显式传 false 才跳过。"
-            "需要「模型中心 → 深度思考」有启用的模型；会消耗额外 Token 与解析时间。"
-            "图谱抽取失败不影响文档解析与向量化。"
-        ),
-    },
-    {
-        "key": "kg_model_id",
-        "status": "implemented",
-        "value_type": "integer",
-        "default": None,
-        "applies_to": ["document", "image", "audio", "video"],
-        "description": "知识图谱抽取用哪个深度思考模型（模型中心记录 id）。"
-                       "不传就用服务端默认记录。",
-        "limitations": "指定的记录被删除或停用时自动回落到默认记录，不会让图谱构建失败。",
-    },
-    {
-        "key": "enable_overview",
-        "status": "implemented",
-        "value_type": "boolean",
-        "default": True,
-        "applies_to": ["document", "image", "audio", "video"],
-        "description": "导入完成后是否生成知识概览与结构化知识点。",
-        "limitations": "默认开启（旧行为）。传 false 才跳过；不传按开启处理，"
-                       "老任务与旧前端不受影响。",
-    },
-    {
-        "key": "overview_model_id",
-        "status": "implemented",
-        "value_type": "integer",
-        "default": None,
-        "applies_to": ["document", "image", "audio", "video"],
-        "description": "知识概览用哪个深度思考模型（模型中心「深度思考」的记录 id）。"
-                       "不传就用服务端默认记录。",
-        "limitations": "指定的记录被删除或停用时自动回落到默认记录，不会让概览失败。",
-    },
-    {
         "key": "advanced.imageParse",
         "status": "implemented",
         "value_type": "string_list",

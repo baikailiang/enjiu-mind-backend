@@ -191,6 +191,8 @@ def access_status_for_row(row: Optional[ModelTenantAccess]) -> str:
         return "revoked"
     if row.expires_at is not None and row.expires_at <= datetime.now():
         return "expired"
+    if getattr(row, "lease_expires_at", None) is not None and row.lease_expires_at <= datetime.now():
+        return "expired"
     return "authorized"
 
 
@@ -273,6 +275,10 @@ def has_any_active_authorization(db: Session, model_id: int) -> bool:
                 ModelTenantAccess.expires_at.is_(None),
                 ModelTenantAccess.expires_at > func.now(),
             ),
+            or_(
+                ModelTenantAccess.lease_expires_at.is_(None),
+                ModelTenantAccess.lease_expires_at > func.now(),
+            ),
         ).limit(1)
     )
     return row is not None
@@ -290,6 +296,10 @@ def authorized_tenant_count(db: Session, model_id: int) -> int:
                 or_(
                     ModelTenantAccess.expires_at.is_(None),
                     ModelTenantAccess.expires_at > func.now(),
+                ),
+                or_(
+                    ModelTenantAccess.lease_expires_at.is_(None),
+                    ModelTenantAccess.lease_expires_at > func.now(),
                 ),
             )
         )
@@ -749,6 +759,8 @@ def access_status_for_row(row: Optional[ModelTenantAccess]) -> str:
         return "revoked"
     if row.expires_at is not None and row.expires_at <= datetime.now():
         return "expired"
+    if getattr(row, "lease_expires_at", None) is not None and row.lease_expires_at <= datetime.now():
+        return "expired"
     return "authorized"
 
 
@@ -831,6 +843,10 @@ def has_any_active_authorization(db: Session, model_id: int) -> bool:
                 ModelTenantAccess.expires_at.is_(None),
                 ModelTenantAccess.expires_at > func.now(),
             ),
+            or_(
+                ModelTenantAccess.lease_expires_at.is_(None),
+                ModelTenantAccess.lease_expires_at > func.now(),
+            ),
         ).limit(1)
     )
     return row is not None
@@ -848,6 +864,10 @@ def authorized_tenant_count(db: Session, model_id: int) -> int:
                 or_(
                     ModelTenantAccess.expires_at.is_(None),
                     ModelTenantAccess.expires_at > func.now(),
+                ),
+                or_(
+                    ModelTenantAccess.lease_expires_at.is_(None),
+                    ModelTenantAccess.lease_expires_at > func.now(),
                 ),
             )
         )

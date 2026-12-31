@@ -14,6 +14,8 @@ from app.api.deps import get_current_active_user, get_permission_context, requir
 from app.api.v1.endpoints import expert_market
 from app.db.base_class import Base
 from app.db.session import get_db
+from app.models.school_market import SchoolMarketBundledSkill, SchoolMarketDraft, SchoolMarketRole
+from app.models.tenant import Grant, Role
 from app.models.expert_market import (
     ExpertMarketEntitlement,
     ExpertMarketInstall,
@@ -93,6 +95,7 @@ def test_expert_package_accepts_actions_only_for_packaged_skills():
 def fixture(tmp_path, monkeypatch):
     engine = create_engine(f"sqlite:///{tmp_path / 'expert.sqlite'}")
     Base.metadata.create_all(engine, tables=[
+        Role.__table__, Grant.__table__, SchoolMarketDraft.__table__, SchoolMarketRole.__table__, SchoolMarketBundledSkill.__table__,
         User.__table__,
         ExpertMarketItem.__table__,
         ExpertMarketVersion.__table__,

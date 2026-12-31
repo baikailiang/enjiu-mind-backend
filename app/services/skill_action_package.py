@@ -38,6 +38,8 @@ def validate_skill_actions(raw: bytes) -> None:
         if not _text(action_id, 40) or not ACTION_ID.fullmatch(action_id.strip()) or action_id.strip() in ids:
             raise ValueError("脚本动作编号无效或重复")
         ids.add(action_id.strip())
+        if "language" in action and action["language"] not in ("javascript", "powershell"):
+            raise ValueError("脚本动作语言仅支持 javascript 或 powershell")
         for name, limit in (("description", 300), ("input", 600), ("output", 600), ("script", 12000)):
             if not _text(action.get(name), limit):
                 raise ValueError(f"脚本动作的 {name} 为空或过长")

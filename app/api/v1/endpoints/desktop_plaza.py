@@ -23,7 +23,7 @@ from app.models.knowledge_plaza import (
     PLAZA_REACTION_FAVORITE, PLAZA_STATUS_PUBLISHED, KnowledgePlazaAuthorFollow,
     KnowledgePlazaEntry, KnowledgePlazaReaction,
 )
-from app.models.tenant import VISIBILITY_PUBLIC_TENANT, VISIBILITY_SCOPE
+from app.models.tenant import Tenant, VISIBILITY_PUBLIC_TENANT, VISIBILITY_SCOPE
 from app.models.user import User
 from app.services import import_task_service, knowledge_plaza_service as plaza, permission_service
 
@@ -34,6 +34,7 @@ FILE_LIMIT = 32 * 1024 * 1024
 TEXT_LIMIT = 36_000
 MEDIA = {".mp4": "video/mp4", ".webm": "video/webm", ".png": "image/png",
          ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+PLAZA_CATEGORIES = ("人才培养", "教学设计", "教研协作", "质量管理")
 
 
 def base_query(ctx):
@@ -79,6 +80,8 @@ def counts(db: Session, ctx, rows):
     knowledge_ids = {kb.id for kb, _ in rows}
     if not knowledge_ids:
         return []
+    tenant_ids = {int(kb.tenant_id or ctx.tenant_id) for kb, _ in rows}
+    org_names = dict(db.execute(select(Tenant.id, Tenant.name).where(Tenant.id.in_(tenant_ids))).all())
     author_counts = dict(db.execute(select(KnowledgePlazaAuthorFollow.author_id, func.count())
         .where(KnowledgePlazaAuthorFollow.tenant_id == ctx.tenant_id,
                KnowledgePlazaAuthorFollow.author_id.in_(owner_ids))
@@ -102,9 +105,15 @@ def counts(db: Session, ctx, rows):
         if not kind:
             kind = "experience" if "工作经验" in [kb.category, *tags] else (
                 "course" if "课程知识" in [kb.category, *tags] else "general")
+        category = next((name for name in PLAZA_CATEGORIES if entry.desktop_course == name
+                         or kb.category == name or name in tags), "")
+        description = entry.summary or kb.description or ""
         result.append({
-            "id": kb.id, "title": kb.name, "description": entry.summary or kb.description or "",
+            "id": kb.id, "title": kb.name, "description": description,
             "type": kind, "course": entry.desktop_course or "", "about": entry.desktop_about or "",
+            "category": category, "version": f"V{max(1, int(entry.publication_revision or 0))}.0",
+            "organization": org_names.get(int(kb.tenant_id or ctx.tenant_id), ""),
+            "referenceable": bool(description.strip()),
             "tags": tags, "authorId": kb.owner_id if kb.owner_id in profiles else None,
             "author": profiles.get(kb.owner_id, "校内分享"), "mine": kb.owner_id == ctx.user_id,
             "following": kb.owner_id in following, "favorited": kb.id in favorite,
@@ -119,7 +128,9 @@ def counts(db: Session, ctx, rows):
 
 @router.get("")
 def list_entries(ctx: PermissionDep, db: Db, mode: Mode = "all", q: str = Query(default="", max_length=100),
-                 author_id: int | None = Query(default=None, ge=1), page: int = Query(default=1, ge=1, le=1000)):
+                 author_id: int | None = Query(default=None, ge=1), page: int = Query(default=1, ge=1, le=1000),
+                 category: str = Query(default="", max_length=32),
+                 sort: Literal["latest", "quotes", "views"] = "latest"):
     query = base_query(ctx)
     if q.strip():
         q = q.strip()
@@ -130,6 +141,14 @@ def list_entries(ctx: PermissionDep, db: Db, mode: Mode = "all", q: str = Query(
             KnowledgePlazaEntry.tags_json.icontains(q, autoescape=True), KnowledgeBase.owner_id.in_(authors)))
     if author_id is not None:
         query = query.where(KnowledgeBase.owner_id == author_id)
+    if category:
+        if category not in PLAZA_CATEGORIES:
+            raise HTTPException(422, "无效的知识分类")
+        query = query.where(or_(
+            KnowledgeBase.category == category,
+            KnowledgePlazaEntry.desktop_course == category,
+            KnowledgePlazaEntry.tags_json.icontains(json.dumps(category, ensure_ascii=False), autoescape=True),
+        ))
     if mode in ("course", "experience"):
         query = query.where(condition_for_kind(mode))
     if mode == "mine":
@@ -142,8 +161,15 @@ def list_entries(ctx: PermissionDep, db: Db, mode: Mode = "all", q: str = Query(
             KnowledgePlazaReaction.tenant_id == ctx.tenant_id, KnowledgePlazaReaction.user_id == ctx.user_id,
             KnowledgePlazaReaction.kind == PLAZA_REACTION_FAVORITE)))
     total = db.scalar(select(func.count()).select_from(query.subquery())) or 0
-    rows = db.execute(query.order_by(KnowledgePlazaEntry.published_at.desc(), KnowledgeBase.id.desc())
-                      .offset((page - 1) * 12).limit(12)).all()
+    if sort == "quotes":
+        order = (KnowledgePlazaEntry.desktop_quote_count.desc(),
+                 KnowledgePlazaEntry.published_at.desc(), KnowledgeBase.id.desc())
+    elif sort == "views":
+        order = (KnowledgePlazaEntry.view_count.desc(),
+                 KnowledgePlazaEntry.published_at.desc(), KnowledgeBase.id.desc())
+    else:
+        order = (KnowledgePlazaEntry.published_at.desc(), KnowledgeBase.id.desc())
+    rows = db.execute(query.order_by(*order).offset((page - 1) * 12).limit(12)).all()
     featured = []
     if mode == "all" and not q and author_id is None and page == 1:
         candidates = db.execute(base_query(ctx).where(KnowledgeBase.owner_id != ctx.user_id)

@@ -19,7 +19,6 @@ def test_import_tasks_route_to_import_queue():
     routes = celery_app.conf.task_routes
     for task_name in (
         "import_tasks.run_import_task",
-        "import_tasks.run_reindex_task",
         "import_tasks.run_url_source",
     ):
         assert routes[task_name]["queue"] == settings.CELERY_IMPORT_QUEUE

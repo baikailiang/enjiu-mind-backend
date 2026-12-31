@@ -36,6 +36,7 @@ SEMVER_RE = re.compile(r"^\d{1,4}\.\d{1,4}\.\d{1,4}$")
 TOOL_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 CONNECTOR_RE = re.compile(r"^[a-z][a-z0-9-]{1,63}$")
 RESOURCE_RE = re.compile(r"^resources/[^\\/:*?\"<>|\x00-\x1f]{1,100}\.(md|txt|docx)$")
+SKILL_RESOURCE_RE = re.compile(r"^skills/([a-z][a-z0-9-]{1,47})/resources/[^\\/:*?\"<>|\x00-\x1f]{1,100}\.(md|txt|docx)$")
 SKILL_FILE_RE = re.compile(r"^skills/([a-z][a-z0-9-]{1,47})/SKILL\.md$")
 ACTION_FILE_RE = re.compile(r"^skills/([a-z][a-z0-9-]{1,47})/" + re.escape(ACTION_FILE) + r"$")
 AGENT_FILE_RE = re.compile(r"^agents/([a-z][a-z0-9-]{1,47})\.md$")
@@ -218,6 +219,12 @@ def _plugin(plugin: dict[str, Any], skill_files: dict[str, bytes]) -> tuple[str,
     }
     if orphans:
         _fail("PACKAGE_BAD_PLUGIN", "存在未在 skills 中声明的技能文件")
+    orphan_resources = {
+        name for name in skill_files
+        if (match := SKILL_RESOURCE_RE.fullmatch(name)) and match.group(1) not in declared
+    }
+    if orphan_resources:
+        _fail("PACKAGE_BAD_PLUGIN", "存在未在 skills 中声明的技能资源文件")
 
     refs = plugin.get("skillRefs")
     if refs is not None:
@@ -268,6 +275,7 @@ def parse_expert_package(data: bytes) -> ExpertPackage:
                     or bool(AGENT_FILE_RE.fullmatch(name))
                     or bool(SKILL_FILE_RE.fullmatch(name))
                     or bool(ACTION_FILE_RE.fullmatch(name))
+                    or bool(SKILL_RESOURCE_RE.fullmatch(name))
                     or bool(RESOURCE_RE.fullmatch(name))
                 ):
                     _fail("PACKAGE_BAD_FILE", f"专家包包含不允许的文件：{name}")

@@ -31,7 +31,7 @@ from app.schemas.connector_market import (
     ConnectorOAuthStartOut,
     ConnectorOAuthStartRequest,
 )
-from app.services import connector_market_service as svc
+from app.services import connector_market_service as svc, school_pool_sync
 from app.services import connector_oauth_service as oauth
 from app.services.connector_market_service import MAX_PACKAGE, ConnectorMarketError
 
@@ -62,6 +62,7 @@ def list_items(
     page: int = Query(default=1, ge=1, le=1000),
     page_size: int = Query(default=20, ge=1, le=50),
 ) -> ConnectorMarketListOut:
+    school_pool_sync.ensure_synced(db)
     return ConnectorMarketListOut(**svc.list_items(
         db, ctx, q=q, category=category, sort=sort, page=page, page_size=page_size
     ))

@@ -108,6 +108,9 @@ class OrgUnit(Base):
     parent_id: Mapped[Optional[int]] = mapped_column(
         Integer, ForeignKey("org_units.id"), nullable=True, comment="上级组织（多级继承）"
     )
+    archived_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime, nullable=True, comment="归档时间（删除组织时写入，资料保留）"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False, comment="创建时间"
     )
@@ -302,29 +305,3 @@ class Grant(Base):
     )
     #: 到期时间；NULL = 永久。支持临时授权
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
-
-class PermissionAudit(Base):
-    """权限变更审计。
-
-    **所有权限变更都要留痕**：谁、什么时候、给谁、做了什么、结果如何。
-    这是出了安全问题之后唯一能追溯的东西，写入成本很低 —— 别省。
-
-    `detail` 存 JSON 文本（SQLAlchemy 的 JSON 类型在 MySQL 上行为随版本变，
-    这里用 Text 存序列化结果，跨库更稳）。
-    """
-
-    __tablename__ = "permission_audit"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    tenant_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    #: 操作者
-    actor_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
-    #: 动作：grant / revoke / create_role / update_role / delete_role / seed
-    action: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
-    #: 被操作对象（如 "kb:7:user:3"），便于按对象检索
-    target: Mapped[str] = mapped_column(String(255), nullable=False, default="")
-    #: 变更明细（JSON 文本）
-    detail: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime, server_default=func.now(), nullable=False, index=True
-    )

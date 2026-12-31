@@ -538,7 +538,6 @@ class TestUploadThroughAdapter:
         from types import SimpleNamespace as NS
 
         from app.services import import_task_service
-        from app.services.knowledge_graph import ingestion as kg_ingestion
 
         monkeypatch.setattr(knowledge_router, "run_import_task", NS(delay=lambda *a, **kw: NS()))
         # ⚠️ 删除接口是「记录同步删、产物异步清」：清理要打对象存储 / Milvus /
@@ -557,7 +556,6 @@ class TestUploadThroughAdapter:
                             NS(delay=run_cleanup_now))
         # 清理里的向量 / 图谱两侧都是真实网络调用，与本用例断言无关，挡掉
         monkeypatch.setattr(settings, "MILVUS_URI", "")
-        monkeypatch.setattr(kg_ingestion, "cleanup_task", lambda *a, **kw: None)
 
         files = {"files": ("del.pdf", io.BytesIO(b"%PDF-del"), "application/pdf")}
         resp = api_env.client.post("/knowledge/7/documents", files=files, data={"config": "{}"})

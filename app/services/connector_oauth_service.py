@@ -26,6 +26,7 @@ from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 import httpx
+from fastapi import HTTPException
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
@@ -45,6 +46,8 @@ from app.models.connector_market import (
 from app.models.user import User
 from app.services import connector_market_service as market
 from app.services import permission_service
+from app.models.school_market import SchoolMarketRelease
+from app.services.school_market_access import require_if_managed
 from app.services.connector_market_service import (
     AUTH_TYPE_OAUTH,
     ConnectorMarketError,
@@ -96,7 +99,12 @@ def _oauth_clients() -> dict[str, Any]:
     return value
 
 
-def _client_secret(slug: str, *, required: bool = True) -> str:
+def _client_secret(slug: str, *, required: bool = True, db: Session | None = None, version: str = "") -> str:
+    if db is not None and version and slug.startswith("school-"):
+        release = db.get(SchoolMarketRelease, (slug, version))
+        credential = json.loads(release.config).get("credential") if release else None
+        if credential:
+            return decrypt_secret(credential)
     data = _oauth_clients()
     entry = data.get(slug)
     secret = ""
@@ -319,11 +327,11 @@ def _save_binding(
 
 
 def start(db: Session, ctx: PermissionContext, slug: str) -> dict[str, Any]:
-    item, _version, auth = market.get_latest_auth(db, ctx, slug)
+    item, version, auth = market.get_latest_auth(db, ctx, slug)
     if auth["type"] != AUTH_TYPE_OAUTH:
         _fail("CONNECTOR_OAUTH_NOT_SUPPORTED", "该连接器未使用 OAuth 授权", 400)
     # secret 必须由服务端环境变量提供；缺失时明确 400，不用包内任何字段兜底
-    _client_secret(item.slug)
+    _client_secret(item.slug, db=db, version=version.semver)
     redirect_uri = _callback_url()
 
     now = _now()
@@ -433,7 +441,8 @@ def callback(db: Session, *, state: str = "", code: str = "", error: str = "") -
         db.commit()
         return "连接器授权失败，请返回恩久桌面重试。", 400
     # 用户换租户后旧事务不能再写进原租户的绑定
-    current_tenant = permission_service.resolve_permission_context(db, user).tenant_id
+    ctx = permission_service.resolve_permission_context(db, user)
+    current_tenant = ctx.tenant_id
     if int(current_tenant) != int(attempt.tenant_id):
         attempt.status = ATTEMPT_STATUS_FAILED
         attempt.error = "tenant_changed"
@@ -441,12 +450,11 @@ def callback(db: Session, *, state: str = "", code: str = "", error: str = "") -
         db.commit()
         return "连接器授权失败，请返回恩久桌面重试。", 400
 
-    ctx = PermissionContext(user_id=attempt.user_id, tenant_id=attempt.tenant_id)
     try:
-        item, _version, auth = market.get_latest_auth(db, ctx, attempt.slug)
+        item, version, auth = market.get_latest_auth(db, ctx, attempt.slug)
         if auth["type"] != AUTH_TYPE_OAUTH:
             _fail("CONNECTOR_OAUTH_NOT_SUPPORTED", "该连接器未使用 OAuth 授权", 400)
-        secret = _client_secret(item.slug)
+        secret = _client_secret(item.slug, db=db, version=version.semver)
         verifier = decrypt_secret(attempt.verifier_enc)
         status, payload = _post_token(
             auth["token_url"],
@@ -466,7 +474,7 @@ def callback(db: Session, *, state: str = "", code: str = "", error: str = "") -
                 502,
             )
         tokens = _tokens(payload, fallback_scopes=auth["scopes"])
-    except (ConnectorMarketError, SecretDecryptError) as exc:
+    except (ConnectorMarketError, SecretDecryptError, HTTPException) as exc:
         attempt.status = ATTEMPT_STATUS_FAILED
         attempt.error = str(exc)[:500]
         attempt.verifier_enc = None
@@ -501,6 +509,7 @@ def attempt_status(
         ctx.user_id,
     ):
         _fail("CONNECTOR_OAUTH_ATTEMPT_NOT_FOUND", "授权事务不存在", 404)
+    require_if_managed(db, ctx, "connector", attempt.slug)
 
     now = _now()
     if attempt.status == ATTEMPT_STATUS_PENDING and attempt.expires_at <= now:
@@ -540,7 +549,7 @@ def attempt_status(
 
 
 def refresh(db: Session, ctx: PermissionContext, slug: str) -> dict[str, Any]:
-    _item, _version, auth = market.get_latest_auth(db, ctx, slug)
+    _item, version, auth = market.get_latest_auth(db, ctx, slug)
     if auth["type"] != AUTH_TYPE_OAUTH:
         _fail("CONNECTOR_OAUTH_NOT_SUPPORTED", "该连接器未使用 OAuth 授权", 400)
     row = _binding(db, ctx.tenant_id, ctx.user_id, slug)
@@ -549,7 +558,7 @@ def refresh(db: Session, ctx: PermissionContext, slug: str) -> dict[str, Any]:
     if row.status != BINDING_STATUS_CONNECTED:
         _fail("CONNECTOR_OAUTH_REAUTHORIZE", "授权已失效，请重新授权", 409)
 
-    secret = _client_secret(slug)
+    secret = _client_secret(slug, db=db, version=version.semver)
     try:
         refresh_token = decrypt_secret(row.refresh_token_enc)
     except SecretDecryptError:
@@ -612,8 +621,8 @@ def revoke(db: Session, ctx: PermissionContext, slug: str) -> dict[str, Any]:
 
     auth: dict[str, Any] = {}
     try:
-        _item, _version, auth = market.get_latest_auth(db, ctx, slug)
-    except ConnectorMarketError:
+        _item, version, auth = market.get_latest_auth(db, ctx, slug)
+    except (ConnectorMarketError, HTTPException):
         auth = {}
 
     revoke_url = str(auth.get("revoke_url") or "")
@@ -626,7 +635,7 @@ def revoke(db: Session, ctx: PermissionContext, slug: str) -> dict[str, Any]:
                     "token": access_token,
                     "token_type_hint": "access_token",
                     "client_id": str(auth.get("client_id") or ""),
-                    "client_secret": _client_secret(slug, required=False),
+                    "client_secret": _client_secret(slug, required=False, db=db, version=version.semver),
                 },
             )
             if not 200 <= status < 300:

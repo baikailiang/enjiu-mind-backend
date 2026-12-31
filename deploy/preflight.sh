@@ -23,6 +23,18 @@ else
   fail "未安装 Docker Compose v2（docker compose 不可用）"
 fi
 
+if docker info >/dev/null 2>&1; then
+  ok "Docker 守护进程可访问"
+else
+  fail "Docker 守护进程未启动，或当前用户无权限访问 /var/run/docker.sock"
+fi
+
+if command -v curl >/dev/null 2>&1; then
+  ok "curl 可用（用于部署后访问检查）"
+else
+  warn "未安装 curl，部署后将跳过浏览器入口访问检查"
+fi
+
 arch="$(uname -m)"
 case "$arch" in
   x86_64|amd64) ok "CPU 架构：$arch" ;;
@@ -31,31 +43,35 @@ case "$arch" in
 esac
 
 mem_gb="$(awk '/MemTotal/ {printf "%.0f", $2/1024/1024}' /proc/meminfo 2>/dev/null || echo 0)"
-if [ "${mem_gb:-0}" -ge 30 ]; then
+if [ "${mem_gb:-0}" -ge 16 ]; then
   ok "内存：${mem_gb}GB"
-elif [ "${mem_gb:-0}" -ge 15 ]; then
-  warn "内存：${mem_gb}GB，全功能可用但批量导入/ASR 高峰期可能 OOM（建议 32GB）"
+elif [ "${mem_gb:-0}" -ge 8 ]; then
+  warn "内存：${mem_gb}GB，文档/音视频解析高峰期可能 OOM（建议 16GB 以上）"
 else
-  warn "内存：${mem_gb}GB，低于全功能最低建议（16GB），可能出现 OOM"
+  warn "内存：${mem_gb}GB，低于建议最低配置（8GB），可能出现 OOM"
 fi
 
-disk_gb="$(df -Pk /var/lib/docker 2>/dev/null | awk 'NR==2 {printf "%.0f", $4/1024/1024}' || echo 0)"
-if [ "${disk_gb:-0}" -ge 250 ]; then
-  ok "Docker 磁盘剩余：${disk_gb}GB"
-elif [ "${disk_gb:-0}" -ge 120 ]; then
-  warn "Docker 磁盘剩余：${disk_gb}GB，全功能建议 250GB 以上"
+script_dir="$(cd "$(dirname "$0")" && pwd)"
+env_file="${script_dir}/.env"
+get_env() {
+  [ -f "$env_file" ] || return 0
+  awk -v key="$1" 'BEGIN{FS="="} $1==key {sub(/^[^=]*=/, ""); print; exit}' "$env_file"
+}
+
+docker_root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)"
+docker_root="${docker_root:-/var/lib/docker}"
+disk_gb="$(df -Pk "$docker_root" 2>/dev/null | awk 'NR==2 {printf "%.0f", $4/1024/1024}' || echo 0)"
+if [ "${disk_gb:-0}" -ge 120 ]; then
+  ok "Docker 磁盘剩余（${docker_root}）：${disk_gb}GB"
+elif [ "${disk_gb:-0}" -ge 60 ]; then
+  warn "Docker 磁盘剩余（${docker_root}）：${disk_gb}GB，建议 120GB 以上"
 else
-  warn "Docker 磁盘剩余：${disk_gb}GB，可能不足"
+  warn "Docker 磁盘剩余（${docker_root}）：${disk_gb}GB，可能不足"
 fi
 
-map_count="$(sysctl -n vm.max_map_count 2>/dev/null || echo 0)"
-if [ "${map_count:-0}" -ge 262144 ]; then
-  ok "vm.max_map_count=$map_count"
-else
-  fail "vm.max_map_count=$map_count（Milvus/Neo4j 需要 262144）：sudo sysctl -w vm.max_map_count=262144"
-fi
-
-for port in 80 443; do
+http_port="$(get_env HTTP_PORT)"; http_port="${http_port:-80}"
+https_port="$(get_env HTTPS_PORT)"; https_port="${https_port:-443}"
+for port in "$http_port" "$https_port"; do
   if command -v ss >/dev/null 2>&1; then
     if ss -lnt 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}$"; then
       fail "端口 ${port} 已被占用"
@@ -66,19 +82,6 @@ for port in 80 443; do
     warn "没有 ss 命令，跳过端口 ${port} 检查"
   fi
 done
-
-host_ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-if [ -n "${host_ip:-}" ]; then
-  ok "宿主机 IP：$host_ip（将写入 OpenSandbox 配置）"
-else
-  warn "未取到宿主机内网 IP，请手工设置 .env 的 OPENSANDBOX_HOST_IP"
-fi
-
-if docker info 2>/dev/null | grep -qi nvidia; then
-  ok "检测到 NVIDIA 运行时（可选启用 GPU 版 TEI）"
-else
-  warn "未检测到 NVIDIA 运行时；TEI 将使用 CPU（功能可用，批量向量化较慢）"
-fi
 
 echo
 if [ "$errors" -gt 0 ]; then

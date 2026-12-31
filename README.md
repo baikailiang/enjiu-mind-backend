@@ -122,15 +122,21 @@ enjiu-mind-backend/
 
 ## Docker 一键部署（推荐）
 
-全功能（MySQL/Redis/MinIO/Milvus/TEI/Neo4j/长期记忆/沙箱/渠道/前端/nginx）：
+学校管理端精简部署（MySQL/Redis/MinIO/API/Celery/前端/nginx，自动迁移与初始化）：
 
 ```bash
-cp deploy/.env.full.example deploy/.env
-vi deploy/.env                 # 填 DOMAIN 与 DEEPSEEK_API_KEY
+# 后端与前端放在同级目录，例如 /opt/enjiu-mind-backend 与 /opt/enjiu-mind-frontend
+cd /opt/enjiu-mind-backend
 bash deploy/install.sh --domain=ai.example.com
 ```
 
-详细说明见 [deploy/README.md](deploy/README.md)。本地开发/手动安装继续看下面的步骤。
+需要给桌面端使用时，把 HTTPS 证书放到 `deploy/nginx/certs/fullchain.pem` 与 `privkey.pem`，然后执行：
+
+```bash
+bash deploy/install.sh --domain=ai.example.com --require-https
+```
+
+`install.sh` 会自动生成 `.env` 和随机密码、渲染 nginx、构建前后端镜像、运行迁移初始化并检查访问入口。详细说明（桌面端静态下载、企业端同步、离线部署、GPU）见 [deploy/README.md](deploy/README.md)。本地开发/手动安装继续看下面的步骤。
 
 ## 快速开始
 
@@ -236,3 +242,11 @@ POST   /api/v1/agents
 ## 许可证
 
 Copyright © 2026 河南恩久科技信息有限公司. All Rights Reserved.
+
+
+## 桌面端学校配置
+
+- 桌面端登录接口：`/api/v1/desktop-auth/*`
+- 健康检查：`GET /api/v1/desktop-auth/health`
+- 签名配置刷新：`GET /api/v1/desktop-auth/config`，读取环境变量 `DESKTOP_SCHOOL_CONFIG_PATH` 指向的签名 `school-config.json`
+- 学校独立更新目录（如 `/steplume/updates`）由学校服务器 Nginx/静态存储按企业管理端生成的更新目录包托管

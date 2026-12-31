@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.6
 #
 # 后端全功能镜像：API / Celery worker / beat / 迁移 / 渠道进程共用。
 # 构建上下文是仓库根目录，例如：

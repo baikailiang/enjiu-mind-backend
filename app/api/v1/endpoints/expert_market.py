@@ -33,7 +33,7 @@ from app.schemas.expert_market import (
     ExpertShareCodeOut,
     ExpertShareResolveOut,
 )
-from app.services import expert_market_service as svc
+from app.services import expert_market_service as svc, school_pool_sync
 from app.services.expert_market_service import ExpertMarketError
 from app.services.expert_package import MAX_ARCHIVE
 
@@ -63,6 +63,7 @@ def list_items(
     page: int = Query(default=1, ge=1, le=1000),
     page_size: int = Query(default=20, ge=1, le=50),
 ) -> ExpertMarketListOut:
+    school_pool_sync.ensure_synced(db)
     return ExpertMarketListOut(**svc.list_items(
         db, ctx, q=q, category=category, sort=sort, page=page, page_size=page_size
     ))

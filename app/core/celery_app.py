@@ -15,7 +15,6 @@ celery_app = Celery(
     include=[
         "app.tasks.import_tasks",
         "app.tasks.desktop_media_tasks",
-        "app.tasks.topic_tasks",
     ],
 )
 
@@ -80,7 +79,6 @@ celery_app.conf.update(
     task_routes={
         "desktop_media.process": {"queue": settings.CELERY_IMPORT_QUEUE},
         "import_tasks.run_import_task": {"queue": settings.CELERY_IMPORT_QUEUE},
-        "import_tasks.run_reindex_task": {"queue": settings.CELERY_IMPORT_QUEUE},
         "import_tasks.run_url_source": {"queue": settings.CELERY_IMPORT_QUEUE},
         "import_tasks.sync_due_url_sources": {
             "queue": settings.CELERY_MAINTENANCE_QUEUE
@@ -90,10 +88,6 @@ celery_app.conf.update(
         },
         # 文档地图是导入后的轻量后置任务：放维护队列，避免拖住下一次文档解析
         "import_tasks.build_document_map": {
-            "queue": settings.CELERY_MAINTENANCE_QUEUE
-        },
-        # 专题整理是批次后的后台聚类：同样不占导入队列
-        "topic_tasks.organize_topics": {
             "queue": settings.CELERY_MAINTENANCE_QUEUE
         },
     },

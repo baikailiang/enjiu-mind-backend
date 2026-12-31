@@ -47,6 +47,7 @@ from app.models.ai_model_access import (  # noqa: F401
     ModelTenantAccess,
     ModelTestResult,
 )
+from app.models.school_model_sync import SchoolModelSyncState  # noqa: F401
 from app.models.model_role_grant import ModelRoleGrant  # noqa: F401
 from app.models.school_connector import (  # noqa: F401
     SchoolConnector,
@@ -56,6 +57,9 @@ from app.models.school_expert import (  # noqa: F401
     SchoolExpert,
     SchoolExpertRoleGrant,
 )
+from app.models.school_market import SchoolMarketBundledSkill, SchoolMarketDraft, SchoolMarketEnterpriseUpload, SchoolMarketRelease, SchoolMarketRole  # noqa: F401
+from app.models.school_library import SchoolLibraryMaterial  # noqa: F401
+from app.models.school_audit import SchoolAuditLog  # noqa: F401
 from app.models.school_skill import (  # noqa: F401
     SchoolSkillRoleGrant,
     SchoolSkillVersion,

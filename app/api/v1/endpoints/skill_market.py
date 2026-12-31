@@ -22,7 +22,7 @@ from app.schemas.skill_market import (
     SkillMarketListOut,
     SkillMarketPublishOut,
 )
-from app.services import skill_market_service as svc
+from app.services import school_pool_sync, skill_market_service as svc
 from app.services.skill_market_service import MAX_PACKAGE, SkillMarketError
 
 router = APIRouter(prefix="/skill-market", tags=["技能市场"])
@@ -51,6 +51,7 @@ def list_items(
     page: int = Query(default=1, ge=1, le=1000),
     page_size: int = Query(default=20, ge=1, le=50),
 ) -> SkillMarketListOut:
+    school_pool_sync.ensure_synced(db)
     return SkillMarketListOut(**svc.list_items(
         db, ctx, q=q, category=category, sort=sort, page=page, page_size=page_size
     ))

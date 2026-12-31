@@ -510,19 +510,6 @@ def cleanup_task_artifacts(payload: TaskCleanupPayload) -> None:
     )
     _remove_task_files(shim)  # type: ignore[arg-type]
 
-    if settings.MILVUS_URI.strip():
-        try:
-            milvus_client.delete_by_task(payload.task_id)
-        except Exception:  # noqa: BLE001 - 清理失败不能反过来影响别的清理
-            log.warning("删除任务向量失败：task_id=%s", payload.task_id, exc_info=True)
-    # 知识图谱数据同样跟随任务删除；删不掉只记日志
-    try:
-        from app.services.knowledge_graph.ingestion import cleanup_task
-
-        cleanup_task(payload.task_id)
-    except Exception:  # noqa: BLE001 - 图谱清理失败不影响其余
-        log.warning("删除任务图谱数据失败：task_id=%s", payload.task_id, exc_info=True)
-
 
 def delete_task_record(
     db: Session, task: KnowledgeImportTask
@@ -790,90 +777,29 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         if task is None:  # 理论不可达：刚刚才 UPDATE 成功
             return CLAIM_NOT_FOUND
 
-        # 失败时要知道卡在哪一步：只有**向量化阶段**的失败才值得补上
-        # 「哪个库 / 哪个模型 / 哪个地址」——解析阶段的失败报这些反而误导排查方向。
-        # 两个变量都在 try 之前初始化，避免 except 里引用未赋值的名字。
-        embedding_model: Optional[AiModel] = None
         failing_stage = "解析"
 
         try:
             update_progress(
                 db, task, stage=IMPORT_STAGE_PARSING, progress=10, message="正在解析文件"
             )
-            # 本库实际使用的向量模型：知识库显式配置优先，其次模型中心的默认
-            # 向量模型，都没有时 embedding_config 为 None，走 settings 兜底
-            embedding_model = ai_model_service.resolve_kb_embedding_model(db, task.kb_id)
-            # 本任务的权限标签：任务行的租户/上传人 + 所属知识库的范围与可见性。
-            # kb 已删或字段为空时由 chunk_permission_from 兜底为默认租户 + 公开
-            chunk_permission = _task_chunk_permission(db, task)
-            embedding_config = (
-                embedding_client.config_from_model(embedding_model)
-                if embedding_model is not None
-                else None
-            )
-            # 向量化链路就绪了没有：解析成功但没就绪时，任务虽然算成功，也要在结果与
-            # 状态里写明「未向量化」，不能让前端显示成完全成功（见 _vectorization_ready）
-            indexed_any = False
-            vectorization_ready = _vectorization_ready(task, embedding_config)
-            # 画面理解用的视觉模型：向导选的模型（advanced.vlmVendor/vlmModel）在
-            # 模型中心登记的那条记录 —— 接口地址与密钥都用记录里用户填的值，
-            # 不再要求用户去配 VLM_<厂商>_* 环境变量（解析链路见 document_parser）
             vlm_model = _resolve_import_vlm_model(db, task)
             result, work_dir = _parse_document(
                 task,
                 progress=_progress_callback(db, task),
                 vlm_record=vlm_model,
             )
-            # 产物先落本地工作目录（解析器只认本地文件），上传到对象存储后立刻删本地。
-            # 后续向量化 / 摘要 / 图谱都只吃内存里的 result，不再回读文件
             try:
                 result = _persist_parsed_artifacts(task, result, work_dir)
             finally:
                 parsed_store.remove_work_dir(work_dir)
-            # 从这里开始进入向量化：后面的失败要带上模型与地址一起报（见 except）
-            failing_stage = "向量化"
-            audio_outcome = _index_audio_segments(
-                db, task, result, embedding_config, chunk_permission
-            )
-            video_outcome = _index_video_segments(
-                db, task, result, embedding_config, chunk_permission
-            )
-            # 音视频已经按时间轴分块入过库了，正文再走一遍文档索引只会写重复内容
-            # （同一段文本既当 transcript 又当 document，检索时同一条内容出现两次），
-            # 所以只在音视频**都没产出**时才用文档索引兜底——保留「音视频索引失败 /
-            # 未启用向量化时仍把正文写进去」的能力。
-            # 前提：_index_audio_segments / _index_video_segments 对非音视频任务本来
-            # 就返回 None（没有 audio_segments / video_segments / visual_shots），
-            # 所以文档 / 图片任务不受这里影响，照常走 _index_document。
-            doc_outcome = (
-                None
-                if (audio_outcome is not None or video_outcome is not None)
-                else _index_document(db, task, result, embedding_config, chunk_permission)
-            )
-            indexed_any = any(
-                outcome is not None
-                for outcome in (doc_outcome, audio_outcome, video_outcome)
-            )
-            _record_indexed_chunks(
-                db,
-                task,
-                (doc_outcome, audio_outcome, video_outcome),
-                embedding_model,
-            )
-            embedding_model_name = (
-                embedding_model.model_name
-                if embedding_model is not None
-                else settings.EMBEDDING_MODEL
-            )
-            # 先落「解析 + 向量化成功」的基础结果。概览/图谱是可选增强，
-            # 后面即使超时或失败，也不能把已经可检索的导入改成失败。
             task.result_json = _build_result_json(
                 result,
-                doc_outcome=doc_outcome,
-                audio_outcome=audio_outcome,
-                video_outcome=video_outcome,
-                embedding_model_name=embedding_model_name,
-                vectorization_ready=vectorization_ready,
+                doc_outcome=None,
+                audio_outcome=None,
+                video_outcome=None,
+                embedding_model_name="",
+                vectorization_ready=False,
             )
         except SoftTimeLimitExceeded:
             log.error("导入任务解析超时：task_id=%s", task_id)
@@ -889,10 +815,6 @@ def process_task(task_id: str, *, worker_id: str) -> str:
             internal = _internal_failure_message(exc, failing_stage)
             if internal:
                 raw = internal
-            elif failing_stage == "向量化":
-                # 向量化失败是「模型/服务」问题，必须把库名、模型名、地址一起报出来，
-                # 否则用户分不清是服务没启动还是配置指错了（实测踩过）
-                raw = _vectorization_failure_message(db, task, embedding_model, raw)
             _mark_task_failed(db, task, raw)
             return RESULT_FAILED
 
@@ -901,14 +823,7 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         task.status = IMPORT_STATUS_SUCCESS
         task.current_stage = IMPORT_STAGE_SUCCESS
         task.progress = 100
-        # 解析成功但没进向量库时，别在状态里只写「导入完成」：任务行与进度条上
-        # 都要能看出「解析好了，但检索不到」
-        if indexed_any:
-            task.stage_message = "导入完成"
-        elif not vectorization_ready:
-            task.stage_message = "导入完成（未向量化：向量化服务未配置）"
-        else:
-            task.stage_message = "导入完成（无内容可向量化）"
+        task.stage_message = "导入完成"
         task.error_message = None
         # _persist_parsed_artifacts 已把这两个位置改写为对象存储 key（字符串），
         # 直接落库；不要再 str(Path(...))，Windows 会引入反斜杠导致 key 对不上
@@ -924,52 +839,6 @@ def process_task(task_id: str, *, worker_id: str) -> str:
         # 否则图谱跑几分钟期间文档智能体一直不可用。
         _dispatch_document_map(task.task_id)
 
-        # ── 可选增强：概览 + 知识图谱 ─────────────────────────────────────
-        # 都在独立 try 里：任何异常/超时只影响增强产物，不改变已提交的成功状态。
-        try:
-            summary_payload = _summarize_document(db, task, result)
-            # 概览先生效：后面的图谱失败 / 超时不能把已经生成的概览一起回滚掉
-            task.result_json = _build_result_json(
-                result,
-                doc_outcome=doc_outcome,
-                audio_outcome=audio_outcome,
-                video_outcome=video_outcome,
-                embedding_model_name=embedding_model_name,
-                vectorization_ready=vectorization_ready,
-                summary=summary_payload,
-            )
-            db.commit()
-            kg_payload = _build_knowledge_graph(db, task, result, chunk_permission)
-            # 全局宏观图谱是同一趟触发里顺带构建的，从 kg 里拆出来单独放一个键：
-            # 两者的字段语义完全不同（微观是「这门课覆盖了什么」，宏观是「全校布局」），
-            # 混在一个键里前端没法分辨
-            kg_global = None
-            if isinstance(kg_payload, dict):
-                kg_global = kg_payload.pop("global", None)
-            task.result_json = _build_result_json(
-                result,
-                doc_outcome=doc_outcome,
-                audio_outcome=audio_outcome,
-                video_outcome=video_outcome,
-                embedding_model_name=embedding_model_name,
-                vectorization_ready=vectorization_ready,
-                kg=kg_payload,
-                kg_global=kg_global,
-                summary=summary_payload,
-            )
-            # 增强阶段可能把 progress 改到 88/92，这里恢复成成功态
-            task.current_stage = IMPORT_STAGE_SUCCESS
-            task.progress = 100
-            db.commit()
-        except SoftTimeLimitExceeded:
-            db.rollback()
-            log.warning(
-                "后置增强超时，导入结果已保存：task_id=%s（解析/向量化不受影响）",
-                task_id,
-            )
-        except Exception:  # noqa: BLE001 - 增强失败绝不影响导入成功状态
-            db.rollback()
-            log.exception("后置增强失败，导入结果已保存：task_id=%s", task_id)
         return RESULT_SUCCESS
     finally:
         db.close()
@@ -1337,69 +1206,26 @@ def _record_indexed_chunks(
 def _build_result_json(
     parse_result,
     *,
-    doc_outcome: Optional[object],
-    audio_outcome: Optional[object],
-    video_outcome: Optional[object],
-    embedding_model_name: str,
-    vectorization_ready: bool = True,
+    doc_outcome: Optional[object] = None,
+    audio_outcome: Optional[object] = None,
+    video_outcome: Optional[object] = None,
+    embedding_model_name: str = "",
+    vectorization_ready: bool = False,
     kg: Optional[dict] = None,
     kg_global: Optional[dict] = None,
     summary: Optional[dict] = None,
 ) -> str:
-    """汇总任务结果详情：分块/向量数量与各阶段使用的模型，成功后落库供结果详情展示。
-
-    三条索引链路（文档/音频/视频）对单个任务互斥，谁返回了 outcome 就用谁的计数；
-    都为 None 说明未启用向量化，数量留空而不是凑一个 0。
-    kg / kg_global / summary 是三个后置任务的摘要（未执行时为 None 不写键，与旧数据一致）。
-    kg_global 是全局宏观图谱（与微观图谱同一次触发里构建），单独一个键 ——
-    它的 status / errors 语义与微观图谱不同，混在一起前端分不清。
-    """
-    models: list[dict[str, str]] = list(parse_result.models_used)
-    chunk_count: Optional[int] = None
-    vector_count: Optional[int] = None
-    indexed = False
-    if doc_outcome is not None:
-        chunk_count = doc_outcome.chunk_count
-        vector_count = doc_outcome.chunk_count
-        indexed = True
-    if audio_outcome is not None:
-        chunk_count = audio_outcome.chunk_count
-        vector_count = audio_outcome.chunk_count
-        indexed = True
-    if video_outcome is not None:
-        chunk_count = video_outcome.transcript_chunks
-        vector_count = video_outcome.total
-        indexed = True
-    if indexed:
-        models.append({"purpose": "文本向量化", "model": embedding_model_name})
-    # kg / summary 模型也进清单：内容是哪个模型生成的，结果详情里要说得清
-    if isinstance(summary, dict) and summary.get("status") == "built" and summary.get("model"):
-        models.append({"purpose": "内容总结", "model": str(summary["model"])})
-    if isinstance(kg, dict) and kg.get("status") == "built" and kg.get("model"):
-        models.append({"purpose": "知识图谱抽取", "model": str(kg["model"])})
-    # indexed=False 有两种可能：这份资料本来就没有可向量化的正文（正常），或者
-    # 向量化服务/向量库没配好（要提示用户）。后者给一句人话，前端据此展示
-    warning = None if indexed or vectorization_ready else _NOT_INDEXED_WARNING
-    payload: dict = {
-        "chunk_count": chunk_count,
-        "vector_count": vector_count,
-        "models": models,
-        "indexed": indexed,
-        "warning": warning,
-    }
-    # 切分质量：表格完整率、语义是否真正生效、自动策略实际选了哪种。
-    # 前端在解析结果页展示；音频/视频没有这项，不写键。
-    quality = getattr(doc_outcome, "quality", None)
-    if isinstance(quality, dict) and quality:
-        payload["chunk_quality"] = quality
-    if summary is not None:
-        payload["summary"] = summary
-    if kg is not None:
-        payload["kg"] = kg
-    if kg_global is not None:
-        payload["kg_global"] = kg_global
-    return json.dumps(payload, ensure_ascii=False)
-
+    """精简后的结果摘要：只保留解析产出的模型清单，不再做向量化/图谱/概览。"""
+    return json.dumps(
+        {
+            "models": list(parse_result.models_used),
+            "chunk_count": None,
+            "vector_count": None,
+            "indexed": False,
+            "warning": None,
+        },
+        ensure_ascii=False,
+    )
 
 # document_parser 把配图文字写成「> **标签**：内容」引用块，紧跟在图片链接后面。
 # 抽取按同一格式读回，两处格式必须一起改
@@ -1562,50 +1388,6 @@ def task_source_available(task: KnowledgeImportTask) -> bool:
     return False
 
 
-def _build_knowledge_graph(
-    db: Session,
-    task: KnowledgeImportTask,
-    result: "ParseResult",
-    chunk_permission: Optional[dict] = None,
-) -> Optional[dict]:
-    """向量化成功后的知识图谱后置任务（enable_kg 触发，可选分支）。
-
-    新架构（app/services/knowledge_graph）：LLM 抽取课程结构 -> 向量对齐
-    桥梁 -> ETL 写图库。内部全兜底（失败转 failed 结果），这里再套一层
-    try/except 保险——任何异常都不允许传导到导入主流程。
-    """
-    if not _kg_requested(task):
-        return None
-    if not settings.KG_BUILD_ENABLED:
-        log.info("知识图谱构建已被服务端关闭（KG_BUILD_ENABLED=false），跳过：task_id=%s",
-                 task.task_id)
-        return {"status": "disabled",
-                "warning": "服务端未开启知识图谱构建（KG_BUILD_ENABLED=false）"}
-
-    # 音视频不再排除：其 ParseResult.markdown 就是 ASR 转写文本（深度模式
-    # 还含画面描述），与文档正文 / 图片 OCR 同一入口参与图谱抽取；
-    # 图片的 markdown 即 OCR 文本，原本就走这里
-    if not result.markdown or not result.markdown.strip():
-        return None
-
-    from app.services.knowledge_graph.ingestion import build_for_task, friendly_graph_error
-
-    try:
-        update_progress(
-            db, task, stage=IMPORT_STAGE_GRAPH_BUILDING, progress=92,
-            message="正在构建课程知识图谱",
-        )
-        return build_for_task(
-            db, task=task, markdown=result.markdown,
-            config=_parse_config(task),
-            tenant_id=int(getattr(task, "tenant_id", None) or 1),
-            progress=_progress_callback(db, task),
-        )
-    except Exception as exc:  # noqa: BLE001 - KG 绝不拖垮主流程，这是最后保险
-        log.exception("知识图谱后置任务异常：task_id=%s", task.task_id)
-        return {"status": "failed", "error": friendly_graph_error(exc)}
-
-
 def _dispatch_document_map(task_id: str) -> None:
     """导入成功后投递文档地图生成；失败只告警，不影响导入结果。"""
     try:
@@ -1614,66 +1396,6 @@ def _dispatch_document_map(task_id: str) -> None:
         build_document_map_task.delay(task_id)
     except Exception:  # noqa: BLE001 - 地图是增强项，队列短暂不可用不能翻失败
         log.warning("文档地图任务投递失败：task_id=%s", task_id, exc_info=True)
-
-
-def _summarize_document(
-    db: Session, task: KnowledgeImportTask, result: "ParseResult"
-) -> Optional[dict]:
-    """向量化成功后的知识概览后置任务（文档 / 音视频 / 图片 OCR 通吃）。
-
-    正文统一取解析出的 Markdown（音视频即转写文稿）。生成结果写进任务行的
-    summary 可空列，状态写进 result_json。summary_service 对「环境未就绪」
-    返回 skipped、对失败返回 failed，都不抛异常；这里再套一层 try/except 做
-    最后保险——本函数的任何异常都不允许传导到导入主流程。
-    """
-    from app.services import summary_service
-
-    try:
-        if not (result.markdown or "").strip():
-            return None  # 没有正文（理论上走不到，解析空正文不进成功路径）
-        # 阶段提示放在生成期间：任务列表能看到「正在生成知识概览」；
-        # 后续阶段（图谱 / 成功回写）会自然覆盖它
-        update_progress(
-            db, task, stage=IMPORT_STAGE_SUMMARIZING, progress=88,
-            message="正在生成知识概览",
-        )
-        # 向导里用户可以指定一个「深度思考模型」来做知识概览（不指定就用全局
-        # 默认记录）。取值放在 config 的 overview_model_id 上，和 enable_kg 同一处。
-        config = _parse_config(task)
-        # 只有**显式传 false** 才跳过。不传（老任务 / 旧前端）按开启处理 ——
-        # 概览原本是恒开的，默认值改成关会把既有行为改掉
-        if config.get("enable_overview") is False:
-            log.info("知识概览按用户配置跳过：task_id=%s", task.task_id)
-            return None
-        raw_model_id = config.get("overview_model_id")
-        try:
-            overview_model_id = int(raw_model_id) if raw_model_id is not None else None
-        except (TypeError, ValueError):
-            # 值不合法就当没指定：概览走默认记录，比整条导入失败划算
-            overview_model_id = None
-        outcome, summary_text, key_points_json = summary_service.summarize_document(
-            db,
-            task_id=task.task_id,
-            filename=task.filename,
-            markdown=result.markdown,
-            model_id=overview_model_id,
-            tenant_id=ai_model_service.kb_tenant_id(db, task.kb_id),
-        )
-        if outcome.status == summary_service.SUMMARY_STATUS_BUILT:
-            task.summary = summary_text
-            # 结构化知识点（[{topic, core_concept, details}] 的 JSON 数组）与概览
-            # 一起落库；模型没给出时列里写 NULL，展示层按「只有段落」处理
-            task.key_points_json = key_points_json or None
-        else:
-            # 旧任务可能带着上一次运行的概览：重跑没生成（跳过/失败）时清掉，
-            # 避免「新导入的内容」配着「上一次的概览」
-            task.summary = None
-            task.key_points_json = None
-        return outcome.to_result()
-    except Exception as exc:  # noqa: BLE001 - 总结绝不拖垮主流程，这是最后保险
-        log.exception("内容总结后置任务异常：task_id=%s", task.task_id)
-        return {"status": summary_service.SUMMARY_STATUS_FAILED,
-                "error": str(exc).strip() or "处理失败"}
 
 
 def _task_chunk_permission(db: Session, task: KnowledgeImportTask) -> dict:

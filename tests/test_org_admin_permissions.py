@@ -188,7 +188,7 @@ def test_org_admin_can_manage_org_units_and_roles_and_audit(env):
     unit_ids = {u["id"] for u in env.client.get("/org/units").json()}
     assert 1 in unit_ids and 2 not in unit_ids
     assert env.client.get("/org/roles").status_code == 200
-    assert env.client.get("/org/permission-audit").status_code == 200
+    assert env.client.get("/org/permission-audit").status_code == 404
     # 建组织单元落在自己组织
     res = env.client.post("/org/units", json={"unit_type": "department", "name": "教务处"})
     assert res.status_code == 201

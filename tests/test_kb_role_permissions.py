@@ -151,12 +151,6 @@ def _role_env(monkeypatch, tmp_path):
                         SimpleNamespace(delay=lambda *a, **kw: SimpleNamespace()))
     monkeypatch.setattr(knowledge_router, "cleanup_deleted_task",
                         SimpleNamespace(delay=lambda *a, **kw: SimpleNamespace()))
-    # 产物生成别真打大模型：缓存命中就立刻返回（权限判定在它之前）
-    monkeypatch.setattr(
-        knowledge_router.artifact_service, "read_cached",
-        lambda task, kind: {"status": "built", "content": "已缓存"},
-    )
-
     return SimpleNamespace(client=TestClient(app), state=state,
                            session_factory=SessionFactory)
 
@@ -167,12 +161,6 @@ def _import_documents(env) -> int:
     files = {"files": ("课程.pdf", b"%PDF-1.4 test", "application/pdf")}
     return env.client.post(
         f"/knowledge/{KB_ID}/documents", files=files, data={"config": "{}"}
-    ).status_code
-
-
-def _generate_artifact(env, task_id: str = TASK_OF_OWNER) -> int:
-    return env.client.post(
-        f"/knowledge/{KB_ID}/import-tasks/{task_id}/artifacts/summary"
     ).status_code
 
 
@@ -192,17 +180,13 @@ def _delete_kb(env) -> int:
     return env.client.delete(f"/knowledge/{KB_ID}").status_code
 
 
-def _reindex_kb(env) -> int:
-    return env.client.post(f"/knowledge/{KB_ID}/reindex").status_code
-
-
 #: role → (user_id, 导入, 生成产物, 删他人记录, 管理库)
 _WRITE_MATRIX = [
-    ("owner", 1, True, True, True, True),
-    ("editor", 2, True, True, True, False),
-    ("kb_reader", 3, False, False, False, False),
-    ("outsider", 4, False, False, False, False),
-    ("superuser", 9, True, True, True, True),
+    ("owner", 1, True, True, True),
+    ("editor", 2, True, True, False),
+    ("kb_reader", 3, False, False, False),
+    ("outsider", 4, False, False, False),
+    ("superuser", 9, True, True, True),
 ]
 
 
@@ -210,11 +194,11 @@ class TestKbRoleWriteMatrix:
     """角色 × 写动作：一次跑完，失败信息直接点名「哪个角色漏了哪个动作」。"""
 
     @pytest.mark.parametrize(
-        "role,uid,can_import,can_generate,can_delete_other,can_manage",
+        "role,uid,can_import,can_delete_other,can_manage",
         _WRITE_MATRIX,
         ids=[row[0] for row in _WRITE_MATRIX],
     )
-    def test_write_matrix(self, role, uid, can_import, can_generate, can_delete_other,
+    def test_write_matrix(self, role, uid, can_import, can_delete_other,
                           can_manage, monkeypatch, tmp_path):
         env = _role_env(monkeypatch, tmp_path)
         env.state["user_id"] = uid
@@ -222,22 +206,15 @@ class TestKbRoleWriteMatrix:
         got = _import_documents(env)
         assert (got in (200, 202)) is can_import, f"{role}：导入文档得到 {got}"
 
-        got = _generate_artifact(env)
-        assert (got == 200) is can_generate, f"{role}：生成产物得到 {got}"
-
         got = _delete_import_task(env)
         assert (got == 204) is can_delete_other, f"{role}：删除他人导入记录得到 {got}"
 
         got = _update_kb(env)
         assert (got == 200) is can_manage, f"{role}：编辑知识库得到 {got}"
 
-        # 重建索引先判权限（403），权限过了才轮到「向量模型缺失」（400）
-        got = _reindex_kb(env)
-        assert (got != 403) is can_manage, f"{role}：重建索引得到 {got}"
-
-    @pytest.mark.parametrize("role,uid,_,_a,_b,can_manage", _WRITE_MATRIX,
+    @pytest.mark.parametrize("role,uid,_,_a,can_manage", _WRITE_MATRIX,
                              ids=[row[0] for row in _WRITE_MATRIX])
-    def test_delete_kb_matches_manage(self, role, uid, _, _a, _b, can_manage,
+    def test_delete_kb_matches_manage(self, role, uid, _, _a, can_manage,
                                       monkeypatch, tmp_path):
         env = _role_env(monkeypatch, tmp_path)
         env.state["user_id"] = uid
@@ -301,7 +278,6 @@ class TestKbRoleWriteMatrix:
         body = env.client.get(f"/knowledge/{KB_ID}").json()
         assert body["can_write"] is True and body["can_manage"] is True
         assert _import_documents(env) in (200, 202)
-        assert _generate_artifact(env) == 200
         assert _update_kb(env) == 200
         assert _delete_kb(env) == 204
 
@@ -361,7 +337,6 @@ class TestOwnerlessKbTakeover:
         body = env.client.get(f"/knowledge/{KB_ID}").json()
         assert body["can_write"] is False and body["can_manage"] is False
         assert _import_documents(env) == 403
-        assert _generate_artifact(env) == 403
         assert _update_kb(env) == 403
         assert _delete_import_task(env) == 403
 
@@ -379,7 +354,6 @@ class TestOwnerlessKbTakeover:
         body = env.client.get(f"/knowledge/{KB_ID}").json()
         assert body["can_write"] is True and body["can_manage"] is True
         assert _import_documents(env) in (200, 202)
-        assert _generate_artifact(env) == 200
         assert _update_kb(env) == 200
         # 接管者能加成员 → 原创建人可以重新拿到写权限
         assert env.client.get(f"/knowledge/{KB_ID}/members").status_code == 200
@@ -417,7 +391,6 @@ class TestLegacyKbMembersFallback:
 
         env.state["user_id"] = 3
         assert _import_documents(env) == 403
-        assert _generate_artifact(env) == 403
         assert _delete_import_task(env, TASK_OF_OWNER) == 403
 
     def test_legacy_kb_members_editor_can_write(self, monkeypatch, tmp_path):
@@ -429,6 +402,5 @@ class TestLegacyKbMembersFallback:
 
         env.state["user_id"] = 2
         assert _import_documents(env) in (200, 202)
-        assert _generate_artifact(env) == 200
         assert _delete_import_task(env, TASK_OF_OWNER) == 204
         assert _update_kb(env) == 403

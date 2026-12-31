@@ -104,14 +104,22 @@ def _username(db: Session, user_id: int) -> str:
     return str(value or "")
 
 
-def team_out(team: LibraryTeam, role: str, member_count: int = 0) -> dict:
+def team_out(
+    team: LibraryTeam,
+    role: str,
+    member_count: int = 0,
+    material_count: int = 0,
+    updated_at: datetime | None = None,
+) -> dict:
     return {
         "id": team.id,
         "name": team.name,
         "owner_id": team.owner_id,
         "role": role,
         "member_count": member_count,
+        "material_count": int(material_count),
         "created_at": team.created_at.isoformat() if team.created_at else "",
+        "updated_at": updated_at.isoformat() if updated_at else "",
     }
 
 
@@ -129,14 +137,46 @@ def list_teams(db: Session, user: User) -> list[dict]:
         )
         .order_by(LibraryTeam.created_at.desc(), LibraryTeam.id.desc())
     ).all()
+    if not rows:
+        return []
+    team_ids = [team.id for team, _ in rows]
+    member_counts = dict(
+        db.execute(
+            select(LibraryTeamMember.team_id, func.count())
+            .where(LibraryTeamMember.team_id.in_(team_ids))
+            .group_by(LibraryTeamMember.team_id)
+        ).all()
+    )
+    file_stats = {
+        row[0]: (int(row[1] or 0), row[2])
+        for row in db.execute(
+            select(
+                LibraryTeamFile.team_id,
+                func.count(LibraryTeamFile.id),
+                func.max(LibraryTeamFile.updated_at),
+            )
+            .where(LibraryTeamFile.team_id.in_(team_ids))
+            .group_by(LibraryTeamFile.team_id)
+        ).all()
+    }
+    folder_updated = dict(
+        db.execute(
+            select(LibraryTeamFolder.team_id, func.max(LibraryTeamFolder.updated_at))
+            .where(LibraryTeamFolder.team_id.in_(team_ids))
+            .group_by(LibraryTeamFolder.team_id)
+        ).all()
+    )
     result: list[dict] = []
     for team, role in rows:
-        count = db.scalar(
-            select(func.count()).select_from(LibraryTeamMember).where(
-                LibraryTeamMember.team_id == team.id
-            )
-        ) or 0
-        result.append(team_out(team, role, int(count)))
+        material_count, file_updated_at = file_stats.get(team.id, (0, None))
+        stamps = [stamp for stamp in (file_updated_at, folder_updated.get(team.id)) if stamp]
+        result.append(team_out(
+            team,
+            role,
+            int(member_counts.get(team.id, 0)),
+            material_count,
+            max(stamps) if stamps else None,
+        ))
     return result
 
 

@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import DateTime, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base_class import Base
@@ -60,6 +61,10 @@ class ExpertMarketItem(Base):
     created_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     publisher_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     publisher_name: Mapped[str] = mapped_column(String(80), nullable=False, default="")
+    origin_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="local")
+    source_school_code: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    source_school_name: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    origin_slug: Mapped[str] = mapped_column(String(64), nullable=False, default="")
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
@@ -86,7 +91,7 @@ class ExpertMarketVersion(Base):
     file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     prompt_chars: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     plugin_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
-    agent_md: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    agent_md: Mapped[str] = mapped_column(Text().with_variant(MEDIUMTEXT(), "mysql", "mariadb"), nullable=False, default="")
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default="published", index=True
     )

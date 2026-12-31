@@ -14,9 +14,6 @@ from app.core.path_redaction import (
     redact_internal_paths,
     redact_paths_in_obj,
 )
-from app.models.agent_task import AgentTask, AgentTaskEvent
-from app.services import agent_task_service as svc
-
 WORKSPACE = r"C:\app\agent-engine\task-ws\sid-abc"
 POSIX_WORKSPACE = "/opt/enjiu-mind-backend/app/data/ws-1"
 
@@ -90,67 +87,3 @@ def test_file_name_keeps_basename_only() -> None:
     assert redact_file_name(f"{WORKSPACE}\\报告.docx") == "报告.docx"
     assert redact_file_name("报告.docx") == "报告.docx"
     assert redact_file_name(f"{POSIX_WORKSPACE}/x.xlsx") == "x.xlsx"
-
-
-# ---------------------------------------------------------------- 出站出口
-
-
-def _task() -> AgentTask:
-    task = AgentTask()
-    task.id = 1
-    task.title = "测试任务"
-    task.input_text = "处理文件"
-    task.status = "completed"
-    task.permission_mode = "default"
-    task.result_text = f"已生成 {WORKSPACE}\\结果.md"
-    task.error_message = f"写入失败：{WORKSPACE}\\tmp.log"
-    task.plan_json = json.dumps(
-        [{"id": "s1", "title": f"读取 {WORKSPACE}\\a.csv"}], ensure_ascii=False
-    )
-    task.tools_json = json.dumps(
-        [{"id": "t1", "name": "read_file", "summary": f"{WORKSPACE}\\b.txt"}],
-        ensure_ascii=False,
-    )
-    task.usage_json = "{}"
-    task.pending_input_json = json.dumps(
-        {"kind": "ask", "question": f"是否写入 {WORKSPACE}\\c.md"}, ensure_ascii=False
-    )
-    task.turn_index = 0
-    return task
-
-
-def test_serialize_redacts_all_outbound_fields() -> None:
-    out = svc.serialize(_task())
-    assert out["result"] == "已生成 工作区/结果.md"
-    assert out["error"] == "写入失败：工作区/tmp.log"
-    assert out["plan"][0]["title"] == "读取 工作区/a.csv"
-    assert out["tools"][0]["summary"] == "工作区/b.txt"
-    assert out["pending_input"]["question"] == "是否写入 工作区/c.md"
-    # 整份响应不应残留工作区绝对路径
-    assert "agent-engine" not in json.dumps(out, ensure_ascii=False)
-
-
-def test_serialize_event_redacts_payload() -> None:
-    """SSE 是流式主通道，payload 必须同样清洗。"""
-    event = AgentTaskEvent()
-    event.id = 7
-    event.type = "assistant.message"
-    event.payload_json = json.dumps(
-        {"text": f"正在处理 {WORKSPACE}\\d.md", "delta": "..."}, ensure_ascii=False
-    )
-    out = svc.serialize_event(event)
-    assert out["payload"]["text"] == "正在处理 工作区/d.md"
-    assert out["payload"]["delta"] == "..."
-
-
-def test_serialize_artifact_keeps_basename() -> None:
-    class _Artifact:
-        id = 5
-        name = f"{WORKSPACE}\\报告.docx"
-        kind = "docx"
-        mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        size_bytes = 10
-        created_at = None
-
-    out = svc.serialize_artifact(_Artifact())  # type: ignore[arg-type]
-    assert out["name"] == "报告.docx"
